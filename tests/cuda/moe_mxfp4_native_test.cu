@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <random>
@@ -93,6 +94,7 @@ static void verify_packet(const std::vector<MoeExpertView>& canonical,
 }
 int main() {
   try {
+    setenv("DGPP_MOE_MX_NATIVE_TILE_ROWS", "128", 0);
     constexpr int H = 128, I = 128, C = 64, E = 2, R = 169, K = 128, S = 144;
     constexpr size_t payload = H * I / 2, scales = H * I / 32;
     std::mt19937 rng(7162);
@@ -224,20 +226,23 @@ int main() {
           qas.read(R * I / 32) != expected_scales.read(R * I / 32))
         throw std::runtime_error("paired gate/up differs from separate projections");
     }
-    for (int active_rows : {19, 7}) {
+    Buffer<MoeTile> compact_tiles(moe_tile_list_capacity(E, R, 128));
+    Buffer<int32_t> compact_count(1);
+    for (int active_rows : {137, 19, 7}) {
       hseg[1].rows = active_rows;
       seg.write(hseg);
       for (int m = 0; m < 3; ++m) {
         const int32_t* rows = m == 2 ? nullptr : map.p;
         DGPP_CUDA_OK(cudaMemset(ref.p, 0, R * S * 4));
         mx4native::run<float, 64, 128, true, true, true, 2, true, false, 24>(
-            a.p, as.p, ref.p, 19, E, K, K, stream, seg.p, canon.p, m, rows, nullptr, nullptr, 0, S);
+            a.p, as.p, ref.p, active_rows, E, K, K, stream, seg.p, canon.p, m, rows, nullptr, nullptr, 0, S);
         DGPP_CUDA_OK(cudaStreamSynchronize(stream));
         auto expected = ref.read(R * S);
         for (auto* views : {canon.p, prepared.p, direct.p}) {
           DGPP_CUDA_OK(cudaMemset(out.p, 0, R * S * 4));
           launch_moe_mxfp4_native_f32(a.p, as.p, seg.p, E, active_rows, views, m, out.p, S, K, K,
-                                      stream, rows);
+                                      stream, rows, compact_tiles.p, compact_count.p,
+                                      m == 2 ? moe_tile_list_capacity(E, R, 128) : 0);
           DGPP_CUDA_OK(cudaStreamSynchronize(stream));
           if (out.read(R * S) != expected) throw std::runtime_error("native view mismatch");
           launch_moe_mxfp4_native_bf16(a.p, as.p, seg.p, E, active_rows, views, m, bfout.p, S, K, K,

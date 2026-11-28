@@ -16,7 +16,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -210,6 +213,26 @@ DGPP_TEST(csa2_rmsnorm_one_rounding_matches_the_reference) {
       for (int i = dim; i < stride; ++i) require(got[size_t(r) * stride + i] == x[size_t(r) * stride + i], "the rest of the row untouched");
     }
   }
+}
+
+DGPP_TEST(csa2_grouped_prefix_rmsnorm_matches_explicit_pack) {
+  constexpr int groups = 8, group_rows = 6, kept_rows = 2, dim = 5120;
+  constexpr int output_rows = groups * kept_rows;
+  const auto x = random_bf16_bits(0xC5B0, int64_t(groups) * group_rows * dim, -4, 2);
+  const auto w = random_bf16_bits(0xC5B1, dim, -3, 1);
+  std::vector<uint16_t> packed;
+  for (int group = 0; group < groups; ++group) {
+    const auto first = x.begin() + size_t(group) * group_rows * dim;
+    packed.insert(packed.end(), first, first + kept_rows * dim);
+  }
+  DevBuf dx = upload(x), dw = upload(w), reference = upload(packed), actual(packed.size() * 2);
+  dgpp::csa2_rmsnorm_bf16(reference.p, dim, dw.p, reference.p, dim, output_rows, dim, 1e-6f, 0);
+  dgpp::csa2_rmsnorm_bf16_grouped_prefix(static_cast<const uint16_t*>(dx.p),
+      static_cast<const uint16_t*>(dw.p), static_cast<uint16_t*>(actual.p),
+      groups, group_rows, kept_rows, dim, 1e-6f, 0);
+  sync();
+  require(download<uint16_t>(actual, packed.size()) == download<uint16_t>(reference, packed.size()),
+          "grouped prefix selection preserves all normalized rows bit for bit");
 }
 
 DGPP_TEST(csa2_rope_frequencies_and_rotation_match_the_reference) {
@@ -566,37 +589,59 @@ namespace {
 // and the six-request/depth-four batch width. The unchanged DSA scorer supplies
 // score keys; host sorting independently supplies candidate and selected IDs.
 // The small fixture below also retains its fully independent host score oracle.
-void long_decode_selection_replays(const int select_k) {
-  constexpr int rows = 30, entries = 131073, topk_blocks = 2048, block_size = 8;
+void long_decode_selection_replays(const int select_k, bool save_scores = false) {
+  constexpr int entries = 131073, topk_blocks = 2048, block_size = 8;
+  const char* wide = std::getenv("DGPP_CSA2_WIDE_VERIFY");
+  const int rows = save_scores && wide && *wide == '3' ? 64 : 32;
   std::vector<int64_t> positions(rows);
   const std::vector<int64_t> lengths{0,      1,      511,    512,    513,    4095,   16383,
                                      16384,  16385,  32768,  131065, 131066, 131067, 131068,
                                      131069, 131070, 131071, 131072, 131073};
   for (int r = 0; r < rows; ++r) positions[size_t(r)] = lengths[size_t(r) % lengths.size()] - 1;
+  if (save_scores) {
+    // In the same pair, one row can bypass the source scan while the other
+    // prunes blocks. Also exercise a pinned complete block and a partial one.
+    positions[0] = 16384 - 1;
+    positions[1] = 16392 - 1;
+    positions[2] = 32769 - 1;
+    positions[3] = -1;
+  }
   SelectFixture fx(entries, 128, positions, 0x285E1, false);
+  if (save_scores) {
+    auto tables = fx.table;
+    tables.insert(tables.end(), fx.table.rbegin(), fx.table.rend());
+    fx.dt = upload(tables);
+    std::vector<int32_t> requests(rows);
+    for (int r = 0; r < rows; ++r) requests[r] = (r % 4 == 3);
+    fx.dri = upload(requests);
+  }
   DevBuf oracle_ws(dgpp::dsa_select_workspace_bytes(rows, entries)), oracle_counter(16),
       oracle_top(rows * 4), oracle_counts(rows * 4),
-      work(dgpp::csa2_select_workspace_bytes(rows, entries)),
+      work(dgpp::csa2_select_workspace_bytes(rows, dgpp::csa2_candidate_key_stride(entries, block_size, topk_blocks))),
+      score_buffer(save_scores ? size_t(rows) * 32768 * sizeof(float) : sizeof(float)),
       candidates(size_t(rows) * topk_blocks * 4), candidate_counts(rows * 4),
       selected(size_t(rows) * select_k * 4), selected_counts(rows * 4);
   cudaStream_t stream;
   DGPP_CUDA_OK(cudaStreamCreate(&stream));
+  dgpp::Csa2SourceScores scores;
+  if (save_scores) scores = {static_cast<float*>(score_buffer.p), 32768};
   auto launch = [&](int count) {
     dgpp::csa2_select_candidates_decode(
         fx.dq8.p, static_cast<const float*>(fx.dwf.p), fx.ri(), fx.ps(), count, fx.tab(), fx.bpr(),
         fx.dk.p, static_cast<const float*>(fx.dks.p), fx.epb, 32, block_size, topk_blocks,
         static_cast<uint64_t*>(work.p), entries, static_cast<int32_t*>(candidates.p),
-        static_cast<int32_t*>(candidate_counts.p), stream);
+        static_cast<int32_t*>(candidate_counts.p), stream, scores);
     dgpp::csa2_select_listed_decode(
         fx.dq8.p, static_cast<const float*>(fx.dwf.p), fx.ri(), fx.ps(), count, fx.tab(), fx.bpr(),
         fx.dk.p, static_cast<const float*>(fx.dks.p), fx.epb, 32,
         static_cast<const int32_t*>(candidates.p), topk_blocks,
         static_cast<const int32_t*>(candidate_counts.p), block_size, select_k,
         static_cast<uint64_t*>(work.p), entries, static_cast<int32_t*>(selected.p),
-        static_cast<int32_t*>(selected_counts.p), stream);
+        static_cast<int32_t*>(selected_counts.p), stream, scores);
   };
   DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-  launch(rows);
+  const int captured_rows = save_scores ? 4 : rows;
+  launch(captured_rows);
   cudaGraph_t graph;
   cudaGraphExec_t exec;
   DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
@@ -614,13 +659,20 @@ void long_decode_selection_replays(const int select_k) {
     }
     fx.dwf.upload(fx.wf.data(), fx.wf.size() * 4);
     fx.dpos.upload(fx.pos_sel.data(), fx.pos_sel.size() * 8);
-    dgpp::dsa_select_decode(fx.dq8.p, static_cast<const float*>(fx.dwf.p), fx.ri(), fx.ps(), rows,
-                            fx.tab(), fx.bpr(), fx.dk.p, static_cast<const float*>(fx.dks.p),
-                            fx.epb, 32, 128, 1, 1, 1, static_cast<int32_t*>(oracle_top.p),
-                            static_cast<int32_t*>(oracle_counts.p), oracle_ws.p, entries,
-                            static_cast<int32_t*>(oracle_counter.p), 0, stream, true);
+    // DSA reuses its score scratch after each group of eight rows.
+    std::vector<uint64_t> keys(size_t(rows) * entries);
+    for (int first = 0; first < rows; first += 8) {
+      const int count = std::min(8, rows - first);
+      dgpp::dsa_select_decode(static_cast<const uint8_t*>(fx.dq8.p) + size_t(first) * 32 * 128,
+                              static_cast<const float*>(fx.dwf.p) + first * 32,
+                              fx.ri() + first, fx.ps() + first, count, fx.tab(), fx.bpr(),
+                              fx.dk.p, static_cast<const float*>(fx.dks.p), fx.epb, 32, 128, 1, 1, 1,
+                              static_cast<int32_t*>(oracle_top.p), static_cast<int32_t*>(oracle_counts.p),
+                              oracle_ws.p, entries, static_cast<int32_t*>(oracle_counter.p), 0, stream, true);
+      DGPP_CUDA_OK(cudaMemcpyAsync(keys.data() + size_t(first) * entries, oracle_ws.p,
+                                   size_t(count) * entries * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+    }
     DGPP_CUDA_OK(cudaStreamSynchronize(stream));
-    const auto keys = download<uint64_t>(oracle_ws, size_t(rows) * entries);
     std::vector<int32_t> want_candidates(size_t(rows) * topk_blocks, -1), want_nc(rows),
         want_selected(size_t(rows) * select_k, -1), want_ns(rows);
     for (int r = 0; r < rows; ++r) {
@@ -657,14 +709,38 @@ void long_decode_selection_replays(const int select_k) {
       require(std::equal(got_ns.begin(), got_ns.end(), want_ns.begin()), "long selected counts");
     };
     for (int replay = 0; replay < 2; ++replay) {
+      if (save_scores) DGPP_CUDA_OK(cudaMemsetAsync(scores.data, 0xff, size_t(rows) * scores.stride * sizeof(float), stream));
       DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
-      check(rows);
+      check(captured_rows);
     }
     // Change the launch row count while reusing the exact same workspace stride.
-    for (int count : {1, 5, 2, rows}) {
+    for (int count : {1, 5, 2, 4, 6, 17, rows - 1, rows}) {
       launch(count);
       check(count);
     }
+  }
+  if (save_scores) {
+    // An unmapped page can be named by the forced newest block or partial
+    // tail. Its scratch still holds poison because the scorer skipped it.
+    auto tables = fx.table;
+    tables.insert(tables.end(), fx.table.rbegin(), fx.table.rend());
+    for (int request = 0; request < 2; ++request)
+      tables[size_t(request) * fx.bpr() + 16384 / fx.epb] = -1;
+    fx.dt.upload(tables.data(), tables.size() * sizeof(int32_t));
+    const int64_t positions_with_holes[4] = {16391, 16392, 16393, 16394};
+    fx.dpos.upload(positions_with_holes, sizeof(positions_with_holes));
+    const auto saved = scores;
+    scores = {};
+    launch(4);
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    const auto reference = download<int32_t>(selected, 4 * select_k);
+    const auto counts = download<int32_t>(selected_counts, 4);
+    scores = saved;
+    DGPP_CUDA_OK(cudaMemsetAsync(scores.data, 0x7f, 4 * scores.stride * sizeof(float), stream));
+    DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    require(download<int32_t>(selected, 4 * select_k) == reference, "unmapped source scores");
+    require(download<int32_t>(selected_counts, 4) == counts, "unmapped source counts");
   }
   DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
   DGPP_CUDA_OK(cudaGraphDestroy(graph));
@@ -674,6 +750,74 @@ void long_decode_selection_replays(const int select_k) {
 
 DGPP_TEST(csa2_long_decode_selection_replays) { long_decode_selection_replays(512); }
 DGPP_TEST(csa2_long_decode_selection_replays_at_2048) { long_decode_selection_replays(2048); }
+
+DGPP_TEST(csa2_candidate_source_score_reuse_replays) { long_decode_selection_replays(512, true); }
+
+namespace {
+void check_plain_index_replay(int rows) {
+  constexpr int entries = 16577, k = 512;
+  constexpr int64_t positions[] = {entries - 1, 7001, -1, 27, 511, 512};
+  constexpr int32_t requests[] = {1, 0, 1, 1, 0, 1};
+  std::vector<int64_t> pos(rows);
+  std::vector<int32_t> req(rows);
+  for (int row = 0; row < rows; ++row) {
+    pos[row] = positions[row % std::size(positions)];
+    req[row] = requests[row % std::size(requests)];
+  }
+  SelectFixture fx(entries, 64, pos, 0xED50, false);
+  auto tables = fx.table;
+  tables.insert(tables.end(), fx.table.rbegin(), fx.table.rend());
+  fx.dt = upload(tables);
+  fx.dri = upload(req);
+  DevBuf ws(dgpp::dsa_select_workspace_bytes(rows, entries)), counters(16);
+  DevBuf ids(rows * k * sizeof(int32_t)), counts(rows * sizeof(int32_t));
+  auto* out = static_cast<int32_t*>(ids.p);
+  auto* n = static_cast<int32_t*>(counts.p);
+  auto* ctr = static_cast<int32_t*>(counters.p);
+  DGPP_CUDA_OK(cudaMemset(ws.p, 0, dgpp::dsa_select_workspace_bytes(rows, entries)));
+  DGPP_CUDA_OK(cudaMemset(ctr, 0, 16));
+  cudaStream_t stream;
+  DGPP_CUDA_OK(cudaStreamCreate(&stream));
+  DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  dgpp::csa2_select_plain_decode(fx.dq8.p, static_cast<const float*>(fx.dwf.p), fx.ri(), fx.ps(),
+      rows, fx.tab(), fx.bpr(), fx.dk.p, static_cast<const float*>(fx.dks.p), fx.epb, 32,
+      k, out, n, ws.p, entries, ctr, stream);
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+  DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass == 1) {
+      std::fill(fx.wf.begin(), fx.wf.end(), 0.f);
+      fx.dwf.upload(fx.wf.data(), fx.wf.size() * sizeof(float));
+      std::reverse(fx.pos_sel.begin(), fx.pos_sel.end());
+      fx.dpos.upload(fx.pos_sel.data(), rows * sizeof(int64_t));
+    }
+    dgpp::dsa_select_decode(fx.dq8.p, static_cast<const float*>(fx.dwf.p), fx.ri(), fx.ps(),
+        rows, fx.tab(), fx.bpr(), fx.dk.p, static_cast<const float*>(fx.dks.p), fx.epb, 32, 128,
+        k, 1, k, out, n, ws.p, entries, ctr, 0, stream, true);
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    const auto expected = download<int32_t>(ids, rows * k);
+    const auto lengths = download<int32_t>(counts, rows);
+    DGPP_CUDA_OK(cudaMemsetAsync(out, 0xa5, rows * k * sizeof(int32_t), stream));
+    DGPP_CUDA_OK(cudaMemsetAsync(n, 0xa5, rows * sizeof(int32_t), stream));
+    DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    require(download<int32_t>(ids, rows * k) == expected, "plain index logical IDs and padding");
+    require(download<int32_t>(counts, rows) == lengths, "plain index counts");
+  }
+  DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+  DGPP_CUDA_OK(cudaGraphDestroy(graph));
+  DGPP_CUDA_OK(cudaStreamDestroy(stream));
+}
+
+}  // namespace
+
+DGPP_TEST(csa2_plain_index_replays_per_request_pages_and_ties) { check_plain_index_replay(6); }
+
+DGPP_TEST(csa2_plain_wide_index_replays_per_request_pages_and_ties) {
+  for (int rows : {7, 15, 31, 48}) check_plain_index_replay(rows);
+}
 
 DGPP_TEST(csa2_selections_at_the_widened_budget) {
   // engine.index_topk 2048 (2026-10-18): the restricted and plain decode
@@ -1221,6 +1365,138 @@ DGPP_TEST(dsa_decode_tail_is_bitwise_the_five_kernels) {
   require(fused_dl<int32_t>(dca, size_t(rows)) == fused_dl<int32_t>(dcb, size_t(rows)), "the tail's window counts match");
   require(fused_dl<int64_t>(dea, size_t(rows)) == fused_dl<int64_t>(deb, size_t(rows)), "the tail's entry positions match");
   require(fused_dl<uint8_t>(dra, ring_bytes) == fused_dl<uint8_t>(drb, ring_bytes), "the tail's ring append is bitwise dsa_latent_append");
+}
+
+DGPP_TEST(csa2_tp2_split_layout_through_attention_finish) {
+  constexpr int heads = 32, latent = dgpp::kCsa2Latent, max_rows = 48;
+  constexpr int requests = 8, block = 128, blocks = 32, topk = 512;
+  constexpr int main_splits = 32, window_splits = 8, group = dgpp::kAttnSplitGroup;
+  const size_t elements = size_t(max_rows) * heads * latent;
+  const auto cache = [](LatentFormat format, int tokens, uint64_t seed) {
+    const auto values = random_bf16_bits(seed, int64_t(tokens) * latent, -1, 1);
+    const size_t stride = dgpp::latent_row_bytes(format, latent);
+    std::vector<uint8_t> encoded(tokens * stride);
+    for (int row = 0; row < tokens; ++row) {
+      float unused = 0;
+      dgpp::latent_quantize_row_host(format, values.data() + size_t(row) * latent,
+                                    latent, encoded.data() + row * stride, &unused);
+    }
+    return upload(encoded);
+  };
+  auto main_cache = cache(LatentFormat::kFp4Block, blocks * block, 21);
+  auto window_cache = cache(LatentFormat::kFp8Block, requests * block, 22);
+  auto q = upload(random_bf16_bits(23, elements, -1, 1));
+  auto main_table = upload([] {
+    std::vector<int32_t> table(requests * blocks);
+    for (int i = 0; i < requests * blocks; ++i) table[i] = i % blocks;
+    return table;
+  }());
+  std::vector<int32_t> owner(max_rows), window_table(requests), main_ids(max_rows * topk), window_ids(max_rows * block);
+  std::vector<int64_t> positions(max_rows);
+  for (int req = 0; req < requests; ++req) window_table[req] = req;
+  for (int row = 0; row < max_rows; ++row) {
+    owner[row] = row % requests;
+    positions[row] = 32768 + row;
+    for (int k = 0; k < topk; ++k) main_ids[row * topk + k] = (131 * row + 73 * k) % (blocks * block);
+    for (int k = 0; k < block; ++k) window_ids[row * block + k] = k;
+  }
+  auto d_owner = upload(owner), d_pos = upload(positions), d_main_ids = upload(main_ids);
+  auto d_window_ids = upload(window_ids), d_window_table = upload(window_table);
+  auto d_window_counts = upload(std::vector<int32_t>(max_rows, block));
+  auto d_sink = upload(std::vector<float>(heads, 0.f));
+  auto d_freq = upload(std::vector<float>(dgpp::kCsa2Rope / 2, 0.03125f));
+  struct Partials {
+    DevBuf m, l, c, gm, gl, gc, tickets;
+    explicit Partials(int splits)
+        : m(size_t(max_rows) * heads * splits * 4), l(m.bytes), c(m.bytes * latent),
+          gm(m.bytes / group), gl(gm.bytes), gc(c.bytes / group),
+          tickets(size_t(max_rows) * (splits / group) * 4) {
+      DGPP_CUDA_OK(cudaMemset(tickets.p, 0, tickets.bytes));
+    }
+  } main(main_splits), window(window_splits);
+  DevBuf out(elements * sizeof(uint16_t));
+  cudaStream_t compute, side;
+  cudaEvent_t fork, joined;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+  DGPP_CUDA_OK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
+  DGPP_CUDA_OK(cudaEventCreateWithFlags(&joined, cudaEventDisableTiming));
+  sync();
+  const char* omit_flag = std::getenv("DGPP_CSA2_OMIT_EMPTY_ATTENTION_VALUES");
+  const bool omit_empty = omit_flag && omit_flag[0] == '1' && omit_flag[1] == '\0';
+  const auto attend = [&](int rows, int splits, const DevBuf& encoded, LatentFormat format,
+                          const DevBuf& ids, const DevBuf& counts, const DevBuf& table,
+                          int stride, int per_request, int physical, Partials& partials, cudaStream_t stream) {
+    return dgpp::dsa_attn_listed(q.p, encoded.p, static_cast<int32_t*>(d_owner.p),
+        static_cast<int32_t*>(ids.p), stride, static_cast<int32_t*>(counts.p),
+        rows, splits, heads, latent, block, static_cast<int32_t*>(table.p),
+        per_request, 1.f / std::sqrt(float(latent)),
+        static_cast<float*>(partials.m.p), static_cast<float*>(partials.l.p), static_cast<float*>(partials.c.p),
+        stream, format, nullptr, 0, physical, group, static_cast<int32_t*>(partials.tickets.p),
+        static_cast<float*>(partials.gm.p), static_cast<float*>(partials.gl.p), static_cast<float*>(partials.gc.p),
+        omit_empty && format == LatentFormat::kFp4Block);
+  };
+  std::ofstream output;
+  const char* path = std::getenv("DGPP_TEST_ATTN_JOIN_OUTPUT");
+  if (path) output.open(path, std::ios::binary);
+  for (bool mixed : {true, false}) {
+    std::vector<int32_t> counts(max_rows, topk);
+    if (mixed) for (int row = 0; row < max_rows; row += 2) counts[row] = 3 + row;
+    auto d_counts = upload(counts);
+    for (int rows : {7, 15, 19, 24, 28, 31, 33, 41, 48}) {
+      cudaGraph_t graph;
+      cudaGraphExec_t exec;
+      // An empty group is allowed to retain stale values. NaNs make an
+      // accidental use visible even if the consumer multiplies by zero.
+      DGPP_CUDA_OK(cudaMemsetAsync(main.gc.p, 0xff, main.gc.bytes, compute));
+      DGPP_CUDA_OK(cudaStreamBeginCapture(compute, cudaStreamCaptureModeThreadLocal));
+      DGPP_CUDA_OK(cudaEventRecord(fork, compute));
+      DGPP_CUDA_OK(cudaStreamWaitEvent(side, fork, 0));
+      const bool win_ok = attend(rows, window_splits, window_cache, LatentFormat::kFp8Block,
+          d_window_ids, d_window_counts, d_window_table, block, 1, requests, window, side);
+      const bool main_ok = attend(rows, main_splits, main_cache, LatentFormat::kFp4Block,
+          d_main_ids, d_counts, main_table, topk, blocks, blocks, main, compute);
+      DGPP_CUDA_OK(cudaEventRecord(joined, side));
+      DGPP_CUDA_OK(cudaStreamWaitEvent(compute, joined, 0));
+      dgpp::csa2_attn_finish(static_cast<float*>(main.gm.p), static_cast<float*>(main.gl.p),
+          static_cast<float*>(main.gc.p), main_splits / group, static_cast<float*>(window.gm.p),
+          static_cast<float*>(window.gl.p), static_cast<float*>(window.gc.p), window_splits / group,
+          static_cast<float*>(d_sink.p), rows, heads, static_cast<int64_t*>(d_pos.p),
+          static_cast<float*>(d_freq.p), out.p, compute);
+      DGPP_CUDA_OK(cudaStreamEndCapture(compute, &graph));
+      require(win_ok && main_ok, "both flash attention launches accepted the TP2 geometry");
+      DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+      DGPP_CUDA_OK(cudaGraphLaunch(exec, compute));
+      DGPP_CUDA_OK(cudaStreamSynchronize(compute));
+      const size_t result_size = size_t(rows) * heads * latent;
+      const auto expected = download<uint16_t>(out, result_size);
+      if (omit_empty && mixed) {
+        // Row zero has three live splits in group zero. The first value
+        // of group one must still contain the poison written before replay.
+        uint32_t untouched;
+        DGPP_CUDA_OK(cudaMemcpy(&untouched, static_cast<float*>(main.gc.p) + heads * latent,
+                                sizeof(untouched), cudaMemcpyDeviceToHost));
+        require(untouched == 0xffffffffu, "empty group leaves its value partial untouched");
+      }
+      for (int repeat = 0; repeat < 16; ++repeat) DGPP_CUDA_OK(cudaGraphLaunch(exec, compute));
+      DGPP_CUDA_OK(cudaStreamSynchronize(compute));
+      require_bitwise("joined attention graph replay", download<uint16_t>(out, result_size).data(),
+                      expected.data(), result_size * sizeof(uint16_t));
+      require(std::any_of(expected.begin(), expected.end(), [](uint16_t v) { return (v & 0x7fff) != 0; }) &&
+                  std::all_of(expected.begin(), expected.end(), [](uint16_t v) { return (v & 0x7f80) != 0x7f80; }),
+              "joined attention produces finite nonzero output");
+      if (path) {
+        output.write(reinterpret_cast<const char*>(expected.data()), result_size * sizeof(uint16_t));
+        require(bool(output), "write joined attention output");
+      }
+      DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+      DGPP_CUDA_OK(cudaGraphDestroy(graph));
+    }
+  }
+  DGPP_CUDA_OK(cudaEventDestroy(joined));
+  DGPP_CUDA_OK(cudaEventDestroy(fork));
+  DGPP_CUDA_OK(cudaStreamDestroy(side));
+  DGPP_CUDA_OK(cudaStreamDestroy(compute));
 }
 
 int main() { return dgpp::test::run_all(); }

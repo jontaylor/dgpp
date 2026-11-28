@@ -16,6 +16,7 @@
 // prefetcher's, so every family and every rank reads the same cap.
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include <cuda_runtime.h>
@@ -65,6 +66,9 @@ class DraftHead {
   // declines quietly when `quiet` and the second one builds.
   bool init(const HeadMatrix& head, int max_rows, int rank, cudaStream_t stream, bool quiet = false);
   bool enabled() const { return blocks_ > 0; }
+  std::span<const uint32_t> codes() const {
+    return {screen_.codes, size_t(screen_.nb) * kHeadScreenBlock * (screen_.k / 16)};
+  }
   int blocks() const { return blocks_; }
   size_t bytes() const { return bytes_; }
   // The masked draft logits of `rows` bf16 hidden rows (stride `stride`

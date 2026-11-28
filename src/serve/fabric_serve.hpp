@@ -399,7 +399,8 @@ class JournalReader {
   // caller's stop flag fired; the two are indistinguishable to the
   // peer on purpose: both mean "the world is over, exit now".
   bool read_line(const std::function<bool()>& should_stop,
-                 std::string* line);
+                 std::string* line, bool work_pending = false);
+  void configure_active_receive(int busy_us);
   // Rank 0's connection is closed or reset (nothing consumed; pending
   // records read as alive). The in-tick watch's probe.
   bool rank0_closed() const { return conn_.peer_closed(); }
@@ -420,6 +421,7 @@ class JournalReader {
  private:
   dgpp::net::TcpConn conn_;
   std::string pending_;
+  bool timed_receive_ = false;
 };
 
 // The peer's startup hold: blocks until rank 0's warm record. Returns

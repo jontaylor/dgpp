@@ -1,4 +1,5 @@
 #include "loaders/expert_store.hpp"
+#include "loaders/exl3_prefill_reader.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -256,4 +257,132 @@ DGPP_TEST(expert_store_optional_trace_records_first_and_repeated_reads) {
         event[7] == r.file_offset, "trace preserves expert/chunk identity and bytes including rereads");
   }
   require(trace.peek() == std::char_traits<char>::eof(), "one event per successful record read");
+}
+
+DGPP_TEST(native_mx_image_is_one_aligned_record_per_expert) {
+  Fixture f;
+  auto id = f.identity;
+  id.hidden = 128;
+  id.chunk_intermediate = 64;
+  id.native_mx = true;
+  const auto layout = native_mx_record(id);
+  const uint64_t weights = 3 * 128 * 64;
+  require(layout.allocation_bytes == weights / 2 + weights / 64, "native code and scale bytes");
+  require(layout.record_bytes % 4096 == 0, "direct IO alignment");
+  std::vector<RecordKey> keys{{0, 0, 0, false}, {0, 1, 0, false}};
+  ExpertStoreBuilder output(f.path, id, keys);
+  PackedChunk body{layout, std::vector<uint8_t>(layout.allocation_bytes, 0x3c)};
+  output.write(0, body);
+  body.bytes.back() ^= 1;
+  output.write(1, body);
+  output.finish();
+  ExpertStore store(f.path, id, keys.size(), IoMode::kBuffered);
+  std::vector<uint8_t> bytes(layout.record_bytes);
+  store.read(1, bytes);
+  require(std::equal(body.bytes.begin(), body.bytes.end(), bytes.begin()), "native output bytes");
+  require(!store.can_split(0), "canonical projection offsets do not apply");
+  id.native_mx = false;
+  refuses([&] { ExpertStore other(f.path, id, keys.size(), IoMode::kBuffered); });
+}
+
+DGPP_TEST(exl3_prefill_reader_publishes_complete_experts_and_drains_failed_batches) {
+  Fixture f;
+  constexpr size_t page = 4096, experts = 19, bytes = experts * 3 * page;
+  std::vector<uint8_t> expected(bytes);
+  for (size_t i = 0; i < bytes; ++i) expected[i] = (i / page + i % 71) % 251;
+  { std::ofstream out(f.path, std::ios::binary); out.write(reinterpret_cast<const char*>(expected.data()), bytes); }
+  const int probe = ::open(f.path.c_str(), O_RDONLY | O_DIRECT);
+  if (probe < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) dgpp::test::skip("direct I/O unavailable");
+  require(probe >= 0, "open direct extent");
+  ::close(probe);
+  Exl3ShardFd file(f.path);
+  std::unique_ptr<uint8_t, decltype(&std::free)> dst(static_cast<uint8_t*>(std::aligned_alloc(page, bytes)), &std::free);
+  require(dst != nullptr, "aligned staging");
+  std::vector<Exl3PrefillReader::Job> jobs;
+  for (size_t e = 0; e < experts; ++e) {
+    Exl3PrefillReader::Job job{static_cast<int>(e), {}};
+    for (size_t p = 0; p < 3; ++p) {
+      const size_t offset = (3 * e + p) * page;
+      job.ranges[p] = {{file.fd, offset}, dst.get() + offset, page};
+    }
+    std::swap(job.ranges[1], job.ranges[2]);  // on-disk projection order differs from the compute order
+    jobs.push_back(job);
+  }
+  Exl3PrefillReader reader;
+  std::vector<bool> seen(experts);
+  const auto consume = [&](std::span<const int> completed) {
+    for (int e : completed) {
+      require(!seen.at(e), "expert issued twice");
+      const size_t offset = 3 * page * e;
+      require(std::memcmp(dst.get() + offset, expected.data() + offset, 3 * page) == 0, "partial expert issued");
+      seen[e] = true;
+    }
+  };
+  auto broken = jobs;
+  broken[2].ranges[1].source.offset = bytes;
+  refuses([&] { reader.run(broken, [] {}, [](std::span<const int>) {}); });
+  refuses([&] { reader.run(jobs, [] { throw std::runtime_error("resident launch failed"); }, consume); });
+  std::memset(dst.get(), 0, bytes);
+  const auto reads_before = reader.coalesced_reads();
+  reader.run(jobs, [] {}, consume);
+  require(std::all_of(seen.begin(), seen.end(), [](bool value) { return value; }), "missing expert");
+  require(reader.coalesced_reads() - reads_before == (coalesce_exl3_projections() ? experts : 0),
+          "contiguous projections use one read per complete expert when enabled");
+
+  broken[0].ranges[1].source.offset = bytes;
+  refuses([&] { reader.run({broken.data(), 2}, [] {}, [](std::span<const int>) {}, 1); });
+  std::fill(seen.begin(), seen.end(), false);
+  std::memset(dst.get(), 0, bytes);
+  const auto small_reads_before = reader.coalesced_reads();
+  reader.run({jobs.data(), 2}, [] {}, consume, 1);
+  require(seen[0] && seen[1], "small decode batch lost an expert after failure");
+  require(reader.coalesced_reads() - small_reads_before ==
+              (coalesce_exl3_projections() && !parallel_exl3_projections() ? 2 : 0),
+          "small decode batch uses the requested read schedule");
+
+  const std::array<int, 2> cached{0, 1};
+  std::fill(seen.begin(), seen.end(), false);
+  reader.run({}, [] {}, consume, 1, cached);
+  require(seen[0] && seen[1], "retained-only wave must still issue its experts");
+  std::fill(seen.begin(), seen.end(), false);
+  refuses([&] {
+    reader.run({jobs.data() + 2, 2}, [] {},
+               [](std::span<const int>) { throw std::runtime_error("service launch failed"); }, 1, cached);
+  });
+  reader.run({jobs.data() + 2, 2}, [] {}, consume, 1, cached);
+  require(seen[0] && seen[1] && seen[2] && seen[3], "cached and SSD completions must publish exactly once");
+
+  auto bad_single = jobs[0];
+  bad_single.ranges[1].source.offset = bytes;
+  refuses([&] { reader.run({&bad_single, 1}, [] {}, [](std::span<const int>) {}, 1); });
+  const auto limited_before = reader.limited_notifications();
+  for (int i = 0; i < 64; ++i) {
+    const size_t e = i % experts;
+    seen[e] = false;
+    std::memset(dst.get() + 3 * page * e, 0, 3 * page);
+    reader.run({jobs.data() + e, 1}, [] {}, consume, 1);
+    require(seen[e], "repeated single-expert decode lost a notification");
+  }
+  const char* limit = std::getenv("DGPP_EXL3_DECODE_NOTIFY_COUNT");
+  const bool limited = limit && std::string_view(limit) == "1";
+  require(reader.limited_notifications() - limited_before == (limited ? 64 : 0),
+          "single-expert windows use the requested notification policy");
+
+  // Exercise both completion paths in the same batch, including failure
+  // draining and the boundary where there are no spare projection workers.
+  broken = jobs;
+  broken[3].ranges[1].source.offset = bytes;
+  refuses([&] { reader.run({broken.data(), 4}, [] {}, [](std::span<const int>) {}, 1); });
+  for (size_t count : {3, 4, 5, 6, 7, 8}) {
+    std::fill(seen.begin(), seen.end(), false);
+    std::memset(dst.get(), 0, bytes);
+    const auto before = reader.coalesced_reads();
+    reader.run({jobs.data(), count}, [] {}, consume, 1);
+    require(std::all_of(seen.begin(), seen.begin() + count, [](bool value) { return value; }),
+            "decode batch lost an expert after failure");
+    const bool fill = parallel_exl3_projections() && fill_exl3_projection_readers();
+    const size_t split = fill ? (Exl3PrefillReader::workers - count) / 2 : 0;
+    require(reader.coalesced_reads() - before == (coalesce_exl3_projections() ? count - split : 0),
+            "decode batch must coalesce every expert that does not use the spare workers");
+  }
 }

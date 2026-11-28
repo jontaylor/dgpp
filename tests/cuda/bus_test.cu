@@ -571,16 +571,29 @@ void scenario_collective_progress() {
   if (buses.size() != 2) return;
   constexpr size_t bulk_elems = 16384;
   uint16_t* data[2]{};
+  cudaStream_t streams[2]{};
   for (int rank = 0; rank < 2; ++rank) {
+    CHECK(cudaStreamCreateWithFlags(&streams[rank], cudaStreamNonBlocking) == cudaSuccess, "progress stream");
     CHECK(cudaMalloc(&data[rank], bulk_elems * 2) == cudaSuccess, "progress alloc");
     CHECK(cudaMemset(data[rank], 0, bulk_elems * 2) == cudaSuccess, "progress zero");
     CHECK(buses[rank]->completion_epoch().load() == 0, "startup is not completed work");
   }
   std::string error;
+  // Leave a recorded id with no executable. Holding back rank 1 below makes
+  // the host and stream submissions deterministically outstanding on rank 0.
+  cudaGraph_t graph = nullptr;
+  CHECK(buses[0]->graph_record_begin(&error), "progress record begin: " + error);
+  CHECK(cudaStreamBeginCapture(streams[0], cudaStreamCaptureModeThreadLocal) == cudaSuccess, "progress capture");
+  CHECK(buses[0]->allreduce_record(streams[0], data[0], data[0], 4096, &error), "progress record: " + error);
+  CHECK(cudaStreamEndCapture(streams[0], &graph) == cudaSuccess, "progress capture end");
+  CHECK(buses[0]->graph_record_end(&error), "progress record end: " + error);
+  if (graph) cudaGraphDestroy(graph);
   const uint64_t first = buses[0]->allreduce(data[0], data[0], 4096, &error);
   CHECK(first != 0, "progress submit: " + error);
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   CHECK(buses[0]->completion_epoch().load() == 0, "submission/polling is not completion");
+  CHECK(!buses[0]->graph_record_begin(&error, 0, true) && error.find("eager collective") != std::string::npos,
+        "replacement must refuse the outstanding host collective: " + error);
   const uint64_t second = buses[1]->allreduce(data[1], data[1], 4096, &error);
   CHECK(second != 0, "progress peer submit: " + error);
   CHECK(buses[0]->wait_allreduce(first, 15000).ok, "progress rank 0 completion");
@@ -596,11 +609,24 @@ void scenario_collective_progress() {
           "bulk progress completion: " + error);
     CHECK(buses[rank]->completion_epoch().load() == 2, "bulk completion must advance once");
   }
+  for (int rank = 0; rank < 2; ++rank) {
+    CHECK(buses[rank]->allreduce_stream(streams[rank], data[rank], data[rank], 4096, &error) != 0,
+          "stream progress submit: " + error);
+    if (rank == 0)
+      CHECK(!buses[0]->graph_record_begin(&error, 0, true) && error.find("stream collectives") != std::string::npos,
+            "replacement must refuse the outstanding stream collective: " + error);
+  }
+  for (int rank = 0; rank < 2; ++rank) {
+    CHECK(cudaStreamSynchronize(streams[rank]) == cudaSuccess && buses[rank]->allreduce_settle(15000, &error),
+          "stream progress completion: " + error);
+    CHECK(buses[rank]->completion_epoch().load() == 3, "stream completion must advance once");
+    cudaStreamDestroy(streams[rank]);
+  }
   // A missing peer causes a real failed flight, not a successful heartbeat.
   const uint64_t stalled = buses[0]->allreduce(data[0], data[0], 4096, &error);
   CHECK(stalled != 0, "stalled progress submit: " + error);
   CHECK(!buses[0]->wait_allreduce(stalled, 15000).ok, "missing peer should fail");
-  CHECK(buses[0]->completion_epoch().load() == 2, "failed flight must not advance progress");
+  CHECK(buses[0]->completion_epoch().load() == 3, "failed flight must not advance progress");
   for (auto& bus : buses) bus->quiesce();
   for (auto& bus : buses) bus->stop();
   for (auto* buffer : data) cudaFree(buffer);
@@ -1383,6 +1409,10 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
       // Harness sends stay closed for the era's lifetime (coll_mode);
       // eager collectives are the ones that reopen between windows.
       std::string pin_error;
+      if (bus.graph_record_begin(&pin_error, 0))
+        fail("ordinary record begin accepted a duplicate variant");
+      if (bus.graph_record_begin(&pin_error, 1, /*replace=*/true))
+        fail("replacement accepted an unrecorded variant");
       std::vector<uint64_t> payload(8);
       if (bus.send(world == 2 ? 1 - my_rank : 1, payload.data(), 64,
                    BusMessageClass::kLatency, &pin_error) != 0 ||
@@ -1398,16 +1428,23 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
         fail("graph instantiate failed");
       }
     }
-    // A second, shorter/narrower shape gets its own cell slab. Replaying it
-    // once before variant 0 pins selection in both directions and, because
-    // its generation count differs, catches using the newly selected G when
-    // waiting for the previous window.
-    cudaGraph_t alt_graph = nullptr;
+    // Replay a narrow shape, retire its exec, then reuse its id and cells for
+    // a wider shape with more nodes. Variant 0 stays available throughout.
     cudaGraphExec_t alt_exec = nullptr;
-    const int alt_gens = gens_per_step - 3;
-    const size_t alt_elems = std::max<size_t>(2, (elems / 2) & ~size_t{1});
-    if (failures == 0) {
-      if (!bus.graph_record_begin(&error, /*variant=*/1)) {
+    std::vector<uint16_t> got(elems, 0);
+    for (const bool replace : {false, true}) {
+      if (failures != 0) break;
+      if (replace) {
+        if (cudaGraphExecDestroy(alt_exec) != cudaSuccess) {
+          fail("second graph variant exec destroy failed");
+          break;
+        }
+        alt_exec = nullptr;
+      }
+      const int alt_gens = replace ? gens_per_step - 3 : 1;
+      const size_t alt_elems = replace ? std::max<size_t>(2, (elems / 2) & ~size_t{1}) : 2;
+      cudaGraph_t alt_graph = nullptr;
+      if (!bus.graph_record_begin(&error, /*variant=*/1, replace)) {
         fail("second graph variant record_begin rejected: " + error);
       } else {
         const cudaError_t cap = cudaStreamBeginCapture(
@@ -1429,20 +1466,19 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
               alt_graph == nullptr)
             fail("second graph variant capture end failed");
         }
-        if (failures == 0 && !bus.graph_record_end(&error))
+        if (!bus.graph_record_end(&error))
           fail("second graph variant record_end rejected: " + error);
       }
       if (failures == 0 &&
           cudaGraphInstantiate(&alt_exec, alt_graph, nullptr, nullptr, 0) !=
               cudaSuccess)
         fail("second graph variant instantiate failed");
-    }
-    if (exec != nullptr && alt_exec != nullptr) {
-      std::vector<double> step_us;
-      std::vector<uint16_t> got(elems, 0);
-      std::vector<uint16_t> bulk_got(bulk_elems, 0);
+      if (alt_graph) cudaGraphDestroy(alt_graph);
+      if (failures != 0) break;
       const uint64_t completions_before = bus.completion_epoch().load();
-      if (!bus.graph_replay_arm(&error, /*variant=*/1)) {
+      if (cudaMemsetAsync(dev_dst, 0, elems * 2, stream) != cudaSuccess) {
+        fail("second graph variant destination reset failed");
+      } else if (!bus.graph_replay_arm(&error, /*variant=*/1)) {
         fail("second graph variant arm rejected: " + error);
       } else if (cudaGraphLaunch(alt_exec, stream) != cudaSuccess ||
                  cudaStreamSynchronize(stream) != cudaSuccess) {
@@ -1460,6 +1496,10 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
       }
       if (failures == 0 && bus.completion_epoch().load() != completions_before + alt_gens)
         fail("graph completions did not advance progress once per generation");
+    }
+    if (exec != nullptr && alt_exec != nullptr && failures == 0) {
+      std::vector<double> step_us;
+      std::vector<uint16_t> bulk_got(bulk_elems, 0);
       for (int replay = 0; replay < 2 + replays && failures == 0; ++replay) {
         if (!bus.graph_replay_arm(&error)) {
           fail("arm rejected: " + error);
@@ -1470,6 +1510,8 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
         // and coll_mu-serialized, so pinning here is race-free.
         if (replay == 3 && my_rank == 0) {
           std::string pin_error;
+          if (bus.graph_record_begin(&pin_error, 1, /*replace=*/true))
+            fail("replacement accepted while another variant was armed");
           if (bus.allreduce(dev_src, dev_dst, elems, &pin_error) != 0 ||
               pin_error.find("armed") == std::string::npos)
             fail("eager allreduce during an armed window not rejected: " +
@@ -1550,6 +1592,8 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
             if (handout == nullptr) {
               fail("mixed-era stage_next rejected: " + eager_error);
             } else {
+              if (bus.graph_record_begin(&eager_error, 1, /*replace=*/true))
+                fail("replacement accepted with a staging handout held");
               std::memcpy(handout, host_src.data(), elems * 2);
               const uint64_t id = bus.allreduce_staged(elems, &eager_error);
               if (id == 0) {
@@ -1608,7 +1652,6 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
     // the windows in arm order. Bitwise against the eager bytes every
     // round.
     if (exec != nullptr && alt_exec != nullptr && failures == 0) {
-      std::vector<uint16_t> got(elems, 0);
       for (int round = 0; round < 6 && failures == 0; ++round) {
         if (!bus.graph_replay_arm(&error, /*variant=*/1)) {
           fail("pipelined arm (variant 1) rejected: " + error);
@@ -1683,9 +1726,22 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
                       my_rank);
       }
     }
+    if (alt_exec != nullptr) {
+      if (cudaGraphExecDestroy(alt_exec) != cudaSuccess) {
+        fail("second graph variant exec destroy failed");
+      } else if (failures == 0) {
+        // The window two arms back used variant 1. Its historical range must
+        // still let variant 0 replay after an empty replacement retires 1.
+        if (!bus.graph_record_begin(&error, 1, /*replace=*/true))
+          fail("replacement begin rejected: " + error);
+        else if (bus.graph_record_end(&error) || bus.graph_replay_arm(&error, 1))
+          fail("empty replacement published an armable plan");
+        else if (!bus.graph_replay_arm(&error, 0) || cudaGraphLaunch(exec, stream) != cudaSuccess ||
+                 cudaStreamSynchronize(stream) != cudaSuccess || !bus.graph_replay_finish(30000, &error))
+          fail("surviving variant replay after empty replacement failed: " + error);
+      }
+    }
     if (exec != nullptr) cudaGraphExecDestroy(exec);
-    if (alt_exec != nullptr) cudaGraphExecDestroy(alt_exec);
-    if (alt_graph) cudaGraphDestroy(alt_graph);
     if (graph) cudaGraphDestroy(graph);
   }
 
@@ -2204,14 +2260,28 @@ void scenario_world_of_one() {
   cudaGraphDestroy(graph);
   cudaStreamDestroy(stream);
   CHECK(bus.graph_record_end(&err), "record end: " + err);
+  CHECK(!bus.graph_record_begin(&err, 0), "an ordinary begin must refuse a recorded variant");
+  CHECK(!bus.graph_record_begin(&err, 1, true), "replacement must refuse an unused variant");
+  CHECK(!bus.graph_record_begin(&err, -1, true), "replacement must refuse a negative variant");
+  CHECK(!bus.graph_record_begin(&err, dgpp::net::kBusMaxGraphVariants, true), "replacement must refuse the upper bound");
   CHECK(!bus.graph_replay_finish(1000, &err), "finish without an armed window must refuse");
   CHECK(bus.graph_replay_arm(&err, 0), "arm: " + err);
   CHECK(bus.graph_replay_arm(&err, 0), "a second arm (the pipelined replay): " + err);
   CHECK(bus.stage_next(&err) == nullptr, "no handout while a window is armed");
   CHECK(bus.graph_replay_finish(1000, &err), "finish 1: " + err);
+  CHECK(!bus.graph_record_begin(&err, 0, true), "replacement must wait for both windows to finish");
   CHECK(bus.graph_replay_finish(1000, &err), "finish 2: " + err);
   CHECK(bus.graph_record_begin(&err, 1), "a second variant records between windows: " + err);
+  CHECK(!bus.graph_record_begin(&err, 0, true), "replacement must refuse an open session");
   CHECK(bus.graph_record_end(&err), "record end 2: " + err);
+  CHECK(bus.stage_next(&err) != nullptr, "stage before replacement: " + err);
+  CHECK(!bus.graph_record_begin(&err, 0, true), "replacement must refuse a held handout");
+  id = bus.allreduce_staged(elems, &err);
+  CHECK(!bus.graph_record_begin(&err, 0, true), "replacement must refuse a pending eager collective");
+  CHECK(id != 0 && bus.wait_allreduce(id, 1000).ok, "retire staged collective");
+  CHECK(bus.graph_record_begin(&err, 0, true) && bus.graph_record_end(&err), "replace retired variant: " + err);
+  CHECK(bus.graph_replay_arm(&err, 0) && bus.graph_replay_finish(1000, &err), "replay replaced variant: " + err);
+  CHECK(bus.graph_replay_arm(&err, 1) && bus.graph_replay_finish(1000, &err), "replay other variant: " + err);
   bus.stop();
   CHECK(bus.allreduce(src, src, elems, &err) == 0, "a stopped bus refuses");
   cudaFree(src);

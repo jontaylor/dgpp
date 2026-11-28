@@ -199,8 +199,21 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
   const int group = lane / 4, part = lane % 4;
   const int steps = (k + BK - 1) / BK, scale_stride = k / 32;
   auto issue = [&](int step, int slot) {
+    if constexpr (Verify) {
+      static_assert(StageScales && BK == 64 && BN == 128);
+      // Each 64-channel slab has 32 packed scale bytes per K32 group.
+      // Copy both K groups alongside the weights, then decode just the
+      // scale nibble that each MMA lane consumes.
+      constexpr int slabs = BN / 64;
+      if (tid < 4 * slabs) {
+        const int slab = (tid / 2) % slabs, kc = tid / (2 * slabs);
+        const auto* src = w_scales + size_t(2 * step + kc) * (view.fp4_packed_rows / 2)
+                          + physical_row(slab * 64) / 2 + (tid % 2) * 16;
+        copy16(smem + slot * slot_bytes + data_bytes + BM * 4 + tid * 16, src, true);
+      }
+    }
     if constexpr (StageScales) {
-      for (int r = tid; r < BM + BN; r += threads) {
+      for (int r = tid; r < (Verify ? BM : BM + BN); r += threads) {
         const bool is_a = r < BM;
         const int gr = is_a ? m0 + r : physical_row(r - BM);
         uint16_t pair = 0x7f7f;
@@ -254,7 +267,17 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
           const bool valid = Paired || (n0 + nc * 64 < n && pk < k);
           const size_t word =
               (size_t(pk / 16) * (view.fp4_packed_rows / 64) + pn / 64) * 128 + (at % 32) * 4;
-          copy16(smem + slot * slot_bytes + BM * stride + at * 16, valid ? w + word * 4 : w, valid);
+          auto* dst = smem + slot * slot_bytes + BM * stride + at * 16;
+          if constexpr (Verify) {
+            // Verification uses whole N64/K16 slabs. Let a consumed weight
+            // line yield L2 space to the reused activation and scale data.
+            const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+            asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_first.b64 p, 1.0; "
+                         "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, 16, p; }"
+                         :: "r"(address), "l"(w + word * 4));
+          } else {
+            copy16(dst, valid ? w + word * 4 : w, valid);
+          }
           if constexpr (Schedule & kPrefetchWeights) {
             const int next_k = pk + BK * (Stages + 1);
             if (valid && at % 8 == 0 && next_k < k) {
@@ -278,6 +301,12 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
                            : 0;
         const uint8_t* src = is_a ? a + size_t(ar) * k + step * BK + col
                                   : weight_ptr(valid ? global_row : 0, step * BK + col * 2);
+        if constexpr (Paired && !Verify && BM == 128 && Stages == 2) {
+          // All paired gate/up column tiles reuse the same gathered activation.
+          // Protect one 128-byte line across the two adjacent K64 steps.
+          if (is_a && valid && col == 0 && !(step & 1))
+            asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(src));
+        }
         copy16(dst, valid ? src : (is_a ? a : w), valid);
         if constexpr (Schedule & kPrefetchWeights) {
           if (!is_a && col == 0 && valid && step % 4 == 0) {
@@ -407,7 +436,11 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
           bf[j][1] = *reinterpret_cast<const uint32_t*>(p + 16);
         }
         const int scale_row = n0 + row;
-        if constexpr (StageScales)
+        if constexpr (Verify) {
+          const int pn = fp4_layout::swap_scale_pair(fp4_layout::transpose_scale_block(row));
+          const auto* packed = sa + data_bytes + BM * 4 + (kk / 32) * (BN / 2);
+          bs[j] = fp4_layout::mx_scale(packed, pn, true);
+        } else if constexpr (StageScales)
           bs[j] = smem[(step % kStages) * slot_bytes + data_bytes + (BM + row) * 4 + kk / 32];
         else {
           bs[j] = scale_row < n

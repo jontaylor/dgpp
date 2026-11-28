@@ -16,6 +16,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
+#include "models/dsv41/engram_tables.hpp"
 #include "models/dsv41/nvfp4_scales.hpp"
 
 namespace dgpp {
@@ -360,12 +361,12 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       fail("EXL3 suh / svh geometry mismatch on " + base);
     return f;
   }
-  Exl3Matrix alloc_exl3(int64_t rows, int64_t cols, int bits) {
+  Exl3Matrix alloc_exl3(int64_t rows, int64_t cols, int bits, bool mapped) {
     Exl3Matrix m;
     m.rows = rows;
     m.cols = cols;
     m.bits = bits;
-    m.tiles = static_cast<const uint8_t*>(bump.alloc(m.tiles_bytes()));
+    if (!mapped) m.tiles = static_cast<const uint8_t*>(bump.alloc(m.tiles_bytes()));
     m.suh = static_cast<const uint16_t*>(bump.alloc(m.suh_bytes()));
     m.svh = static_cast<const uint16_t*>(bump.alloc(m.svh_bytes()));
     return m;
@@ -395,23 +396,54 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       check_range(base, start, count, f.K);
       cols += count;
     }
-    Exl3Matrix m = alloc_exl3(rows, cols, f.bits);
+    const auto& e = *f.trellis;
+    const bool prepared = cfg.exl3_image_rank >= 0 && e.cls == Dsv41WeightClass::RoutedExpert &&
+                          !cfg.is_draft(e.layer);
+    const bool mapped = prepared && (cfg.exl3_global_lru ||
+        cfg.exl3_mapped.at(static_cast<size_t>(e.layer) * cfg.n_routed_experts + e.expert));
+    Exl3Matrix m = alloc_exl3(rows, cols, f.bits, mapped);
     const size_t tb = exl3_tile_bytes(f.bits);
     const int64_t kt_full = f.K / kExl3Tile, nt_full = f.N / kExl3Tile, ktn = cols / kExl3Tile;
     if (copy) {
-      const TensorInfo& tt = source(f.trellis->name);
+      const TensorInfo& tt = mapped ? *tensors.at(e.name) : source(e.name);
       const TensorInfo& ts = source(f.suh->name);
       const TensorInfo& tv = source(f.svh->name);
       check_marker(f, base);
-      uint8_t* ht = bump.host(const_cast<uint8_t*>(m.tiles));
-      const uint8_t* src = static_cast<const uint8_t*>(tt.data);
-      for (int64_t nt = row0 / kExl3Tile; nt < (row0 + rows) / kExl3Tile; ++nt) {
-        uint8_t* dst_row = ht + static_cast<size_t>(nt - row0 / kExl3Tile) * static_cast<size_t>(ktn) * tb;
-        int64_t at = 0;
-        for (const auto& [start, count] : ranges) {
-          for (int64_t kt = start / kExl3Tile; kt < (start + count) / kExl3Tile; ++kt, ++at)
-            std::memcpy(dst_row + static_cast<size_t>(at) * tb,
-                        src + (static_cast<size_t>(kt) * static_cast<size_t>(nt_full) + static_cast<size_t>(nt)) * tb, tb);
+      if (prepared) {
+        if (tt.nbytes() != m.tiles_bytes() || (tt.data_begin & 15))
+          fail("invalid prepared EXL3 extent for " + e.name);
+        const bool adaptive = !out.moe.exl3_sources.empty();
+        if (mapped || adaptive) {
+          auto& mapping = out.moe.exl3_file_maps[tt.owner->path()];
+          if (!mapping) mapping = tt.owner->map_for_execution();
+          const uint8_t* file = mapping.get() + tt.data_begin;
+          if (mapped) m.tiles = file;
+          const size_t projection = base.ends_with(".w1") ? 0 : base.ends_with(".w3") ? 1 : 2;
+          if (!out.moe.exl3_extents.empty()) {
+            if ((tt.data_begin | tt.nbytes()) % 4096)
+              fail("EXL3 direct prefill needs aligned packed trellises: " + e.name);
+            auto& fd = out.moe.exl3_read_fds[tt.owner->path()];
+            if (!fd) fd = std::make_shared<expert::Exl3ShardFd>(tt.owner->path());
+            out.moe.exl3_extents.at(size_t(e.expert) * 3 + projection) = {fd->fd, tt.data_begin};
+          }
+          if (adaptive) {
+            out.moe.exl3_sources.at(size_t(e.expert) * 3 + projection) = file;
+          }
+        }
+        if (!mapped) {
+          std::memcpy(bump.host(const_cast<uint8_t*>(m.tiles)), tt.data, tt.nbytes());
+        }
+      } else {
+        uint8_t* ht = bump.host(const_cast<uint8_t*>(m.tiles));
+        const uint8_t* src = static_cast<const uint8_t*>(tt.data);
+        for (int64_t nt = row0 / kExl3Tile; nt < (row0 + rows) / kExl3Tile; ++nt) {
+          uint8_t* dst_row = ht + static_cast<size_t>(nt - row0 / kExl3Tile) * static_cast<size_t>(ktn) * tb;
+          int64_t at = 0;
+          for (const auto& [start, count] : ranges) {
+            for (int64_t kt = start / kExl3Tile; kt < (start + count) / kExl3Tile; ++kt, ++at)
+              std::memcpy(dst_row + static_cast<size_t>(at) * tb,
+                          src + (static_cast<size_t>(kt) * static_cast<size_t>(nt_full) + static_cast<size_t>(nt)) * tb, tb);
+          }
         }
       }
       uint16_t* hs = bump.host(const_cast<uint16_t*>(m.suh));
@@ -423,12 +455,12 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       }
       std::memcpy(bump.host(const_cast<uint16_t*>(m.svh)), static_cast<const uint8_t*>(tv.data) + static_cast<size_t>(row0) * 2,
                   static_cast<size_t>(rows) * 2);
-      consumed(tt);
+      if (!mapped) consumed(tt);
       consumed(ts);
       consumed(tv);
     }
     (void)kt_full;
-    note_read(*f.trellis, static_cast<size_t>(rows / kExl3Tile) * static_cast<size_t>(ktn) * tb);
+    if (!mapped) note_read(*f.trellis, m.tiles_bytes());
     note_read(*f.suh, static_cast<size_t>(cols) * 2);
     note_read(*f.svh, static_cast<size_t>(rows) * 2);
     note_read(*f.marker, 4);
@@ -611,6 +643,10 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       m.router = load_f16_as_bf16_checked(p + "gate.weight");
       m.router_bias = load_f16_as_f32(p + "gate.bias");
       m.experts_x.resize(static_cast<size_t>(E) * 3);
+      if (!cfg.exl3_global_lru && cfg.exl3_request_window_seconds && cfg.exl3_stage_demands && !draft)
+        m.exl3_sources.resize(m.experts_x.size());
+      if (expert::direct_exl3_staging() && cfg.exl3_stage_demands && !draft)
+        m.exl3_extents.resize(m.experts_x.size());
       for (int e = 0; e < E; ++e) {
         const std::string ep = p + "experts." + std::to_string(e) + ".";
         Exl3Matrix* t = m.experts_x.data() + static_cast<size_t>(e) * 3;
@@ -619,6 +655,30 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
         t[0] = load_exl3_rows(ep + "w1", e0, en);  // gate
         t[1] = load_exl3_rows(ep + "w3", e0, en);  // up
         t[2] = load_exl3_cols(ep + "w2", e0, en);  // down
+      }
+      if (cfg.exl3_stage_demands && !draft) {
+        if (cfg.exl3_global_lru) m.exl3_global_layer = layer;
+        const size_t page = cfg.exl3_global_lru ? size_t(sysconf(_SC_PAGESIZE)) : 1;
+        m.exl3_stage_offsets.assign(m.experts_x.size(), SIZE_MAX);
+        size_t offset = 0;
+        for (int e = 0; e < E; ++e) {
+          if (!cfg.exl3_global_lru && !cfg.exl3_mapped.at(static_cast<size_t>(layer) * E + e)) continue;
+          offset += (page - offset % page) % page;
+          const size_t base = 3 * static_cast<size_t>(e);
+          std::array<size_t, 3> order{base, base + 1, base + 2};
+          if (!m.exl3_extents.empty() && expert::coalesce_exl3_projections()) {
+            // Keep logical projection indices in the views, but lay out the
+            // cold staging slots in file order for contiguous direct reads.
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+              return m.exl3_extents[a].offset < m.exl3_extents[b].offset;
+            });
+          }
+          for (const size_t i : order) {
+            m.exl3_stage_offsets[i] = offset;
+            offset += m.experts_x[i].tiles_bytes();
+          }
+        }
+        if (!offset) m.exl3_stage_offsets.clear();
       }
       int64_t s0 = 0, sn = 0;
       exl3_expert_block_split(cfg.shared_expert_inter(), geo.world, geo.rank, layer & 1, s0, sn);
@@ -938,7 +998,9 @@ template class ResidentLayerStream<Dsv41LoaderFamily>;
 // ---- the Engram table mapping --------------------------------------------------
 
 Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t payload_begin,
-                                           uint64_t scale_begin, int64_t rows, int head_dim, bool mxfp4)
+                                           uint64_t scale_begin, int64_t rows, int head_dim, bool mxfp4,
+                                           std::span<const DirectRowCache::ScaleRows> rank_ranges,
+                                           const std::string& packed_path)
     : payload_begin_(payload_begin), scale_begin_(scale_begin), rows_(rows), head_dim_(head_dim), mxfp4_(mxfp4) {
   if (rows <= 0 || head_dim <= 0 || head_dim % 32 != 0)
     throw std::invalid_argument("Dsv41EngramTableMmap: bad geometry");
@@ -967,13 +1029,39 @@ Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t pay
   // Rows are read one at a time from anywhere in ~95 GB: no readahead.
   madvise(base_, len_, MADV_RANDOM);
   try {
-    if (direct_engram_enabled())
+    if (direct_engram_enabled()) {
+      const DirectRowCache::PackedLayout packed{packed_path, rank_ranges};
       direct_rows_ = std::make_unique<DirectRowCache>(path, payload_begin_, scale_begin_, rows_,
-                                                    payload_row_bytes(), head_dim_/32);
+                                                    payload_row_bytes(), head_dim_/32,
+                                                    packed_path.empty() ? nullptr : &packed);
+      if (packed_path.empty() && !rank_ranges.empty()) {
+        const long page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0) throw std::runtime_error("Engram: cannot determine page size while preloading scales");
+        // These are contiguous rank ranges. Allow readahead for this one
+        // startup copy, then release the file pages behind the anonymous copy.
+        madvise(base_, len_, MADV_SEQUENTIAL);
+        direct_rows_->retain_scales(rank_ranges, base_ + scale_begin_, DirectRowCache::packed_resident_scales());
+        for (const auto& [first, count] : rank_ranges) {
+          const uint64_t begin = scale_begin_ + first * (head_dim_ / 32);
+          const uint64_t end = begin + count * (head_dim_ / 32);
+          const uint64_t lo = begin / page * page;
+          madvise(base_ + lo, end - lo, MADV_DONTNEED);
+          posix_fadvise(fd_, lo, end - lo, POSIX_FADV_DONTNEED);
+        }
+        madvise(base_, len_, MADV_RANDOM);
+      }
+    }
   } catch (...) { munmap(base_, len_); ::close(fd_); throw; }
 }
 
 Dsv41EngramTableMmap::~Dsv41EngramTableMmap() {
+  if (direct_rows_) {
+    const auto stats = direct_rows_->stats();
+    DGPP_LOG_INFO("Engram direct I/O: {} reads, {} bytes, {} row hits, {} row misses",
+                  stats.reads, stats.bytes, stats.hits, stats.misses);
+    if (const auto gathers = direct_rows_->aio_gathers())
+      DGPP_LOG_INFO("Engram asynchronous I/O: {} gathers", gathers);
+  }
   if (base_) munmap(base_, len_);
   if (fd_ >= 0) ::close(fd_);
 }
@@ -1062,11 +1150,14 @@ Dsv41LayerStream::Dsv41LayerStream(const Dsv41TextConfig& cfg, const std::string
                                              resident_mtp) {
   // The whole-layer image ABI contains all routed weights. Keep paged
   // backbones out of that cache namespace until it has an explicit plan key.
-  if (!cfg.runtime_page_experts) open_resident_image();
+  if (cfg.exl3_image_rank >= 0) {
+    if (world != 2 || rank != cfg.exl3_image_rank)
+      throw std::runtime_error("prepared EXL3 image belongs to a different TP rank");
+  } else if (!cfg.runtime_page_experts) open_resident_image();
 }
 
 std::shared_ptr<expert::ExpertStore> Dsv41LayerStream::prepare_expert_image(
-    const std::string& path, uint64_t chunk_intermediate, bool include_draft, expert::IoMode mode) {
+    const std::string& path, uint64_t chunk_intermediate, bool include_draft, expert::IoMode mode, bool native_mx) {
   if (!cfg_.runtime_page_experts || sources_released_)
     throw std::logic_error("dsv41 loader: prepare expert image requires live paged source mappings");
   std::ifstream input(std::filesystem::path(checkpoint_dir_) / "config.json", std::ios::binary);
@@ -1074,7 +1165,7 @@ std::shared_ptr<expert::ExpertStore> Dsv41LayerStream::prepare_expert_image(
   const std::string config_json((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
   if (!input.eof() && input.fail()) throw std::runtime_error("dsv41 loader: cannot finish reading expert source config");
   return dsv41_prepare_expert_image(path, cfg_, config_json, tensors_, rank_, world_,
-                                   chunk_intermediate, include_draft, mode);
+                                   chunk_intermediate, include_draft, mode, native_mx);
 }
 
 void Dsv41LayerStream::set_resident_image_dir(const std::string& dir) { resident_image_dir_storage() = dir; }
@@ -1082,7 +1173,7 @@ const std::string& Dsv41LayerStream::resident_image_dir() { return resident_imag
 void Dsv41LayerStream::set_engram_source_dir(const std::string& dir) { engram_source_dir_storage() = dir; }
 const std::string& Dsv41LayerStream::engram_source_dir() { return engram_source_dir_storage(); }
 
-const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
+const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables(const Dsv41EngramSidecar* sidecar) {
   if (engram_loaded_ || cfg_.engram_layer_ids.empty()) return engram_;
   if (sources_released_)
     throw std::runtime_error("dsv41 loader: load_engram_tables after the checkpoint sources were released");
@@ -1096,6 +1187,32 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
     for (int hl = 0; hl < engram_.heads_local; ++hl)
       engram_.sel.push_back(n * engram_.heads + engram_.head_begin + hl);
   engram_.tables.clear();
+  const char* packed_dir = std::getenv("DGPP_ENGRAM_PACKED_DIR");
+  const bool packed = packed_dir && *packed_dir;
+  const size_t budget = DirectRowCache::resident_scale_budget();
+  if (packed && (!direct_engram_enabled() || budget))
+    throw std::invalid_argument("Engram packed images require direct I/O and no resident scale copy");
+  std::vector<std::vector<DirectRowCache::ScaleRows>> local_ranges(cfg_.engram_layer_ids.size());
+  if (budget || packed) {
+    if (!sidecar) throw std::invalid_argument("Engram: this storage mode requires validated hash head ranges");
+    const size_t scale_row_bytes = DirectRowCache::resident_scale_row_bytes(engram_.head_dim / 32,
+        DirectRowCache::packed_resident_scales());
+    size_t bytes = 0;
+    for (int layer = 0; layer < sidecar->layers(); ++layer) {
+      for (int n = 0; n < engram_.ngrams; ++n) {
+        const int last = engram_.head_begin + engram_.heads_local - 1;
+        const int64_t first = sidecar->offset(layer, n, engram_.head_begin);
+        const int64_t end = sidecar->offset(layer, n, last) + sidecar->prime(layer, n, last);
+        local_ranges.at(layer).push_back({static_cast<uint64_t>(first), static_cast<uint64_t>(end - first)});
+        bytes += static_cast<size_t>(end - first) * scale_row_bytes;
+      }
+    }
+    if (budget) {
+      if (bytes > budget) throw std::invalid_argument("Engram rank-local scales exceed the reserved budget");
+      DGPP_LOG_INFO("rank {} Engram reserving {} bytes for rank-local scales ({} bytes per row)",
+                    rank_, bytes, scale_row_bytes);
+    }
+  }
   for (size_t i = 0; i < cfg_.engram_layer_ids.size(); ++i) {
     const std::string p = dsv41_layer_prefix(cfg_, cfg_.engram_layer_ids[i]) + "engram.embed.";
     auto it_w = tensors_.find(p + "weight");
@@ -1112,13 +1229,20 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
         tw.shape != std::vector<int64_t>{cfg_.engram_num_embeddings[i], payload_cols} ||
         ts.shape != std::vector<int64_t>{cfg_.engram_num_embeddings[i], cfg_.engram_head_dim / 32})
       throw std::runtime_error("dsv41 loader: Engram table geometry mismatch on " + tw.name);
+    std::string packed_path;
+    if (packed) {
+      const auto file = std::format("layer{}-r{}-w{}.engram", cfg_.engram_layer_ids[i], rank_, world_);
+      packed_path = (std::filesystem::path(packed_dir) / file).string();
+    }
     engram_.tables.push_back(std::make_unique<Dsv41EngramTableMmap>(tw.owner->path(), tw.data_begin, ts.data_begin,
-                                                                    tw.shape[0], cfg_.engram_head_dim, cfg_.engram_mxfp4));
+                                                                    tw.shape[0], cfg_.engram_head_dim, cfg_.engram_mxfp4,
+                                                                    local_ranges[i], packed_path));
   }
   engram_loaded_ = true;
   DGPP_LOG_INFO("dsv41 loader: rank {} Engram tables using {} gather ({} tables, {:.2f} GiB mapped, "
                 "{} rows per token: {} heads x {} n-gram sizes)",
-                rank_, direct_engram_enabled() ? "direct-block cached" : "mmap", engram_.tables.size(), engram_.mapped_bytes() / (1024.0 * 1024.0 * 1024.0),
+                rank_, packed ? "packed direct-block cached" : direct_engram_enabled() ? "direct-block cached" : "mmap",
+                engram_.tables.size(), engram_.mapped_bytes() / (1024.0 * 1024.0 * 1024.0),
                 engram_.rows_local(), engram_.heads_local, engram_.ngrams);
   return engram_;
 }

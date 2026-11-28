@@ -343,10 +343,16 @@ Dsv41BindReport dsv41_validate_text_binding(
                              dtype_name(e.dtype)));
       continue;
     }
-    if (it->second.shape != e.shape) {
+    auto shape = e.shape;
+    if (cfg.exl3_image_rank >= 0 && e.cls == Dsv41WeightClass::RoutedExpert &&
+        e.role == Dsv41TensorRole::Exl3Trellis && !cfg.is_draft(e.layer)) {
+      shape[e.name.ends_with(".w2.trellis") ? 0 : 1] /= 2;
+      std::swap(shape[0], shape[1]);
+    }
+    if (it->second.shape != shape) {
       ++rep.shape_mismatch;
       push_error(std::format("'{}' shape {} != expected {}", e.name, shape_str(it->second.shape),
-                             shape_str(e.shape)));
+                             shape_str(shape)));
       continue;
     }
     ++rep.matched;

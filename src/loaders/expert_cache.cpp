@@ -51,7 +51,14 @@ CacheMemory expert_cache_memory(const StoreIdentity& id, const CacheConfig& cfg)
     m.cache_slot_bytes = std::max(m.cache_slot_bytes, c.allocation_bytes);
     record_bytes = std::max(record_bytes, c.record_bytes);
   }
-  if (cfg.reads.require_mx_nibbles) {
+  if (id.native_mx) {
+    if (!cfg.packed_fp4 || !cfg.reads.require_mx_nibbles || cfg.planner.policy != Policy::kWholeExpert)
+      throw std::invalid_argument("native MX images require whole-expert packed MX execution");
+    const auto record = native_mx_record(id);
+    m.native_mx_image = true;
+    m.cache_slot_bytes = record.allocation_bytes;
+    record_bytes = record.record_bytes;
+  } else if (cfg.reads.require_mx_nibbles) {
     if (!cfg.packed_fp4 || id.format != Format::kMxfp4)
       throw std::invalid_argument("MX scale packing requires native MXFP4 expert execution");
     const auto payload = chunks.front().gate.payload_bytes;
@@ -102,6 +109,7 @@ struct ExpertCacheState {
   std::vector<size_t> slots, free_slots;
   std::vector<size_t> slot_records, native_start, native_holes, free_positions;
   std::vector<size_t> record_owner;
+  std::vector<uint64_t> native_hit_bits;
   // Allocated only when the opt-in read scan is enabled. The store is
   // immutable and these results survive eviction, but every later read
   // replaces the result for its record before a caller can use it.
@@ -110,6 +118,7 @@ struct ExpertCacheState {
   std::vector<bool> execution_busy, execution_packed;
   size_t next_execution_slot = 0;
   std::vector<std::vector<std::shared_ptr<const ReadLease>>> direct_reads;
+  bool graph_retention_pending = false;
   size_t direct_staging_count() const {
     size_t count = 0;
     for (const auto& reads : direct_reads) count += reads.size();
@@ -359,6 +368,18 @@ struct ExpertCacheState {
     slots[record] = slot;
     slot_records[slot] = record;
     counters.retained_bytes += size;
+    if (memory.native_mx_image) set_native_start(record_owner[record], slot);
+  }
+  void retain_mapped(size_t execution_slot, size_t destination, bool graph_layer) {
+    const auto bytes = direct_reads[execution_slot].front()->bytes().first(memory.cache_slot_bytes);
+    if (graph_layer) {
+      // The new binding belongs to the layer that just ran. Its next payload
+      // read is in the following pass, which joins outstanding transfers.
+      storage->retire_native_extent(destination, 1);
+      graph_retention_pending = true;
+    }
+    storage->retain(destination, bytes);
+    counters.staged_copy_bytes += bytes.size();
   }
   void unpack_native(size_t expert, size_t scratch) {
     const auto started = std::chrono::steady_clock::now();
@@ -382,6 +403,12 @@ struct ExpertCacheState {
     const auto started = std::chrono::steady_clock::now();
     const auto nested_before = counters.native_layout_wall_ns;
     const auto& records = experts[expert].records;
+    if (memory.native_mx_image) {
+      const auto slot = slots.at(records.front());
+      if (slot == absent) throw std::logic_error("native MX expert has no resident slot");
+      set_native_start(expert, slot);
+      return;
+    }
     // All experts in an image have the same TP geometry. Aligned runs keep
     // existing native groups stable: packing another full resident cannot
     // repeatedly unpack and rebuild its hot neighbors.
@@ -565,6 +592,7 @@ ExpertCache::ExpertCache(std::shared_ptr<const ExpertStore> source, CacheConfig 
   s.free_positions.assign(static_cast<size_t>(m.cache_slots), absent);
   s.native_holes.reserve(chunks.size());
   s.native_start.assign(s.experts.size(), absent);
+  s.native_hit_bits.resize((s.experts.size() + 63) / 64);
   for (const auto& expert : s.experts) s.prepared_layer_revisions.try_emplace(expert.layer, 0);
   for (size_t slot = 0; slot < m.cache_slots; ++slot) s.add_free_slot(slot);
   s.execution_busy.resize(cfg.execution_slots, false);
@@ -686,7 +714,7 @@ uint64_t ExpertCache::prepared_layer_revision(uint32_t layer) const {
   return state_->prepared_layer_revisions.at(layer);
 }
 void ExpertCache::prepared_addresses(std::span<const size_t> experts,
-                                    std::span<const uint8_t*> addresses) const {
+                                    std::span<const uint8_t*> addresses, bool servicing_graph_layer) const {
   const auto& s = *state_;
   s.check();
   if (experts.size() != addresses.size())
@@ -694,7 +722,9 @@ void ExpertCache::prepared_addresses(std::span<const size_t> experts,
   for (const auto e : experts) s.expert_index(e);
   for (size_t i = 0; i < experts.size(); ++i) {
     const auto slot = s.native_start[experts[i]];
-    addresses[i] = slot == absent ? nullptr : s.storage->cache_data(slot);
+    if (slot == absent) addresses[i] = nullptr;
+    else if (servicing_graph_layer && s.graph_retention_pending) addresses[i] = s.storage->cache_binding(slot);
+    else addresses[i] = s.storage->cache_data(slot);
   }
 }
 void ExpertCache::set_execution_context(void* context) {
@@ -702,20 +732,33 @@ void ExpertCache::set_execution_context(void* context) {
   if (s.counters.active_execution_slots || s.counters.active_native_leases)
     throw std::logic_error("expert cache: stream handoff with live leases");
   s.storage->set_execution_context(context);
+  if (s.graph_retention_pending) {
+    // The next graph/eager walk can read an admitted expert immediately.
+    s.storage->join_cache_transfers();
+    s.graph_retention_pending = false;
+  }
 }
 void ExpertCache::record_native_hits(std::span<const size_t> selected) {
   auto& s = *state_; s.check();
   observe(selected);
-  std::vector<size_t> unique(selected.begin(), selected.end());
-  std::sort(unique.begin(), unique.end());
-  unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
-  for (auto e : unique) {
-    s.expert_index(e);
-    ++s.counters.requests; ++s.counters.full_hits; ++s.counters.native_hits;
-    ++s.counters.direct_native_hits;
-    s.counters.chunk_lookups += s.experts[e].records.size();
-    s.counters.chunk_hits += s.experts[e].records.size();
+  // observe validates every ID and records repeated assignments in route order.
+  // The execution counters count each expert once per layer visit.
+  uint64_t experts = 0, chunks = 0;
+  for (size_t e : selected) {
+    auto& word = s.native_hit_bits[e / 64];
+    const uint64_t bit = uint64_t{1} << (e % 64);
+    if (word & bit) continue;
+    word |= bit;
+    ++experts;
+    chunks += s.experts[e].records.size();
   }
+  for (size_t e : selected) s.native_hit_bits[e / 64] = 0;
+  s.counters.requests += experts;
+  s.counters.full_hits += experts;
+  s.counters.native_hits += experts;
+  s.counters.direct_native_hits += experts;
+  s.counters.chunk_lookups += chunks;
+  s.counters.chunk_hits += chunks;
 }
 const ChunkLayout& ExpertCache::chunk_layout() const { return state_->store->records().front().layout; }
 ExpertExecutionLease ExpertCache::acquire(size_t expert, bool canonical, bool chunk_direct) {
@@ -735,10 +778,12 @@ ExpertExecutionLease ExpertCache::acquire(size_t expert, bool canonical, bool ch
       const auto started = std::chrono::steady_clock::now();
       try { s.storage->native_to_execution(slot, s.native_start[expert]); }
       catch (...) { s.counters.poisoned = true; throw; }
-      ++s.counters.canonical_unpacks;
-      s.counters.canonical_unpack_bytes += s.full.useful_bytes;
-      s.counters.canonical_unpack_enqueue_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now() - started).count();
+      if (!s.memory.native_mx_image) {
+        ++s.counters.canonical_unpacks;
+        s.counters.canonical_unpack_bytes += s.full.useful_bytes;
+        s.counters.canonical_unpack_enqueue_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - started).count();
+      }
       s.execution_busy[slot] = true;
       ++s.counters.active_execution_slots;
       s.counters.peak_execution_slots = std::max(s.counters.peak_execution_slots, s.counters.active_execution_slots);
@@ -862,6 +907,7 @@ ExpertExecutionLease ExpertCache::acquire(size_t expert, bool canonical, bool ch
           s.remove_free_slot(slot);
           s.slots[r] = slot;
           s.slot_records[slot] = r;
+          if (s.memory.native_mx_image) s.set_native_start(expert, slot);
           s.counters.retained_bytes += record.layout.allocation_bytes;
         }
         s.counters.demand_bytes += record.layout.record_bytes;
@@ -898,7 +944,7 @@ ExpertExecutionLease ExpertCache::acquire(size_t expert, bool canonical, bool ch
 }
 void ExpertCache::execute_ready(std::span<const size_t> selected,
     const std::function<void(std::span<const size_t>, std::span<const ExpertExecutionLease>)>& execute,
-    ProjectionReads* projections, const ExecuteProjection& execute_projection, bool prefill) {
+    ProjectionReads* projections, const ExecuteProjection& execute_projection, bool prefill, bool graph_layer) {
   auto& s = *state_;
   s.check();
   if (s.counters.active_execution_slots || s.counters.active_native_leases)
@@ -922,7 +968,7 @@ void ExpertCache::execute_ready(std::span<const size_t> selected,
     const char* value = std::getenv("DGPP_EXPERT_DIRECT_NATIVE_ADMISSION");
     return value ? std::atoi(value) : 0;
   }();
-  struct Job { size_t input, expert, slot, remaining = 0; bool launched = false; };
+  struct Job { size_t input, expert, slot, remaining = 0; bool launched = false; size_t extent = absent; };
   struct Read { size_t job, record; std::shared_ptr<ReadTicket> ticket;
     std::chrono::steady_clock::time_point started; };
   const auto started = std::chrono::steady_clock::now();
@@ -947,8 +993,10 @@ void ExpertCache::execute_ready(std::span<const size_t> selected,
           s.storage->native_to_execution(j, s.native_start[e]);
           hits = s.experts[e].records.size();
           ++s.counters.native_hits;
-          ++s.counters.canonical_unpacks;
-          s.counters.canonical_unpack_bytes += s.full.useful_bytes;
+          if (!s.memory.native_mx_image) {
+            ++s.counters.canonical_unpacks;
+            s.counters.canonical_unpack_bytes += s.full.useful_bytes;
+          }
         } else for (const auto r : s.experts[e].records) {
           if (s.slots[r] != absent) {
             s.storage->assemble(j, s.store->records()[r], s.slots[r], {});
@@ -979,12 +1027,23 @@ void ExpertCache::execute_ready(std::span<const size_t> selected,
           it = s.prefetched.erase(it);
         else ++it;
       }
+      // Keep each mapped source through its callback and retention decision.
+      // A rolling wave that cannot hold all of these sources still uses scratch.
+      const bool eligible = s.config.mapped_native_decode && s.memory.native_mx_image &&
+          !prefill && !projections && s.storage->supports_mapped_native();
+      const bool map_wave = eligible && s.prefetched.size() +
+          std::count_if(missing.begin(), missing.end(), [&](const auto& item) {
+            return !s.prefetched.contains(item.second);
+          }) <= s.config.reads.buffers;
       std::vector<Read> pending;
       std::vector<ExpertCacheStorage::Assembly> ready_assemblies;
       ready_assemblies.reserve(s.config.reads.buffers);
       size_t next = 0, launched = 0;
       std::optional<ResidencyPlan> early_plan;
+      std::optional<ResidencyPlanner::AdmissionWave> wave_plan;
       size_t early_extent = absent;
+      bool try_wave = direct_native_admission == 2 && s.memory.native_mx_image && !prefill &&
+          !projections && count > 1 && missing.size() == count;
       const bool plan_during_read = direct_native_admission == 2 && !prefill && !projections &&
           !fractional && !s.config.planner.learn_load_cost && s.config.packed_fp4 &&
           selected.size() == 1 && jobs.front().remaining == s.experts[jobs.front().expert].records.size();
@@ -998,15 +1057,17 @@ void ExpertCache::execute_ready(std::span<const size_t> selected,
           while (j < jobs.size() && !jobs[j].remaining && !jobs[j].launched) {
             inputs.push_back(jobs[j].input); jobs[j++].launched = true; ++launched;
           }
-          if (early_extent != absent) {
-            s.storage->execution_to_native(first, early_extent);
-            leases[first].packed_override_ = s.storage->cache_data(early_extent);
-            if (!leases[first].packed_override_)
-              throw std::logic_error("expert cache: missing packed admission destination");
-          }
+          for (size_t k = first; !map_wave && k < j; ++k)
+            if (jobs[k].extent != absent) {
+              if (!s.memory.native_mx_image) s.storage->execution_to_native(k, jobs[k].extent);
+              leases[k].prepared_extent_ = jobs[k].extent;
+              if (!s.storage->cache_data(jobs[k].extent))
+                throw std::logic_error("expert cache: missing packed admission destination");
+            }
           execute(inputs, std::span<const ExpertExecutionLease>(leases).subspan(first, j-first));
-          if (early_extent != absent)
-            s.storage->retire_native_extent(early_extent, s.experts[jobs[first].expert].records.size());
+          for (size_t k = first; !map_wave && k < j; ++k)
+            if (jobs[k].extent != absent)
+              s.storage->retire_native_extent(jobs[k].extent, s.experts[jobs[k].expert].records.size());
         }
       };
       if (projections) {
@@ -1064,15 +1125,30 @@ void ExpertCache::execute_ready(std::span<const size_t> selected,
           if (!ticket) break;
           pending.push_back({j, r, std::move(ticket), queued}); ++next;
         }
-        // Once every read is submitted, fixed-cost whole-expert admission has
-        // all its inputs. Prior resident readers have already been retired.
-        // The extent is private to this one job until packing and publication.
+        // Submit demand I/O first. Fixed-cost decisions can then reserve
+        // final destinations while the workers fill staging buffers.
+        if (try_wave) {
+          try_wave = false;
+          if (next == missing.size())
+            wave_plan = s.planner->propose_record_wave(selected.subspan(base, count));
+          if (wave_plan) {
+            ++s.counters.native_admission_waves;
+            size_t free = s.free_slots.size();
+            for (const auto& change : wave_plan->changes) {
+              auto& job = jobs[change.input];
+              if (change.victim) job.extent = s.native_start.at(*change.victim);
+              else if (free) job.extent = s.free_slots[--free];
+              if (job.extent == absent) throw std::logic_error("expert cache: missing wave destination");
+            }
+          }
+        }
         if (plan_during_read && !early_plan && next == missing.size()) {
           const auto e = jobs.front().expert;
           early_plan = s.planner->propose_admission(e);
           if (early_plan->chunks[e]) {
             s.evict(*early_plan);
             early_extent = s.free_native_extent(s.experts[e].records.size());
+            jobs.front().extent = early_extent;
           }
         }
         bool consumed = false;
@@ -1083,11 +1159,21 @@ void ExpertCache::execute_ready(std::span<const size_t> selected,
           pending.erase(pending.begin()+i);
           const auto& record = s.store->records()[read.record];
           s.pending_copy = s.read(read.record, std::move(read.ticket), read.started);
-          s.pending_copies.push_back(std::move(s.pending_copy));
-          ready_assemblies.push_back({jobs[read.job].slot, &record, std::nullopt,
-              s.pending_copies.back()->bytes().first(record.layout.allocation_bytes)});
+          const size_t slot = jobs[read.job].slot;
+          if (map_wave) {
+            s.direct_reads[slot].push_back(std::move(s.pending_copy));
+            leases[slot].mapped_record_ = read.record;
+            ++s.counters.mapped_native_first_uses;
+          } else {
+            s.pending_copies.push_back(std::move(s.pending_copy));
+            const auto bytes = s.pending_copies.back()->bytes().first(record.layout.allocation_bytes);
+            if (s.memory.native_mx_image && jobs[read.job].extent != absent)
+              s.storage->retain(jobs[read.job].extent, bytes);
+            else
+              ready_assemblies.push_back({slot, &record, std::nullopt, bytes});
+            s.counters.staged_copy_bytes += record.layout.useful_bytes;
+          }
           s.counters.demand_bytes += record.layout.record_bytes;
-          s.counters.staged_copy_bytes += record.layout.useful_bytes;
           --jobs[read.job].remaining;
           consumed = true;
         }
@@ -1117,6 +1203,35 @@ void ExpertCache::execute_ready(std::span<const size_t> selected,
             std::chrono::steady_clock::now() - wait).count();
       }
       s.reap_copies();
+      if (wave_plan) {
+        // Donor readers were retired before the wave; retain() orders reuse
+        // of the physical destination. Publish only after all first uses and
+        // payload writes have been submitted. No second residency scan.
+        for (const auto& change : wave_plan->changes) {
+          const auto& job = jobs[change.input];
+          const auto slot = job.extent;
+          if (map_wave) s.retain_mapped(job.slot, slot, graph_layer);
+          if (change.victim) {
+            s.slots[s.experts[*change.victim].records.front()] = absent;
+            s.set_native_start(*change.victim, absent);
+            ++s.counters.demotions;
+            ++s.counters.evictions;
+            s.counters.demotion_bytes += s.memory.cache_slot_bytes;
+          } else s.remove_free_slot(slot);
+          const auto record = s.experts[job.expert].records.front();
+          s.slots[record] = slot;
+          s.slot_records[slot] = record;
+          s.set_native_start(job.expert, slot);
+          ++s.counters.promotions;
+          ++s.counters.demand_admissions;
+          s.counters.retained_bytes += s.memory.cache_slot_bytes;
+          s.counters.promotion_bytes += s.memory.cache_slot_bytes;
+          s.counters.demand_admission_bytes += s.memory.cache_slot_bytes;
+        }
+        s.storage->order_mutations();
+        s.planner->commit_record_wave(*wave_plan);
+        continue;
+      }
       // Publish the reserved extent or retain from the complete scratch after
       // execution has been submitted. Both paths reuse the demand reads.
       for (const auto& job : jobs) {
@@ -1131,11 +1246,16 @@ void ExpertCache::execute_ready(std::span<const size_t> selected,
         // for all partial-residency admissions.
         const auto& records = s.experts[job.expert].records;
         size_t native_first = early_extent;
-        if (!early_plan && direct_native_admission && s.config.packed_fp4 && !fractional &&
+        const bool mapped = leases[job.slot].mapped_record_.has_value();
+        if (mapped) {
+          if (s.free_slots.empty()) throw std::logic_error("native admission has no free slot");
+          if (native_first == absent) native_first = s.free_slots.back();
+          s.retain_mapped(job.slot, native_first, graph_layer);
+        } else if (!early_plan && direct_native_admission && s.config.packed_fp4 && !fractional &&
             previous[job.expert] == 0 && plan.chunks[job.expert] == records.size())
           native_first = s.free_native_extent(records.size());
         if (native_first != absent) {
-          if (early_extent == absent) {
+          if (!mapped && early_extent == absent) {
             if (s.execution_packed[job.slot] &&
                 s.storage->packed_execution_to_native(job.slot, native_first))
               ++s.counters.direct_native_packed_copies;
@@ -1150,14 +1270,19 @@ void ExpertCache::execute_ready(std::span<const size_t> selected,
             s.counters.retained_bytes += s.store->records()[r].layout.allocation_bytes;
           }
           s.set_native_start(job.expert, native_first);
-          ++s.counters.native_packs;
-          s.counters.native_layout_copy_bytes += s.full.allocation_bytes;
+          if (!s.memory.native_mx_image) {
+            ++s.counters.native_packs;
+            s.counters.native_layout_copy_bytes += s.full.allocation_bytes;
+          } else if (!mapped && early_extent == absent) {
+            s.counters.native_layout_copy_bytes += s.memory.cache_slot_bytes;
+          }
         } else {
           for (size_t c = previous[job.expert]; c < plan.chunks[job.expert]; ++c) {
             const auto r = records[c];
             if (s.free_slots.empty()) throw std::logic_error("expert cache: ready admission slot missing");
             const size_t slot = s.free_slots.back();
             s.storage->unpack_native_chunk(job.slot, s.store->records()[r], slot);
+            if (s.memory.native_mx_image) s.set_native_start(job.expert, slot);
             s.remove_free_slot(slot); s.slots[r] = slot; s.slot_records[slot] = r;
             s.counters.retained_bytes += s.store->records()[r].layout.allocation_bytes;
           }
@@ -1400,11 +1525,11 @@ CacheTelemetry ExpertCache::telemetry() const {
   result.file = s.store->stats();
   result.memory = s.memory;
   result.pressure = s.pressure;
-  for (const auto slot : s.slots) if (slot != absent) {
-    ++result.resident_chunks;
-    result.resident_bytes += s.memory.cache_slot_bytes;
-  }
-  for (const auto& e : s.experts) result.total_chunks += e.records.size();
+  // Each retained record occupies one pool slot, including chunks packed
+  // into native expert extents. Only the execution thread mutates the pool.
+  result.resident_chunks = s.memory.cache_slots - s.free_slots.size();
+  result.resident_bytes = result.resident_chunks * s.memory.cache_slot_bytes;
+  result.total_chunks = s.slots.size();
   return result;
 }
 void ExpertCache::require_execution_context(const void* context) const {
@@ -1438,14 +1563,15 @@ ExpertExecutionLease::ExpertExecutionLease(std::shared_ptr<ExpertCacheState> sta
 ExpertExecutionLease::~ExpertExecutionLease() { release_noexcept(); }
 ExpertExecutionLease::ExpertExecutionLease(ExpertExecutionLease&& other) noexcept
     : state_(std::move(other.state_)), slot_(other.slot_), native_data_(other.native_data_),
-      packed_override_(other.packed_override_), chunked_(other.chunked_) {}
+      mapped_record_(other.mapped_record_), prepared_extent_(other.prepared_extent_), chunked_(other.chunked_) {}
 ExpertExecutionLease& ExpertExecutionLease::operator=(ExpertExecutionLease&& other) noexcept {
   if (this != &other) {
     release_noexcept();
     state_ = std::move(other.state_);
     slot_ = other.slot_;
     native_data_ = other.native_data_;
-    packed_override_ = other.packed_override_;
+    mapped_record_ = other.mapped_record_;
+    prepared_extent_ = other.prepared_extent_;
     chunked_ = other.chunked_;
   }
   return *this;
@@ -1459,7 +1585,21 @@ const uint8_t* ExpertExecutionLease::data() const {
   if (chunked_) throw std::logic_error("expert cache: chunk-direct lease has no contiguous payload");
   if (!state_) throw std::logic_error("expert cache: empty execution lease");
   state_->check();
-  return native_data_ ? native_data_ : state_->storage->execution_data(slot_);
+  if (mapped_record_) {
+    const auto& record = state_->store->records().at(*mapped_record_);
+    const auto bytes = state_->direct_reads[slot_].front()->bytes().first(record.layout.allocation_bytes);
+    state_->storage->assemble(slot_, record, std::nullopt, bytes);
+  } else if (prepared_extent_ && state_->memory.native_mx_image)
+    state_->storage->native_to_execution(slot_, *prepared_extent_);
+  if (native_data_) return native_data_;
+  if (!state_->memory.native_mx_image) return state_->storage->execution_data(slot_);
+  const auto start = std::chrono::steady_clock::now();
+  const auto* canonical = state_->storage->execution_data(slot_);
+  ++state_->counters.canonical_unpacks;
+  state_->counters.canonical_unpack_bytes += state_->full.useful_bytes;
+  state_->counters.canonical_unpack_enqueue_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - start).count();
+  return canonical;
 }
 const uint8_t* ExpertExecutionLease::packed_data() const {
   if (chunked_) throw std::logic_error("expert cache: chunk-direct lease has no packed payload");
@@ -1467,7 +1607,8 @@ const uint8_t* ExpertExecutionLease::packed_data() const {
   state_->check();
   if (!state_->config.packed_fp4) throw std::logic_error("expert cache: packed layout is disabled");
   if (native_data_) return native_data_;
-  if (packed_override_) return packed_override_;
+  if (mapped_record_) return state_->storage->staging_data(state_->direct_reads[slot_].front()->bytes());
+  if (prepared_extent_) return state_->storage->cache_data(*prepared_extent_);
   try {
     const auto* data = state_->storage->packed_execution_data(slot_);
     state_->execution_packed[slot_] = true;

@@ -1,3 +1,6 @@
+#include "loaders/exl3_global_arena.hpp"
+#include "loaders/exl3_request_residency.hpp"
+#include "loaders/exl3_retained_slots.hpp"
 #include "models/dsv41/model.hpp"
 #include "models/dsv41/paged_binding_table.hpp"
 #include "engine/graph_pdl.hpp"
@@ -19,16 +22,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <future>
 #include <unistd.h>
 #include <numeric>
 #include <map>
 #include <thread>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 #include "common/cuda_check.hpp"
+#include "common/arm_event_wait.hpp"
 #include "common/log.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/kernels.hpp"
@@ -39,6 +46,47 @@ using session_detail::dev_alloc;
 using session_detail::pinned_alloc;
 
 namespace {
+size_t exl3_retained_slot_bytes(const Dsv41TextConfig& cfg, int world, Dsv41Residency residency) {
+  if (!expert::retain_exl3_decode_misses() || !expert::paged_exl3_decode() ||
+      !cfg.exl3_stage_demands || world != 2 || residency != Dsv41Residency::Resident ||
+      cfg.exl3_image_rank < 0 || cfg.n_routed_experts != 384 || cfg.num_experts_per_tok != 6)
+    return 0;
+  int bits = 0;
+  for (int l = 0; l < cfg.num_hidden_layers; ++l) bits = std::max(bits, cfg.exl3_bits_routed(l));
+  const size_t bytes = 3 * size_t(cfg.hidden_size) * (cfg.moe_intermediate_size / 2) * bits / 8;
+  const size_t page = sysconf(_SC_PAGESIZE);
+  return (bytes + page - 1) / page * page;
+}
+
+enum class VerifyHead { Full, Screen, Shadow };
+bool share_scalar_draft_graphs() {
+  static const bool enabled = [] {
+    const char* setting = std::getenv("DGPP_EXL3_SHARE_SCALAR_DRAFT_GRAPHS");
+    return setting && std::string_view(setting) == "1";
+  }();
+  return enabled;
+}
+int paged_graph_limit() {
+  const char* setting = std::getenv("DGPP_DSV41_PAGED_GRAPH_LIMIT");
+  if (!setting || std::string_view(setting) == "8") return 8;
+  if (std::string_view(setting) == "16") return 16;
+  if (std::string_view(setting) == "32") return 32;
+  throw std::invalid_argument("DGPP_DSV41_PAGED_GRAPH_LIMIT requires 8, 16 or 32");
+}
+bool mapped_draft_confidence() {
+  const char* flag = std::getenv("DGPP_DSV41_MAPPED_CONFIDENCE");
+  return flag && std::string_view(flag) == "1";
+}
+VerifyHead verify_head_mode() {
+  static const VerifyHead mode = [] {
+    const char* value = std::getenv("DGPP_DSV41_VERIFY_HEAD");
+    if (!value || std::string_view(value) == "0") return VerifyHead::Full;
+    if (std::string_view(value) == "1") return VerifyHead::Screen;
+    if (std::string_view(value) == "shadow") return VerifyHead::Shadow;
+    throw std::invalid_argument("DGPP_DSV41_VERIFY_HEAD requires 0, 1 or shadow");
+  }();
+  return mode;
+}
 int mx_draft_head_mode() {
   const char* value = std::getenv("DGPP_DSV41_MX_DRAFT_HEAD");
   if (!value || std::strcmp(value, "0") == 0) return 0;
@@ -74,6 +122,8 @@ struct Dsv41Model::PagedGraphs {
   struct Graph {
     cudaGraphExec_t exec = nullptr;
     int variant = 0;
+    uint64_t last_use = 0;
+    bool segment_recorded = false;  // the TP plan can outlive a failed CUDA instantiation
     bool projects_draft = false;
     uint16_t *cur = nullptr, *next = nullptr;
     float *pre = nullptr, *pre_next = nullptr;
@@ -83,8 +133,11 @@ struct Dsv41Model::PagedGraphs {
     const float* route_weights = nullptr;
   };
   std::map<std::array<uint64_t, 7>, Graph> graphs;
-  static constexpr size_t max_target_graphs = 8;
-  std::map<std::array<int, 6>, Graph> draft_graphs, append_graphs;
+  size_t graph_limit = paged_graph_limit();
+  std::array<uint64_t, 3> capacity_fallbacks{};
+  std::map<std::array<int, 7>, Graph> draft_graphs, append_graphs;
+  bool draft_tables_ready = false;
+  uint64_t draft_use = 0, draft_replacements = 0, append_replacements = 0;
   cudaStream_t service = nullptr;
   cudaStream_t draft_input = nullptr;
   cudaEvent_t draft_start = nullptr, draft_done = nullptr;
@@ -93,13 +146,29 @@ struct Dsv41Model::PagedGraphs {
   int ffn_lookahead = 0, attention_lookahead = 0;
   ExpertDemand* demands = nullptr;
   uint32_t* pending_layer = nullptr;
+  uint32_t* device_pending_layer = nullptr;
+  bool wait_for_gpu_signal = false;
+  uint32_t* completed_layers = nullptr;
+  uint32_t* device_completed_layers = nullptr;
+  uint64_t hit_account_ns = 0, tail_hit_account_ns = 0, overlapped_hit_layers = 0;
+  static constexpr int hit_group_layers = 8;
   ExpertDemand* release_mailboxes = nullptr;
+  uint64_t exl3_early_promotion_layers = 0;
   uint64_t *tables = nullptr, *host_tables = nullptr;
   int layers;
   Graph* capturing = nullptr;
   uint64_t passes = 0, misses = 0;
   uint64_t projection_waves = 0, projection_pending = 0;
   uint64_t published_revision = 0;
+  uint8_t* exl3_resident = nullptr;
+  std::vector<uint64_t> exl3_revisions;
+  struct PassTiming { uint64_t count = 0, elapsed_ns = 0, bytes = 0; };
+  std::array<std::array<PassTiming, 3>, ExpertDemand::max_packed_rows + 1> exl3_timings{};
+  bool time_exl3 = false;
+  uint64_t target_replacements = 0;
+  bool overlap_target_destroy = false;
+  uint64_t async_target_destroys = 0, target_destroy_join_ns = 0;
+  uint64_t exl3_full_hit_passes = 0, exl3_reads = 0, exl3_bytes = 0;
   std::vector<int> changed_layers;
   bool profile_publish = false;
   bool bulk_publish = true;
@@ -108,28 +177,31 @@ struct Dsv41Model::PagedGraphs {
   uint64_t publish_bytes = 0, profiled_walk_ns = 0;
   uint64_t* layer_stamps = nullptr;
   std::ofstream layer_trace;
-  explicit PagedGraphs(int n, int rank) : layers(n) {
+  PagedGraphs(int n, int rank, bool exl3) : layers(n) {
+    const char* overlap_destroy = std::getenv("DGPP_EXL3_OVERLAP_TARGET_DESTROY");
+    overlap_target_destroy = exl3 && overlap_destroy && std::string_view(overlap_destroy) == "1";
     const char* profile = std::getenv("DGPP_EXPERT_PROFILE_PUBLISH");
     profile_publish = profile && std::atoi(profile) != 0;
     const char* bulk = std::getenv("DGPP_EXPERT_BULK_BINDINGS");
     bulk_publish = !bulk || std::atoi(bulk) != 0;
-    const auto lookahead = [](const char* key) {
+    const auto lookahead = [](const char* key, int maximum) {
       const char* setting = std::getenv(key);
       if (!setting) return 0;
-      if (setting[0] < '0' || setting[0] > '2' || setting[1] != '\0')
-        throw std::invalid_argument(std::string(key) + " must be 0, 1 or 2");
+      if (setting[0] < '0' || setting[0] > '0' + maximum || setting[1] != '\0')
+        throw std::invalid_argument(std::string(key) + " must be 0.." + std::to_string(maximum));
       return setting[0] - '0';
     };
-    ffn_lookahead = lookahead("DGPP_DSV41_FFN_LOOKAHEAD");
-    attention_lookahead = lookahead("DGPP_DSV41_ATTENTION_LOOKAHEAD");
-    if (ffn_lookahead) DGPP_CUDA_OK(cudaEventCreateWithFlags(&ffn_window, cudaEventDisableTiming));
+    ffn_lookahead = lookahead("DGPP_DSV41_FFN_LOOKAHEAD", 6);
+    attention_lookahead = lookahead("DGPP_DSV41_ATTENTION_LOOKAHEAD", 2);
+    if (ffn_lookahead >= 1 && ffn_lookahead <= 4)
+      DGPP_CUDA_OK(cudaEventCreateWithFlags(&ffn_window, cudaEventDisableTiming));
     if (attention_lookahead) DGPP_CUDA_OK(cudaEventCreateWithFlags(&next_attention_window, cudaEventDisableTiming));
     changed_layers.reserve(n);
-    prepare_moe_fp4_pack();
+    if (!exl3) prepare_moe_fp4_pack();
     DGPP_CUDA_OK(cudaStreamCreateWithFlags(&service, cudaStreamNonBlocking));
     DGPP_CUDA_OK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
     DGPP_CUDA_OK(cudaHostAlloc(&demands, n * sizeof(ExpertDemand), cudaHostAllocMapped));
-    if (const char* flag = std::getenv("DGPP_EXPERT_STREAM_RELEASE"); flag && flag[0] == '1') {
+    if (const char* flag = std::getenv("DGPP_EXPERT_STREAM_RELEASE"); (flag ? flag[0] == '1' : exl3)) {
       DGPP_CUDA_OK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&release_mailboxes), demands, 0));
       // Exercise the actual mapped address before the first graph can block.
       // Some device/driver combinations do not support these stream writes.
@@ -145,18 +217,31 @@ struct Dsv41Model::PagedGraphs {
         throw std::runtime_error("GPU paging: could not initialize service stream writes");
       }
     }
-    if (const char* flag = std::getenv("DGPP_EXPERT_DEMAND_SIGNAL"); flag && flag[0] == '1') {
+    if (const char* flag = std::getenv("DGPP_EXPERT_DEMAND_SIGNAL"); (flag ? (flag[0] == '1' || flag[0] == '2' || flag[0] == '3') : exl3)) {
       DGPP_CUDA_OK(cudaHostAlloc(&pending_layer, sizeof(*pending_layer), cudaHostAllocMapped));
+      DGPP_CUDA_OK(cudaHostGetDevicePointer(&device_pending_layer, pending_layer, 0));
       *pending_layer = 0;
-      DGPP_LOG_INFO("dsv41 GPU paging: using one demand signal for {} layers", n);
+      wait_for_gpu_signal = (flag ? flag[0] == '2' : exl3) && arm_timed_event_wait_available();
+      DGPP_LOG_INFO("dsv41 GPU paging: using one demand signal for {} layers, bounded CPU wait={}", n, wait_for_gpu_signal);
+    }
+    if (const char* flag = std::getenv("DGPP_EXPERT_EARLY_HIT_ACCOUNT"); flag ? flag[0] == '1' : exl3) {
+      DGPP_CUDA_OK(cudaHostAlloc(&completed_layers, sizeof(*completed_layers), cudaHostAllocMapped));
+      DGPP_CUDA_OK(cudaHostGetDevicePointer(&device_completed_layers, completed_layers, 0));
     }
     for (int l = 0; l < n; ++l) {
-      demands[l].pending_layer = pending_layer;
+      demands[l].pending_layer = device_pending_layer;
       demands[l].layer_plus_one = static_cast<uint32_t>(l + 1);
     }
-    DGPP_CUDA_OK(cudaHostAlloc(&host_tables, n * words * sizeof(uint64_t), cudaHostAllocDefault));
-    DGPP_CUDA_OK(cudaMalloc(&tables, n * words * sizeof(uint64_t)));
-    std::fill_n(host_tables, n * words, uint64_t{0});
+    if (exl3) {
+      DGPP_CUDA_OK(cudaMalloc(&exl3_resident, size_t(n) * experts));
+      exl3_revisions.resize(n, 0);
+      const char* timing = std::getenv("DGPP_EXL3_DECODE_TIMING");
+      time_exl3 = timing && std::string_view(timing) == "1";
+    } else {
+      DGPP_CUDA_OK(cudaHostAlloc(&host_tables, n * words * sizeof(uint64_t), cudaHostAllocDefault));
+      DGPP_CUDA_OK(cudaMalloc(&tables, n * words * sizeof(uint64_t)));
+      std::fill_n(host_tables, n * words, uint64_t{0});
+    }
     if (const char* prefix = std::getenv("DGPP_EXPERT_LAYER_TRACE"); prefix && *prefix) {
       layer_trace.open(std::string(prefix) + ".r" + std::to_string(rank) + ".p" +
                        std::to_string(getpid()) + ".bin", std::ios::binary);
@@ -165,14 +250,34 @@ struct Dsv41Model::PagedGraphs {
     }
   }
   ~PagedGraphs() {
+    if (overlap_target_destroy)
+      DGPP_LOG_INFO("EXL3 overlapped {} target exec destroys; join {} ns",
+                    async_target_destroys, target_destroy_join_ns);
+    if (exl3_early_promotion_layers)
+      DGPP_LOG_INFO("EXL3 graph early release layers: {}", exl3_early_promotion_layers);
+    if (exl3_resident && passes)
+      DGPP_LOG_INFO("EXL3 target graphs final: {} passes, {} entirely resident, {} layer misses, {} expert reads, {} bytes, {} target replacements",
+                    passes, exl3_full_hit_passes, misses, exl3_reads, exl3_bytes, target_replacements);
+    if (time_exl3)
+      for (size_t rows = 1; rows < exl3_timings.size(); ++rows)
+        for (size_t bucket = 0; bucket < 3; ++bucket) {
+          const auto& t = exl3_timings[rows][bucket];
+          if (t.count) DGPP_LOG_INFO("EXL3 target timing: rows={} miss_bucket={} passes={} elapsed_ns={} bytes={}",
+                                     rows, bucket, t.count, t.elapsed_ns, t.bytes);
+        }
+    if (capacity_fallbacks[0] || capacity_fallbacks[1] || capacity_fallbacks[2])
+      DGPP_LOG_INFO("paged graph capacity {}: target fallbacks={} draft fallbacks={} append fallbacks={}",
+                    graph_limit, capacity_fallbacks[0], capacity_fallbacks[1], capacity_fallbacks[2]);
     if (service) (void)cudaStreamSynchronize(service);
     for (auto& [key,g] : graphs) if (g.exec) (void)cudaGraphExecDestroy(g.exec);
     for (auto& [key,g] : draft_graphs) if (g.exec) (void)cudaGraphExecDestroy(g.exec);
     for (auto& [key,g] : append_graphs) if (g.exec) (void)cudaGraphExecDestroy(g.exec);
+    if (exl3_resident) (void)cudaFree(exl3_resident);
     if (tables) (void)cudaFree(tables);
     if (host_tables) (void)cudaFreeHost(host_tables);
     if (demands) (void)cudaFreeHost(demands);
     if (pending_layer) (void)cudaFreeHost(pending_layer);
+    if (completed_layers) (void)cudaFreeHost(completed_layers);
     if (layer_stamps) (void)cudaFreeHost(layer_stamps);
     if (ffn_window) (void)cudaEventDestroy(ffn_window);
     if (next_attention_window) (void)cudaEventDestroy(next_attention_window);
@@ -185,7 +290,7 @@ struct Dsv41Model::PagedGraphs {
   int next_demand(int first) const {
     if (pending_layer) {
       const uint32_t signal = __atomic_load_n(pending_layer, __ATOMIC_ACQUIRE);
-      if (signal == 0) return layers;
+      if (signal == 0 || (wait_for_gpu_signal && signal == static_cast<uint32_t>(layers + 1))) return layers;
       if (signal <= static_cast<uint32_t>(first) || signal > static_cast<uint32_t>(layers))
         throw std::runtime_error("GPU paging: out-of-order layer demand");
       return static_cast<int>(signal - 1);
@@ -208,7 +313,7 @@ struct Dsv41Model::PagedGraphs {
     changed_layers.clear();
     for (int l = 0; l < layers; ++l) {
       if (!first && cache.prepared_layer_revision(l) <= published_revision) continue;
-      if (bulk_publish) cache.prepared_addresses(mapping[l], addresses);
+      if (bulk_publish) cache.prepared_addresses(mapping[l], addresses, pending_experts);
       else for (int e = 0; e < experts; ++e) addresses[e] = cache.prepared_address(mapping[l][e]);
       const bool changed = dsv41_detail::update_paged_binding_table(
           std::span<uint64_t>(host_tables + l * words, words), addresses,
@@ -255,7 +360,8 @@ expert::StoreIdentity paging_identity(const Dsv41TextConfig& cfg, int rank, int 
   id.format = cfg.experts_nvfp4 ? expert::Format::kNvfp4 : expert::Format::kMxfp4;
   id.hidden = cfg.hidden_size;
   id.intermediate = cfg.moe_intermediate_size;
-  id.chunk_intermediate = paging.chunk_intermediate;
+  id.native_mx = paging.native_mx_image;
+  id.chunk_intermediate = id.native_mx ? id.intermediate / world : paging.chunk_intermediate;
   id.rank = static_cast<uint32_t>(rank);
   id.world = static_cast<uint32_t>(world);
   return id;
@@ -289,6 +395,15 @@ expert::CacheConfig paging_cache_config(const Dsv41TextConfig& cfg, int rank, in
 Dsv41TextConfig paging_config(const Dsv41TextConfig& source, Dsv41Residency residency,
     const Dsv41ExpertPaging* paging, int rank, int world, bool mtp) {
   auto cfg = source;
+  if (const char* mode = std::getenv("DGPP_EXL3_GLOBAL_LRU");
+      mode && (std::string_view(mode) == "1" || std::string_view(mode) == "decode75")) {
+    if (paging || !cfg.weights_exl3 || cfg.exl3_image_rank != rank || world != 2 ||
+        residency != Dsv41Residency::Resident || !cfg.exl3_stage_demands ||
+        !expert::paged_exl3_decode() || !expert::direct_exl3_prefill())
+      throw std::invalid_argument("EXL3 global LRU requires prepared TP2 weights and direct prefill and paged decode");
+    cfg.exl3_global_lru = true;
+    cfg.exl3_protect_decode = std::string_view(mode) == "decode75";
+  }
   if (!paging) {
     if (cfg.runtime_page_experts)
       throw std::invalid_argument("Dsv41Model: runtime_page_experts requires explicit cache options");
@@ -337,7 +452,7 @@ Csa2Config Dsv41Model::csa2_config(const Dsv41TextConfig& cfg, int tp_world) {
   c.candidate_block = cfg.candidate_block_size > 0 ? cfg.candidate_block_size : 8;
   c.candidate_blocks = cfg.candidate_topk_blocks > 0 ? cfg.candidate_topk_blocks : 2048;
   c.window = cfg.sliding_window;
-  c.ring_slots = std::max(kRingSlots, cfg.sliding_window + 32);
+  c.ring_slots = std::max(kRingSlots, cfg.sliding_window + cfg.runtime_eager_verify_rows);
   c.block_tokens = kBlockTokens;
   c.eps = cfg.rms_norm_eps;
   c.tp = tp_world;
@@ -348,6 +463,8 @@ Csa2Config Dsv41Model::csa2_config(const Dsv41TextConfig& cfg, int tp_world) {
 
 Csa2PoolShape Dsv41Model::pool_shape(const Dsv41TextConfig& cfg, int max_requests, int64_t cache_tokens) {
   Csa2PoolShape s;
+  if (cfg.runtime_eager_verify_rows <= 0 || cfg.runtime_eager_verify_rows > kMaxEagerVerifyRows)
+    throw std::invalid_argument("DSpark verification row limit outside the supported range");
   s.layers = cfg.max_layer();
   int tails = 0;
   for (const int l : cfg.kv_source_layer_ids) {
@@ -358,7 +475,7 @@ Csa2PoolShape Dsv41Model::pool_shape(const Dsv41TextConfig& cfg, int max_request
   s.max_requests = max_requests;
   s.token_slots = cache_tokens;
   s.block_tokens = kBlockTokens;
-  s.ring_slots = std::max(kRingSlots, cfg.sliding_window + 32);
+  s.ring_slots = std::max(kRingSlots, cfg.sliding_window + cfg.runtime_eager_verify_rows);
   return s;
 }
 
@@ -385,7 +502,8 @@ int Dsv41Model::tail_ordinal(int layer) const { return tail_ord_[static_cast<siz
 Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint_dir,
                        int max_tokens, int64_t max_cache_tokens, Dsv41Residency residency,
                        BoundaryReducer* boundary, int tp_rank, int tp_world, int max_requests,
-                       bool mtp, int decode_rows, bool serving_logits, const Dsv41ExpertPaging* expert_paging)
+                       bool mtp, int decode_rows, bool serving_logits, const Dsv41ExpertPaging* expert_paging,
+                       bool collect_prefill_routes)
     : cfg_(paging_config(cfg, residency, expert_paging, tp_rank, tp_world, mtp)),
       loader_(cfg_, checkpoint_dir, tp_rank, tp_world, residency,
               tp_world > 1 ? Dsv41HeadSharding::VocabSharded : Dsv41HeadSharding::Full,
@@ -423,7 +541,10 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     const auto image = std::filesystem::path(expert_paging->image_directory) /
         ("tp" + std::to_string(tp_world) + "-rank" + std::to_string(tp_rank) +
          "-chunk" + std::to_string(expert_paging->chunk_intermediate) + "-draft" + std::to_string(page_drafts) + ".experts");
-    expert_store = loader_.prepare_expert_image(image.string(), expert_paging->chunk_intermediate, page_drafts, expert_paging->io_mode);
+    expert_store = loader_.prepare_expert_image(image.string(), expert_paging->chunk_intermediate, page_drafts,
+                                               expert_paging->io_mode, expert_paging->native_mx_image);
+    if (expert_store->identity().native_mx)
+      DGPP_LOG_INFO("dsv41: using native MX expert image, {} prepared TP shards", expert_store->records().size());
   }
   globals_ = loader_.load_globals();
   embed_sharded_ = globals_.embed_vocab_count < cfg_.vocab_size;
@@ -433,7 +554,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   const bool has_engram = !cfg_.engram_layer_ids.empty();
   if (has_engram) {
     sidecar_ = dsv41_load_engram_sidecar_for(checkpoint_dir, cfg_, Dsv41LayerStream::engram_source_dir());
-    (void)loader_.load_engram_tables();
+    (void)loader_.load_engram_tables(&sidecar_);
   }
   if (residency == Dsv41Residency::Resident) {
     for (int l = 0; l < (mtp ? cfg_.max_layer() : cfg_.num_hidden_layers); ++l) (void)loader_.load_layer(l);
@@ -510,6 +631,89 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   }
   gemm_.set_decode_rows(max_decode_rows_);
   const Dsv41LocalGeometry& geo = loader_.geometry();
+  // Each rank may have a different resident set. A fully resident prepared
+  // rank must still replay the same TP segment as its peer.
+  exl3_paged_decode_ = expert::paged_exl3_decode() && tp_world == 2 && cfg_.exl3_image_rank == tp_rank &&
+      residency == Dsv41Residency::Resident && cfg_.n_routed_experts == PagedGraphs::experts &&
+      cfg_.num_experts_per_tok == 6;
+  if (const char* mode = std::getenv("DGPP_EXL3_BATCH_PROMOTION_COPY");
+      exl3_paged_decode_ && mode && std::string_view(mode) == "1") {
+    // Force the same copy launch before any target graph can wait on it.
+    // The zeroed startup workspace is available on both TP ranks.
+    if (!exl3_ws_ || exl3_ws_bytes_ < 32)
+      throw std::logic_error("EXL3 promotion copy preload requires startup workspace");
+    auto* scratch = reinterpret_cast<uint8_t*>(exl3_ws_);
+    Exl3CopyBatch copy{};
+    copy.count = 1;
+    copy.ranges[0] = {scratch, scratch + 16, 16};
+    launch_exl3_copy(copy, nullptr);
+    DGPP_CUDA_OK(cudaStreamSynchronize(nullptr));
+    DGPP_LOG_INFO("EXL3 startup: preloaded batched promotion copy");
+  }
+  if (const size_t bytes = cfg_.exl3_stage_bytes()) {
+    if (cfg_.exl3_request_window_seconds || cfg_.exl3_global_lru) {
+      if (residency != Dsv41Residency::Resident)
+        throw std::invalid_argument("adaptive EXL3 residency requires a resident TP backbone");
+      const size_t experts = cfg_.n_routed_experts;
+      const char* frequency = std::getenv("DGPP_EXL3_DECODE_FREQUENCY");
+      const bool decode_frequency = frequency && std::string_view(frequency) == "1";
+      if (const char* path = std::getenv("DGPP_EXL3_RESIDENCY_TRACE"); path && *path) {
+        exl3_residency_trace_ = std::make_unique<std::ofstream>(
+            std::string(path) + ".r" + std::to_string(rank_) + ".bin", std::ios::binary);
+        const uint64_t header[] = {uint64_t(cfg_.num_hidden_layers), experts,
+            uint64_t(cfg_.exl3_request_window_seconds), uint64_t(decode_frequency)};
+        auto& trace = *exl3_residency_trace_;
+        const char* global_format = cfg_.exl3_protect_decode ? "DGEXDPR1" : "DGEXLRU1";
+        trace.write(cfg_.exl3_global_lru ? global_format : "DGEXRSD1", 8);
+        trace.write(reinterpret_cast<const char*>(header), sizeof(header));
+        if (cfg_.exl3_global_lru) {
+          const uint64_t limits[] = {uint64_t(sysconf(_SC_PAGESIZE)), bytes};
+          trace.write(reinterpret_cast<const char*>(limits), sizeof(limits));
+        }
+        trace.write(reinterpret_cast<const char*>(cfg_.exl3_mapped.data()), cfg_.exl3_mapped.size());
+        if (!trace) throw std::runtime_error("EXL3 residency trace: failed to write header");
+      }
+      if (cfg_.exl3_global_lru) {
+        int device, host_tables, pageable;
+        DGPP_CUDA_OK(cudaGetDevice(&device));
+        DGPP_CUDA_OK(cudaDeviceGetAttribute(&host_tables, cudaDevAttrPageableMemoryAccessUsesHostPageTables, device));
+        DGPP_CUDA_OK(cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, device));
+        if (!host_tables || !pageable || !exl3_paged_decode_)
+          throw std::runtime_error("EXL3 global LRU requires coherent host page tables and paged target graphs");
+        std::vector<size_t> sizes;
+        for (int l = 0; l < cfg_.num_hidden_layers; ++l) sizes.push_back(cfg_.exl3_target_expert_bytes(l));
+        exl3_global_ = std::make_unique<expert::Exl3GlobalArena>(cfg_.exl3_mapped, std::move(sizes),
+            experts, sysconf(_SC_PAGESIZE), bytes, exl3_residency_trace_.get(), cfg_.exl3_protect_decode);
+        expert::Exl3PrefillReader reader;
+        for (int l = 0; l < cfg_.num_hidden_layers; ++l)
+          GlmMoeLayer::seed_global_exl3(moe_view(loader_.load_layer(l).moe), experts, reader);
+        DGPP_LOG_INFO("EXL3 global LRU: seeded {} physical bytes, limit {} including staged reads",
+                      exl3_global_->policy.backed_bytes(), exl3_global_->policy.limit());
+        if (cfg_.exl3_protect_decode)
+          DGPP_LOG_INFO("EXL3 global LRU: two decode visits earn protection, 75% byte cap, 64 prefill candidates");
+      } else {
+        for (int layer = 0; layer < cfg_.num_hidden_layers; ++layer)
+          exl3_residency_.emplace_back(std::span(cfg_.exl3_mapped).subspan(layer * experts, experts),
+                                       std::chrono::seconds(cfg_.exl3_request_window_seconds),
+                                       decode_frequency, exl3_residency_trace_.get(), layer);
+      }
+    }
+    if (!exl3_global_ && expert::direct_exl3_staging()) {
+      // Regular, page-aligned memory can be pinned by both O_DIRECT and CUDA.
+      void* slab = nullptr;
+      const size_t align = sysconf(_SC_PAGESIZE);
+      exl3_retained_slot_bytes_ = exl3_retained_slot_bytes(cfg_, tp_world, residency);
+      exl3_retained_offset_ = (bytes + align - 1) / align * align;
+      const size_t rounded = exl3_retained_offset_ + exl3_retained_slot_bytes_ * expert::Exl3RetainedSlots::capacity;
+      if (posix_memalign(&slab, align, rounded)) throw std::bad_alloc();
+      const auto rc = cudaHostRegister(slab, rounded, cudaHostRegisterMapped);
+      if (rc != cudaSuccess) { std::free(slab); DGPP_CUDA_OK(rc); }
+      exl3_stage_host_ = static_cast<uint8_t*>(slab);
+    } else if (!exl3_global_) {
+      DGPP_CUDA_OK(cudaHostAlloc(&exl3_stage_host_, bytes, cudaHostAllocMapped));
+    }
+    if (exl3_stage_host_) DGPP_CUDA_OK(cudaHostGetDevicePointer(&exl3_stage_device_, exl3_stage_host_, 0));
+  }
   moe_cfg_ = cfg_.moe_config(static_cast<int>(geo.local_inter), /*draft=*/false);
   moe_cfg_.mx_packed_scales = expert_cache_ && expert_cache_->memory().mx_packed_scales();
   if (mtp) draft_moe_cfg_ = cfg_.moe_config(static_cast<int>(geo.local_inter), /*draft=*/true);
@@ -527,7 +731,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   // request's rows must meet the same form batched and alone).
   dense_mma_ = std::getenv("DGPP_DSV41_DENSE_GEMV") == nullptr;
   if (const char* value = std::getenv("DGPP_DSV41_PAGED_DRAFT_GRAPH"))
-    resident_draft_graphs_ = value[0] == '1' && cfg_.runtime_resident_draft_experts;
+    resident_draft_graphs_ = value[0] == '1' && (cfg_.runtime_resident_draft_experts || exl3_paged_decode_);
   if (const char* value = std::getenv("DGPP_DSV41_EARLY_DRAFT_INPUT")) {
     const std::string_view mode(value);
     if (mode != "0" && mode != "1" && mode != "2")
@@ -535,8 +739,10 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     if (mtp && residency == Dsv41Residency::Resident && !cfg_.weights_exl3 && dense_mma_)
       early_draft_input_ = mode.front() - '0';
   }
-  if (const char* value = std::getenv("DGPP_DSV41_DRAFT_CANDIDATES"))
+  if (const char* value = std::getenv("DGPP_DSV41_DRAFT_CANDIDATES")) {
     draft_candidates_enabled_ = std::string_view(value) == "1";
+    batch_draft_candidates_enabled_ = std::string_view(value) == "2";
+  }
   if (const char* value = std::getenv("DGPP_DSV41_FUSED_ROLLBACK"))
     fused_rollback_ = std::string_view(value) == "1";
   if (const char* value = std::getenv("DGPP_DSV41_ASYNC_DRAFT_APPEND")) {
@@ -554,6 +760,8 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     draft_pick_prefetch_bytes_ = size_t{mib} << 20;
   }
   if (const char* value = std::getenv("DGPP_DSV41_PAGED_GRAPH_TAIL")) paged_graph_tail_ = value[0] == '1';
+  if (const char* value = std::getenv("DGPP_DSV41_PAGED_BATCH_VERIFY"))
+    paged_batch_verify_ = std::string_view(value) == "1";
   if (const char* value = std::getenv("DGPP_DSV41_PAGED_ASYNC_PROLOGUE")) paged_async_prologue_ = value[0] == '1';
   if (const char* value = std::getenv("DGPP_DSV41_PAGED_PDL")) {
     const std::string_view mode(value);
@@ -590,7 +798,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   // The pool and the CSA2 scratch.
   const int64_t slots = max_cache_tokens_;
   pool_.init(pool_shape(cfg_, max_requests_, slots));
-  csa2_scratch_bytes_ = Csa2Layer::scratch_bytes(csa2_cfg_, max_tokens_, slots, max_decode_rows_, kDecodeSplit, kDotBudget);
+  csa2_scratch_bytes_ = Csa2Layer::scratch_bytes(csa2_cfg_, max_tokens_, max_context_, max_decode_rows_, kDecodeSplit, kDotBudget);
   csa2_scratch_ = dev_alloc<char>(csa2_scratch_bytes_);
   log_memory_ledger("dsv41: pool and scratch");
   // The rotary tables: the window's (theta, no YaRN) and the compressed
@@ -672,12 +880,17 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     blk_req_ = dev_alloc<int32_t>(D);
     blk_spans_ = dev_alloc<int32_t>(D + 1);
     base_logits_ = dev_alloc<float>(D * static_cast<size_t>(lm_vocab_count_));
-    conf_ = dev_alloc<float>(R * block);
+    if (mapped_draft_confidence()) {
+      host_conf_ = pinned_alloc<float>(R * block);
+      DGPP_CUDA_OK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&conf_), host_conf_, 0));
+    } else {
+      conf_ = dev_alloc<float>(R * block);
+    }
     d_draft_pos_ = dev_alloc<int64_t>(M);
     d_draft_req_ = dev_alloc<int32_t>(M);
     DGPP_CUDA_OK(cudaMemsetAsync(conf_, 0, R * block * 4, stream_));
   }
-  {
+  if (collect_prefill_routes) {
     const size_t layers = static_cast<size_t>(cfg_.num_hidden_layers);
     const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
     h_route_ids_ = pinned_alloc<int32_t>(layers * M * K);
@@ -721,11 +934,13 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   }
   if (mtp_ && mx_draft_head_mode()) {
     if (!globals_.lm_head || loader_.residency() != Dsv41Residency::Resident ||
-        bf12_.released() || draft_head_settings().blocks || cfg_.hidden_size % 64)
-      throw std::invalid_argument("the MXFP8 draft head needs resident BF16 head rows and the draft screen off");
+        bf12_.released() || cfg_.hidden_size % 64)
+      throw std::invalid_argument("the MXFP8 vocabulary head needs resident BF16 rows and a hidden width divisible by 64");
     const int H = cfg_.hidden_size;
     const size_t values = size_t(lm_vocab_count_) * H;
     mx_draft_head_ = dev_alloc<uint8_t>(values + values / 32);
+    if (verify_head_mode() != VerifyHead::Full)
+      screen_tiles_ = dev_alloc<sample::Candidate>(size_t(max_decode_rows_) * dsv41_verify_tiles(lm_vocab_count_));
     if (mx_draft_head_mode() == 2)
       draft_block_max_ = dev_alloc<float>(size_t(max_requests_) * ((lm_vocab_count_ + 255) / 256));
     // Each row has its own K32 scales. Bound grid.y for a full-vocabulary rank.
@@ -748,7 +963,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     draft_head_.init(draft_head_matrix(), max_decode_rows_, loader_.rank(), stream_, /*quiet=*/true);
 }
 
-void Dsv41Model::set_eager_draft_outputs(int depth, bool schedule) {
+void Dsv41Model::set_eager_draft_outputs(int depth, bool schedule, int batch_depth) {
   const char* setting = std::getenv("DGPP_DSV41_DRAFT_OUTPUTS");
   const std::string_view mode = setting ? setting : "full";
   if (mode != "full" && mode != "head" && mode != "confidence" && mode != "chain" && mode != "compact")
@@ -756,6 +971,14 @@ void Dsv41Model::set_eager_draft_outputs(int depth, bool schedule) {
   eager_draft_head_rows_ = mode == "head" || mode == "compact" ? std::min(depth, cfg_.dspark_block_size) : 0;
   eager_draft_confidence_ = schedule || (mode != "confidence" && mode != "compact");
   eager_token_only_chain_ = mode == "compact" || mode == "chain";
+  const char* batch = std::getenv("DGPP_DSV41_COMPACT_BATCH_DRAFT_HEAD");
+  batch_draft_head_rows_ = batch_depth > 0 && batch && std::string_view(batch) == "1"
+      ? std::min(batch_depth, cfg_.dspark_block_size) : 0;
+}
+
+int Dsv41Model::draft_head_rows_per_group(int groups) const {
+  const int rows = groups == 1 ? eager_draft_head_rows_ : batch_draft_head_rows_;
+  return rows ? rows : cfg_.dspark_block_size;
 }
 
 void Dsv41Model::normalize_head(int first, int count) {
@@ -777,6 +1000,41 @@ void Dsv41Model::head_logits(const uint16_t* h, int rows, float* out, cudaStream
                gemm_ws_, gemm_ws_bytes_, stream);
 }
 
+void Dsv41Model::mx_head_logits(const uint16_t* h, int rows, float* out) {
+  const int H = cfg_.hidden_size;
+  launch_mma_gemv_fp8e8m0_f32(h, H, mx_draft_head_, mx_draft_head_ + size_t(lm_vocab_count_) * H,
+                              out, rows, lm_vocab_count_, H, lm_vocab_count_, 0, 5, stream_);
+}
+
+bool Dsv41Model::screened_target_head() const {
+  return screen_tiles_ && !exact_batch_head_ && verify_head_mode() == VerifyHead::Screen;
+}
+
+void Dsv41Model::target_head_logits(const uint16_t* h, int rows, float* out) {
+  if (compact_verify_ && screened_target_head())
+    mx_head_logits(h, rows, out);
+  else
+    head_logits(h, rows, out, stream_);
+}
+
+void Dsv41Model::target_tile_max(int rows) {
+  if (screened_target_head())
+    dsv41_rescore_verify_tiles(logits_, h_, globals_.lm_head, cfg_.hidden_size, rows, lm_vocab_count_,
+                               lm_vocab_begin_, screen_tiles_, verify_maxima_, stream_);
+  else
+    dsv41_verify_tile_max(logits_, rows, lm_vocab_count_, lm_vocab_begin_, verify_maxima_, stream_);
+}
+
+void Dsv41Model::restore_full_target_logits() {
+  // Every constrained row still gets the original scores when its local
+  // winner is forbidden. Compute the original batch shape once for all rows.
+  if (pending_full_head_rows_) {
+    ++full_target_restores_;
+    head_logits(h_, pending_full_head_rows_, logits_, stream_);
+    pending_full_head_rows_ = 0;
+  }
+}
+
 HeadMatrix Dsv41Model::draft_head_matrix() const {
   HeadMatrix m;
   m.bf16 = globals_.lm_head;
@@ -788,6 +1046,9 @@ HeadMatrix Dsv41Model::draft_head_matrix() const {
 
 
 Dsv41Model::~Dsv41Model() {
+  if (full_target_restores_ || sparse_projected_rows_)
+    DGPP_LOG_INFO("dsv41 target grammar: {} full head restorations, {} restricted row projections",
+                  full_target_restores_, sparse_projected_rows_);
   if (stream_) (void)cudaStreamSynchronize(stream_);
   paged_graphs_.reset();
   cudaStreamSynchronize(stream_);
@@ -799,6 +1060,10 @@ Dsv41Model::~Dsv41Model() {
   engram_.reset();
   cudaFreeHost(h_verify_maxima_);
   cudaFree(gemm_ws_);
+  if (exl3_stage_host_ && expert::direct_exl3_staging()) {
+    cudaHostUnregister(exl3_stage_host_);
+    std::free(exl3_stage_host_);
+  } else if (exl3_stage_host_) cudaFreeHost(exl3_stage_host_);
   cudaFree(exl3_ws_);
   cudaFree(csa2_scratch_);
   cudaFree(inv_freq_window_);
@@ -845,17 +1110,19 @@ Dsv41Model::~Dsv41Model() {
   cudaFree(blk_req_);
   cudaFree(blk_spans_);
   cudaFree(mx_draft_head_);
+  cudaFree(screen_tiles_);
   cudaFree(draft_block_max_);
   cudaFree(packed_markov_head_);
   cudaFree(markov_cache_.keys);
   cudaFree(markov_cache_.biases);
   cudaFree(base_logits_);
-  cudaFree(conf_);
+  if (host_conf_) cudaFreeHost(host_conf_);
+  else cudaFree(conf_);
   cudaFree(d_draft_pos_);
   cudaFree(d_draft_req_);
   draft_moe_.reset();
-  cudaFreeHost(h_route_ids_);
-  cudaFreeHost(h_route_weights_);
+  if (h_route_ids_) cudaFreeHost(h_route_ids_);
+  if (h_route_weights_) cudaFreeHost(h_route_weights_);
 }
 
 // ---------------------------------------------------------------------------
@@ -864,7 +1131,8 @@ Dsv41Model::~Dsv41Model() {
 Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg, int max_tokens,
                                                int64_t max_cache_tokens, int tp_rank, int tp_world,
                                                Dsv41Residency residency, int max_requests, bool mtp,
-                                               int decode_rows, bool serving_logits, const Dsv41ExpertPaging* expert_paging) {
+                                               int decode_rows, bool serving_logits, const Dsv41ExpertPaging* expert_paging,
+                                               bool collect_prefill_routes) {
   const auto cfg = paging_config(source_cfg, residency, expert_paging, tp_rank, tp_world, mtp);
   if (max_tokens <= 0) throw std::invalid_argument("plan_memory: max_tokens must be positive");
   if (mtp && (cfg.num_nextn_predict_layers < 1 || cfg.dspark_target_layer_ids.empty()))
@@ -915,7 +1183,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg
   plan.add("csa2 cache pool (fp4_block main KV + index keys on the kv sources, the window rings, the compressor tails)",
            Csa2StatePool::cache_bytes(shape));
   plan.add("csa2 scratch (projections, selection, attention, the prefill dot tiles)",
-           Csa2Layer::scratch_bytes(c2, max_tokens, cache_tokens, rows, kDecodeSplit, kDotBudget));
+           Csa2Layer::scratch_bytes(c2, max_tokens, plan.context_tokens, rows, kDecodeSplit, kDotBudget));
   {
     size_t core_dev = 0, core_pin = 0;
     const size_t targets = cfg.dspark_target_layer_ids.size();
@@ -927,8 +1195,10 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg
                  M * 24 * 4;
     if (mtp) {
       const size_t D = static_cast<size_t>(rows);
-      act += M * targets * H * 2 + D * targets * H * 2 + std::max(M, D) * H * 2 + D * (8 + 8 + 4 + 4) + 4 + D * V * 4 +
-             R * static_cast<size_t>(cfg.dspark_block_size) * 4 + M * 12;
+      act += M * targets * H * 2 + D * targets * H * 2 + std::max(M, D) * H * 2 + D * (8 + 8 + 4 + 4) + 4 + D * V * 4 + M * 12;
+      const size_t confidence_bytes = R * static_cast<size_t>(cfg.dspark_block_size) * sizeof(float);
+      if (mapped_draft_confidence()) core_pin += confidence_bytes;
+      else act += confidence_bytes;
     }
     if (!cfg.engram_layer_ids.empty()) act += M * 5 * H * 2 + R * 16 + std::max(M, static_cast<size_t>(rows)) * 16;
     act += static_cast<size_t>(shape.tail_ordinals) * static_cast<size_t>(rows) * 2 * kCsa2Latent * 4;
@@ -936,36 +1206,59 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg
     act += (R + 1) * static_cast<size_t>(cfg.sliding_window) * 4 * H * 2 +
            (R + 1) * static_cast<size_t>(cfg.sliding_window) * 4 * 4;
     core_pin += static_cast<size_t>(rows) * dsv41_verify_tiles(static_cast<int>(V)) * sizeof(sample::Candidate);
-    plan.add("activations (session core, the four residual streams, block io, mHC coefficients, route staging)", act,
-             core_pin + static_cast<size_t>(cfg.num_hidden_layers) * M * K * 8);
+    if (collect_prefill_routes) core_pin += static_cast<size_t>(cfg.num_hidden_layers) * M * K * 8;
+    plan.add("activations (session core, the four residual streams, block io, mHC coefficients, route staging)", act, core_pin);
   }
   {
     const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), false);
     const int slots = residency == Dsv41Residency::Resident && !expert_paging ? cfg.num_hidden_layers : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
+    if (cfg.exl3_global_lru) {
+      size_t backing_limit = cfg.exl3_stage_bytes();
+      for (size_t id = 0; id < cfg.exl3_mapped.size(); ++id)
+        if (!cfg.exl3_mapped[id]) backing_limit += cfg.exl3_target_expert_bytes(id / cfg.n_routed_experts);
+      plan.add("EXL3 global resident experts and in-flight direct reads", 0, backing_limit);
+    } else if (const size_t bytes = cfg.exl3_stage_bytes()) {
+      plan.add("EXL3 expert staging", 0, bytes);
+      if (const size_t slot = exl3_retained_slot_bytes(cfg, tp_world, residency)) {
+        const size_t views = sizeof(MoeExpertView) * (cfg.n_routed_experts + 1) * 3;
+        const size_t page = sysconf(_SC_PAGESIZE);
+        const size_t padding = (page - bytes % page) % page;
+        plan.add("EXL3 retained decode experts and service views", views,
+                 padding + slot * expert::Exl3RetainedSlots::capacity + views);
+      }
+    }
     plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
     if (mtp) {
       const GlmMoeConfig draft_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), true);
-      const int draft_slots = residency == Dsv41Residency::Resident && !expert_paging ? cfg.num_nextn_predict_layers : 0;
+      const char* draft_graph = std::getenv("DGPP_DSV41_PAGED_DRAFT_GRAPH");
+      const bool tables = residency == Dsv41Residency::Resident &&
+                          (!expert_paging || (cfg.runtime_resident_draft_experts && draft_graph && draft_graph[0] == '1'));
+      const int draft_slots = tables ? cfg.num_nextn_predict_layers : 0;
       size_t draft_pinned = 0;
-      const size_t draft_dev = GlmMoeLayer::scratch_bytes(draft_cfg, max_tokens, rows, draft_slots, &draft_pinned);
+      const size_t draft_dev = GlmMoeLayer::scratch_bytes(draft_cfg, rows, rows, draft_slots, &draft_pinned);
       plan.add("dspark moe scratch (the draft stages' routed chain)", draft_dev, draft_pinned);
       if (!pack_markov() && cfg.dspark_markov_rank % 8 == 0 && markov_cache_slots())
         plan.add("DSpark Markov bias cache", size_t(markov_cache_slots()) * (V + (V + 255) / 256) * 4);
       if (pack_markov())
         plan.add("packed DSpark Markov head", dsv41_markov_packed_bytes(static_cast<int>(V), cfg.dspark_markov_rank));
       if (mx_draft_head_mode()) {
+        if (verify_head_mode() != VerifyHead::Full)
+          plan.add("verification shortlist tile maxima", size_t(rows) * dsv41_verify_tiles(static_cast<int>(V)) * sizeof(sample::Candidate));
         const size_t maxima = mx_draft_head_mode() == 2 ? R * ((V + 255) / 256) * sizeof(float) : 0;
         plan.add("MXFP8 draft vocabulary head and rescore scratch", V * H + V * H / 32 + maxima);
       }
       plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
     }
   }
-  if (!cfg.engram_layer_ids.empty())
+  if (!cfg.engram_layer_ids.empty()) {
     plan.add("engram (the mmap'ed tables' staging, the hash ids, the embedded rows, the kv partial)",
              Dsv41EngramLayer::device_bytes(cfg, tp_world, max_tokens),
              Dsv41EngramLayer::staging_bytes(cfg, tp_world, max_tokens));
+    if (const size_t scales = DirectRowCache::resident_scale_budget())
+      plan.add("Engram resident rank-local scales", 0, scales);
+  }
   if (staging > 0) {
     const size_t later = plan.total_bytes() - after_weights;
     plan.add("loader staging beyond the caches that replace it (pinned host, transient)", 0,
@@ -975,7 +1268,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg
 }
 
 size_t Dsv41Model::session_snapshot_bytes(const Dsv41TextConfig& cfg, int, bool mtp) {
-  const size_t ring = static_cast<size_t>(std::max(kRingSlots, cfg.sliding_window + 32)) *
+  const size_t ring = static_cast<size_t>(std::max(kRingSlots, cfg.sliding_window + cfg.runtime_eager_verify_rows)) *
                       latent_row_bytes(Csa2StatePool::kRingFormat, kCsa2Latent);
   size_t tails = 0;
   for (const int l : cfg.kv_source_layer_ids)
@@ -1038,6 +1331,17 @@ GlmMoeWeights Dsv41Model::moe_view(const Dsv41MoeResident& m) {
   w.router_bias = m.router_bias;
   if (m.exl3()) {
     w.experts_exl3 = m.experts_x.data();
+    if (!m.exl3_stage_offsets.empty()) {
+      w.exl3_extents = m.exl3_extents.empty() ? nullptr : m.exl3_extents.data();
+      w.exl3_stage_offsets = m.exl3_stage_offsets.data();
+      w.exl3_stage_host = exl3_stage_host_;
+      w.exl3_stage_device = exl3_stage_device_;
+      if (m.exl3_global_layer >= 0) {
+        w.exl3_global = exl3_global_.get();
+        w.exl3_global_layer = m.exl3_global_layer;
+        w.exl3_stage_device = w.exl3_stage_host = exl3_global_->layer_base(m.exl3_global_layer);
+      }
+    }
     for (int i = 0; i < 3; ++i) w.shared_exl3[i] = m.shared_x[i];
     return w;
   }
@@ -1058,7 +1362,7 @@ Dsv41EngramLayerWeights Dsv41Model::engram_view(const Dsv41EngramResident& e) co
 
 void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   if (!csa2_) {
-    csa2_ = std::make_unique<Csa2Layer>(gemm_, csa2_cfg_, max_tokens_, max_cache_tokens_, csa2_scratch_, csa2_scratch_bytes_,
+    csa2_ = std::make_unique<Csa2Layer>(gemm_, csa2_cfg_, max_tokens_, max_context_, csa2_scratch_, csa2_scratch_bytes_,
                                         gemm_ws_, gemm_ws_bytes_, max_decode_rows_, kDecodeSplit, kDotBudget);
   }
   csa2_->rebind(csa2_view(r, r.layer), r.layer);
@@ -1076,7 +1380,11 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
       const bool tables = loader_.residency() == Dsv41Residency::Resident &&
                           (!expert_cache_ || resident_draft_graphs_);
       const int slots = tables ? cfg_.num_nextn_predict_layers : 0;
-      draft_moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), draft_moe_cfg_, max_tokens_, max_decode_rows_, slots);
+      // Draft prefill only appends window KV. Its expert stages run on
+      // bidirectional proposal blocks bounded by max_decode_rows_.
+      draft_moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), draft_moe_cfg_, max_decode_rows_, max_decode_rows_, slots);
+      const char* mma = std::getenv("DGPP_DSPARK_MX_EXPERT_MMA");
+      draft_moe_->set_dspark_expert_mma(mma && std::string_view(mma) == "1");
     } else {
       draft_moe_->rebind(moe_view(r.moe));
     }
@@ -1085,8 +1393,16 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   if (!moe_) {
     const int slots = loader_.residency() == Dsv41Residency::Resident && !expert_cache_ ? cfg_.num_hidden_layers : 0;
     moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
+    if (exl3_retained_slot_bytes_)
+      moe_->enable_exl3_retention(exl3_stage_host_ + exl3_retained_offset_,
+                                  exl3_stage_device_ + exl3_retained_offset_, exl3_retained_slot_bytes_);
   } else {
     moe_->rebind(moe_view(r.moe));
+  }
+  if (exl3_paged_decode_) moe_->set_exl3_prefill_table_slot(r.layer);
+  if (exl3_global_) moe_->bind_exl3_residency(nullptr, {}, exl3_request_rows_);
+  else if (!exl3_residency_.empty()) {
+    moe_->bind_exl3_residency(&exl3_residency_.at(r.layer), r.moe.exl3_sources, exl3_request_rows_);
   }
 }
 
@@ -1174,7 +1490,7 @@ void Dsv41Model::read_state_snapshot(int req, const uint8_t* s) {
 }
 
 void Dsv41Model::graph_prepare() {
-  if (expert_cache_) throw std::logic_error("Dsv41Model: expert paging requires the eager engine");
+  if (expert_cache_ || cfg_.exl3_stage_demands) throw std::logic_error("Dsv41Model: expert paging requires the eager engine");
   if (loader_.residency() != Dsv41Residency::Resident)
     throw std::logic_error("session_graph_prepare: the decode graph needs a resident stack");
   for (int layer = 0; layer < (mtp_ ? cfg_.max_layer() : cfg_.num_hidden_layers); ++layer) {
@@ -1221,7 +1537,7 @@ Dsv41Model::Outputs Dsv41Model::session_draft_batch(
     const int req = reqs[q];
     check_req(req, "DSpark draft batch");
     if (std::find(reqs.begin(), reqs.begin() + q, req) != reqs.begin() + q ||
-        tokens[q].empty() || tokens[q].size() > kSpecRows ||
+        tokens[q].empty() || tokens[q].size() > static_cast<size_t>(eager_verify_row_limit()) ||
         session_pos_[req] <= 0 || mtp_pos_[req] + static_cast<int64_t>(tokens[q].size()) != session_pos_[req])
       throw std::invalid_argument("DSpark draft batch: invalid request rows: slot=" + std::to_string(req) +
           " rows=" + std::to_string(tokens[q].size()) + " draft=" + std::to_string(mtp_pos_[req]) +
@@ -1244,22 +1560,31 @@ Dsv41Model::Outputs Dsv41Model::session_draft_batch(
   glm_upload_i32(h_req_ids_, d_req_ids_, total, stream_);
   glm_upload_i64(h_step_pos_, d_step_pos_, total, stream_);
   glm_upload_i64(h_token_, d_tokens_, total, stream_);
-  draft_first(reqs.front(), d_tokens_, d_step_pos_, d_req_ids_, total,
-              true, false, groups, groups);
-  if (boundary_) boundary_->settle();
+  const bool graph = exl3_paged_decode_ && resident_draft_graphs_ && expert::exl3_batch_draft_graph() &&
+      (!boundary_ || boundary_->supports_graph_segments()) &&
+      !std::getenv("DGPP_DSV41_CAPTURE_DRAFT") && !debug_teacher_ && !debug_capture_;
+  // The first neural proposal can precede the first paged target pass.
+  if (graph && !paged_graphs_)
+    paged_graphs_ = std::make_unique<PagedGraphs>(cfg_.num_hidden_layers, rank_, /*exl3=*/true);
+  if (!graph || !enqueue_resident_draft_graph(reqs.front(), width, false, false, groups)) {
+    draft_first(reqs.front(), d_tokens_, d_step_pos_, d_req_ids_, total, true, false, groups, groups);
+    if (boundary_) boundary_->settle();
+  }
   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
   for (int q = 0; q < groups; ++q) {
     mtp_pos_[reqs[q]] += static_cast<int64_t>(tokens[q].size());
     push_mtp_position(reqs[q]);
   }
   Outputs out;
+  if (collect_draft_candidate(out, groups)) return out;
   out.lm_vocab_begin = lm_vocab_begin_;
   out.lm_vocab_count = lm_vocab_count_;
   out.logits.assign(h_tail_logits_, h_tail_logits_ + static_cast<size_t>(groups) * lm_vocab_count_);
   return out;
 }
 
-Dsv41Model::Outputs Dsv41Model::session_draft_chain_batch(const std::vector<int64_t>& tokens) {
+Dsv41Model::Outputs Dsv41Model::session_draft_chain_batch(const std::vector<int64_t>& tokens,
+                                                           std::span<const float> rejected_logits) {
   if (!mtp_ || tokens.empty() || tokens.size() * static_cast<size_t>(cfg_.dspark_block_size) >
       static_cast<size_t>(max_decode_rows_))
     throw std::invalid_argument("DSpark chain batch: invalid size");
@@ -1269,9 +1594,10 @@ Dsv41Model::Outputs Dsv41Model::session_draft_chain_batch(const std::vector<int6
   }
   const int groups = static_cast<int>(tokens.size());
   glm_upload_i64(h_token_, d_tokens_, groups, stream_);
-  draft_chain_row(0, d_tokens_, false, groups, groups);
+  draft_chain_row(0, d_tokens_, false, groups, groups, rejected_logits);
   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
   Outputs out;
+  if (collect_draft_candidate(out, groups)) return out;
   out.lm_vocab_begin = lm_vocab_begin_;
   out.lm_vocab_count = lm_vocab_count_;
   out.logits.assign(h_tail_logits_, h_tail_logits_ + static_cast<size_t>(groups) * lm_vocab_count_);
@@ -1442,66 +1768,131 @@ void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_po
   const Dsv41DraftResident& dl = draft_stage(stages - 1);
   if (!dl.norm || !dl.markov_embed || !dl.markov_head || !dl.confidence)
     throw std::runtime_error("mtp_run_rows: the DSpark head tensors are unbound");
-  // All five bidirectional positions participate in the draft layers. With
-  // one request only the leading proposal rows need vocabulary scores.
-  // Batched blocks retain their original stride and share a single head read.
-  draft_rows_scored_ = decode_row && groups == 1 && eager_draft_head_rows_ && !capture
-      ? eager_draft_head_rows_ : block;
+  // All positions participate in the bidirectional draft layers. The
+  // vocabulary head only needs the leading positions that can be proposed.
+  draft_rows_scored_ = decode_row && !capture ? draft_head_rows_per_group(groups) : block;
   const int score_rows = groups * draft_rows_scored_;
-  launch_mhc_collapse_normed(cur_, pre_cur_, nullptr, eps, collapsed_, nullptr, mhc_cfg_, score_rows, stream_);
-  csa2_rmsnorm_bf16(collapsed_, H, dl.norm, h_, H, score_rows, H, eps, stream_);
-  if (mx_draft_head_) {
-    launch_mma_gemv_fp8e8m0_f32(h_, H, mx_draft_head_, mx_draft_head_ + size_t(lm_vocab_count_) * H,
-                                base_logits_, score_rows, lm_vocab_count_, H, lm_vocab_count_, 0, 5, stream_);
-  } else if (!(decode_row && draft_head_.logits(draft_head_matrix(), h_, static_cast<size_t>(H), score_rows, base_logits_,
-                                         static_cast<size_t>(lm_vocab_count_), stream_)))
-    head_logits(h_, score_rows, base_logits_, stream_);
+  const bool compact_batch = groups > 1 && draft_rows_scored_ < block;
+  launch_mhc_collapse_normed(cur_, pre_cur_, nullptr, eps, collapsed_, nullptr,
+                            mhc_cfg_, compact_batch ? rows : score_rows, stream_);
+  if (compact_batch)
+    csa2_rmsnorm_bf16_grouped_prefix(collapsed_, dl.norm, h_, groups, block,
+                                     draft_rows_scored_, H, eps, stream_);
+  else
+    csa2_rmsnorm_bf16(collapsed_, H, dl.norm, h_, H, score_rows, H, eps, stream_);
+  const bool screened = decode_row && draft_head_.enabled() &&
+      draft_head_.logits(draft_head_matrix(), h_, H, score_rows, base_logits_, lm_vocab_count_, stream_);
+  if (!screened) {
+    if (mx_draft_head_) mx_head_logits(h_, score_rows, base_logits_);
+    else head_logits(h_, score_rows, base_logits_, stream_);
+  }
   // ---- block row 0, biased by the Markov head of `next`, into the head rows ----
   const int rows_out = head_rows / groups;
-  dsv41_dspark_markov_bias(base_logits_, static_cast<int64_t>(block) * lm_vocab_count_, 0, dl.markov_embed,
+  dsv41_dspark_markov_bias(base_logits_, static_cast<int64_t>(draft_rows_scored_) * lm_vocab_count_, 0, dl.markov_embed,
                            packed_markov_head_ ? packed_markov_head_ : dl.markov_head, cfg_.dspark_markov_rank,
                            lm_vocab_begin_, lm_vocab_count_, blk_tok_, block, groups, logits_,
                            static_cast<int64_t>(rows_out) * lm_vocab_count_, rows_out, stream_, draft_block_max_, markov_order(),
                            capture ? DsparkMarkovCache{} : markov_cache_);
   if (draft_block_max_) rescore_draft_head(0, groups, rows_out);
-  if (capture || eager_draft_confidence_)
+  if (capture || eager_draft_confidence_) {
+    const bool indirect = exl3_paged_decode_ && use_draft_tables && !batch_requests && share_scalar_draft_graphs();
+    const int base_slot = batch_requests > 0 || indirect ? 0 : req;
     dsv41_dspark_confidence(collapsed_, static_cast<int64_t>(block) * H, 0, H, dl.markov_embed, cfg_.dspark_markov_rank,
-                            blk_tok_, block, dl.confidence, groups, conf_ + static_cast<size_t>(batch_requests > 0 ? 0 : req) * block,
-                            block, stream_);
+                            blk_tok_, block, dl.confidence, groups, conf_ + static_cast<size_t>(base_slot) * block,
+                            block, stream_, indirect ? d_req : nullptr);
+  }
   draft_row_ = 1;
   prefetch_.join(stream_);
   if (decode_row && (!capture || decode_tail_mirrors_) && head_rows <= max_decode_rows_)
     publish_draft_logits(head_rows);
 }
 
-bool Dsv41Model::enqueue_resident_draft_graph(int req, int accepted_rows, bool append_only, bool prepared) {
+bool Dsv41Model::enqueue_resident_draft_graph(int req, int accepted_width, bool append_only, bool prepared,
+                                             int batch_requests) {
   auto& p = *paged_graphs_;
   auto& graphs = append_only ? p.append_graphs : p.draft_graphs;
-  const std::array<int, 6> key{req, accepted_rows, append_only ? 0 : eager_draft_head_rows_,
-                               int(!append_only && eager_draft_confidence_), int(prepared), int(!append_only && compact_draft_)};
+  const int groups = batch_requests > 0 ? batch_requests : 1;
+  const int accepted_rows = groups * accepted_width;
+  const int scored_rows = draft_head_rows_per_group(groups);
+  const bool confidence = !append_only && eager_draft_confidence_;
+  // The rings and hidden gather use live device slot IDs. Only scalar confidence
+  // bakes a request-specific address. Batch confidence starts at group zero,
+  // including a one-group batch, so retain the scalar/batch distinction.
+  const int key_req = exl3_paged_decode_ && (!confidence || batch_requests > 0 || share_scalar_draft_graphs())
+                          ? 0 : req;
+  const std::array<int, 7> key{key_req, accepted_width, batch_requests, append_only ? 0 : scored_rows,
+                               int(confidence), int(prepared), int(!append_only && compact_draft_)};
   auto it = graphs.find(key);
-  if (it == graphs.end()) {
-    if (graphs.size() >= PagedGraphs::max_target_graphs) return false;
+  if (it == graphs.end() || !it->second.exec) {
+    const bool replace = it == graphs.end() && graphs.size() >= p.graph_limit;
+    auto slot = it;
+    if (replace) {
+      if (!exl3_paged_decode_) {
+        ++p.capacity_fallbacks[append_only ? 2 : 1];
+        return false;
+      }
+      slot = std::min_element(graphs.begin(), graphs.end(), [](const auto& a, const auto& b) {
+        return a.second.last_use < b.second.last_use;
+      });
+    }
+    const bool replace_segment = boundary_ && !append_only && slot != graphs.end() && slot->second.segment_recorded;
+    if (replace_segment && !boundary_->supports_graph_replacement()) {
+      ++p.capacity_fallbacks[append_only ? 2 : 1];
+      return false;
+    }
+    // A target pass can rebind CSA2 between draft captures. Prepare this
+    // block shape on each draft stage even when its EXL3 views are resident.
     for (int s = 0; !append_only && s < cfg_.num_nextn_predict_layers; ++s) {
       build_layer_objects(loader_.load_layer(cfg_.num_hidden_layers + s));
-      if (!csa2_->prepare(cfg_.dspark_block_size)) throw std::runtime_error("draft graph: CSA2 plans unavailable");
-      draft_moe_->prepare_graph_table(s, stream_);
+      if (!csa2_->prepare(groups * cfg_.dspark_block_size))
+        throw std::runtime_error("draft graph: CSA2 plans unavailable");
+      if (!p.draft_tables_ready) draft_moe_->prepare_graph_table(s, stream_);
     }
+    // A previous append may still be using its exec and ring inputs. Every
+    // draft/append launch is on stream_; a scored TP walk also finishes its
+    // replay window before returning. Retire eager folds before re-recording.
     DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
-    it = graphs.try_emplace(key).first;
+    if (!append_only && exl3_paged_decode_) p.draft_tables_ready = true;
+    if (replace_segment) boundary_->settle();
+    if (replace) {
+      if (slot->second.exec) {
+        DGPP_CUDA_OK(cudaGraphExecDestroy(slot->second.exec));
+        slot->second.exec = nullptr;
+        if (append_only) ++p.append_replacements;
+        else ++p.draft_replacements;
+        DGPP_LOG_INFO("EXL3 retired variant {} for reuse: draft replacements={} append replacements={}",
+                      slot->second.variant, p.draft_replacements, p.append_replacements);
+      }
+      auto node = graphs.extract(slot);
+      node.key() = key;
+      it = graphs.insert(std::move(node)).position;
+    } else if (it == graphs.end()) {
+      const int variant = static_cast<int>((append_only ? 2 : 1) * p.graph_limit + graphs.size());
+      it = graphs.try_emplace(key).first;
+      it->second.variant = variant;
+    }
     auto& g = it->second;
-    g.variant = static_cast<int>((append_only ? 2 : 1) * PagedGraphs::max_target_graphs + graphs.size() - 1);
     cudaGraph_t graph = nullptr;
     bool recording = false, capturing = false;
     try {
-      if (boundary_ && !append_only) { boundary_->graph_segment_begin(g.variant); recording = true; }
+      if (boundary_ && !append_only) {
+        if (replace_segment) boundary_->graph_segment_replace(g.variant);
+        else boundary_->graph_segment_begin(g.variant);
+        recording = true;
+        g.segment_recorded = false;
+      }
       DGPP_CUDA_OK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
       capturing = true;
       // The segment reducer operates in place on model buffers. The ordinary
       // outer capture requires staged buffers from a different reducer.
-      draft_first(req, d_tokens_, d_step_pos_, d_req_ids_, accepted_rows, true, false, append_only ? 0 : 1, 0, 0, true, prepared);
+      draft_first(req, d_tokens_, d_step_pos_, d_req_ids_, accepted_rows, true, false,
+                  append_only ? 0 : groups, batch_requests, 0, true, prepared);
       DGPP_CUDA_OK(cudaStreamEndCapture(stream_, &graph)); capturing = false;
-      if (recording) { boundary_->graph_segment_end(); recording = false; }
+      if (recording) {
+        recording = false;
+        boundary_->graph_segment_end();
+        g.segment_recorded = true;
+      }
       if (paged_pdl_) {
         const auto stats = pdl::programmatic_edges(graph);
         DGPP_LOG_INFO("dsv41 draft graph {}: {} programmatic edges", g.variant, stats.converted);
@@ -1509,39 +1900,46 @@ bool Dsv41Model::enqueue_resident_draft_graph(int req, int accepted_rows, bool a
       DGPP_CUDA_OK(cudaGraphInstantiate(&g.exec, graph, nullptr, nullptr, 0));
       DGPP_CUDA_OK(cudaGraphDestroy(graph)); graph = nullptr;
       g.cur = cur_; g.next = nxt_; g.pre = pre_cur_; g.pre_next = pre_nxt_;
-      DGPP_LOG_INFO("dsv41 GPU paging: captured resident draft graph {}, slot={}, accepted rows={}, append only={}, projected input={}",
-                    g.variant, req, accepted_rows, append_only, prepared);
+      DGPP_LOG_INFO("dsv41 GPU paging: captured resident draft graph {}, slot={}, accepted rows={}, append only={}, projected input={}, batch requests={}, accepted width={}",
+                    g.variant, req, accepted_rows, append_only, prepared, batch_requests, accepted_width);
     } catch (...) {
       if (capturing) (void)cudaStreamEndCapture(stream_, &graph);
-      if (recording) { try { boundary_->graph_segment_end(); } catch (...) {} }
+      if (recording) { try { boundary_->graph_segment_end(); g.segment_recorded = true; } catch (...) {} }
       prefetch_.discard_window();
       if (graph) (void)cudaGraphDestroy(graph);
       if (g.exec) (void)cudaGraphExecDestroy(g.exec);
-      graphs.erase(it);
+      g.exec = nullptr;
+      g.last_use = 0;
+      // Reserve the EXL3 variant ID for retry. Its TP recording may have
+      // succeeded even when instantiation failed. A hole would alias a live ID.
+      if (!exl3_paged_decode_) graphs.erase(it);
       throw;
     }
   }
-  const auto& g = it->second;
+  auto& g = it->second;
   if (boundary_ && !append_only) boundary_->graph_segment_arm(g.variant);
   DGPP_CUDA_OK(cudaGraphLaunch(g.exec, stream_));
+  if (exl3_paged_decode_) g.last_use = ++p.draft_use;
   if (append_only) return true;
   if (boundary_) boundary_->graph_segment_finish();
   cur_ = g.cur; nxt_ = g.next; pre_cur_ = g.pre; pre_nxt_ = g.pre_next;
   draft_row_ = 1;
-  draft_rows_scored_ = eager_draft_head_rows_ ? eager_draft_head_rows_ : cfg_.dspark_block_size;
+  draft_rows_scored_ = scored_rows;
   return true;
 }
 
 // Recompute close proposal logits from the source BF16 rows after the Markov bias.
 // The two-logit window is the V4 DSpark heuristic. The target retains its own head.
 void Dsv41Model::rescore_draft_head(int row, int groups, int rows_out) {
-  const int H = cfg_.hidden_size, block = cfg_.dspark_block_size;
+  const int H = cfg_.hidden_size;
+  const int64_t scored = draft_rows_scored_;
   dsv41_dspark_rescore(logits_, int64_t(rows_out) * lm_vocab_count_, rows_out, base_logits_,
-                       int64_t(block) * lm_vocab_count_, row, lm_vocab_count_, h_, int64_t(block) * H,
+                       scored * lm_vocab_count_, row, lm_vocab_count_, h_, scored * H,
                        H, globals_.lm_head, draft_block_max_, 2.0f, groups, stream_);
 }
 
-void Dsv41Model::draft_chain_row(int req, const int64_t* tokens, bool capture, int head_rows, int batch_requests) {
+void Dsv41Model::draft_chain_row(int req, const int64_t* tokens, bool capture, int head_rows, int batch_requests,
+                                 std::span<const float> rejected_logits) {
   const int H = cfg_.hidden_size;
   const int block = cfg_.dspark_block_size;
   const int groups = batch_requests > 0 ? batch_requests : 1;
@@ -1549,16 +1947,27 @@ void Dsv41Model::draft_chain_row(int req, const int64_t* tokens, bool capture, i
   if (head_rows != groups) throw std::invalid_argument("mtp_run_rows: a chain call heads one row per request");
   const Dsv41DraftResident& dl = draft_stage(cfg_.num_nextn_predict_layers - 1);
   const int row = draft_row_++;
-  dsv41_dspark_markov_bias(base_logits_, static_cast<int64_t>(block) * lm_vocab_count_, row, dl.markov_embed,
-                           packed_markov_head_ ? packed_markov_head_ : dl.markov_head, cfg_.dspark_markov_rank,
-                           lm_vocab_begin_, lm_vocab_count_, tokens, 1, groups, logits_,
-                           lm_vocab_count_, 1, stream_, draft_block_max_, markov_order(),
-                           capture ? DsparkMarkovCache{} : markov_cache_);
-  if (draft_block_max_) rescore_draft_head(row, groups, 1);
-  if (capture || eager_draft_confidence_)
+  DsparkMarkovScoreGate gate;
+  const auto confidence = [&] {
     dsv41_dspark_confidence(collapsed_, static_cast<int64_t>(block) * H, row, H, dl.markov_embed, cfg_.dspark_markov_rank,
                             tokens, 1, dl.confidence, groups, conf_ + static_cast<size_t>(batch_requests > 0 ? 0 : req) * block + row,
                             block, stream_);
+  };
+  if (!rejected_logits.empty() && eager_draft_confidence_ && !capture && batch_requests > 1 && !packed_markov_head_) {
+    if (rejected_logits.size() != static_cast<size_t>(groups) || rejected_logits.size() > draft_score_gate_capacity)
+      throw std::invalid_argument("DSpark confidence gate: invalid group count");
+    std::copy(rejected_logits.begin(), rejected_logits.end(), gate.rejected_logit);
+    gate.confidence = conf_ + row;
+    gate.stride = block;
+    confidence();
+  }
+  dsv41_dspark_markov_bias(base_logits_, static_cast<int64_t>(draft_rows_scored_) * lm_vocab_count_, row, dl.markov_embed,
+                           packed_markov_head_ ? packed_markov_head_ : dl.markov_head, cfg_.dspark_markov_rank,
+                           lm_vocab_begin_, lm_vocab_count_, tokens, 1, groups, logits_,
+                           lm_vocab_count_, 1, stream_, draft_block_max_, markov_order(),
+                           capture ? DsparkMarkovCache{} : markov_cache_, gate);
+  if (draft_block_max_) rescore_draft_head(row, groups, 1);
+  if (!gate.confidence && (capture || eager_draft_confidence_)) confidence();
   if (!capture || decode_tail_mirrors_)
     publish_draft_logits(head_rows);
 }
@@ -1615,20 +2024,70 @@ void Dsv41Model::prefetch_attention_weights(const Dsv41LayerResident& r, int row
   prefetch_fp8(r.attn.wq_b);
 }
 
+void Dsv41Model::prefetch_router(const Dsv41LayerResident& r, int rows, bool limit_prefix) {
+  const size_t H = static_cast<size_t>(cfg_.hidden_size);
+  const size_t matrix_bytes = static_cast<size_t>(r.moe.n_experts) * H * sizeof(uint16_t);
+  if (limit_prefix) {
+    static const size_t prefix_bytes = [] {
+      const char* value = std::getenv("DGPP_DSV41_ROUTER_PREFETCH_KIB");
+      if (!value) return size_t{3840} * 1024;
+      const char* end = value + std::strlen(value);
+      unsigned kib = 0;
+      const auto parsed = std::from_chars(value, end, kib);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || kib > 3840 || kib % 256)
+        throw std::invalid_argument("DGPP_DSV41_ROUTER_PREFETCH_KIB must be 0..3840 in steps of 256");
+      return static_cast<size_t>(kib) * 1024;
+    }();
+    if (prefix_bytes < matrix_bytes) {
+      prefetch_.add(r.moe.router, prefix_bytes);
+      return;
+    }
+  }
+  prefetch_bf16(r.moe.router, matrix_bytes, rows);
+  if (r.moe.router_bias) prefetch_.add(r.moe.router_bias, static_cast<size_t>(r.moe.n_experts) * 4);
+}
+
 // Before the attention fold: this layer's MoE site — the mHC coefficients,
 // the norm, the router and the shared expert's slices. The routed experts
 // are known only behind the router.
-void Dsv41Model::prefetch_ffn_side(const Dsv41LayerResident& r, int rows, cudaEvent_t ready) {
-  const size_t H = static_cast<size_t>(cfg_.hidden_size);
-  prefetch_.open_window(stream_, 0, prefetch_.boundary_rate(), false, ready);  // the budget: engine.l2_prefetch_window_mib
+void Dsv41Model::prefetch_ffn_side(const Dsv41LayerResident& r, int rows, cudaEvent_t ready,
+                                  int lookahead) {
+  if (lookahead >= 3) {
+    const bool router_at_entry = r.layer == 0 && (lookahead == 4 || lookahead == 6);
+    if (!router_at_entry) {
+      prefetch_.open_window(stream_, 0, prefetch_.boundary_rate(), false, ready);
+      prefetch_router(r, rows, lookahead == 6);
+    }
+    // Modes 5 and 6 append the remaining operands after the router.
+    if (lookahead < 5 || router_at_entry) prefetch_.open_window(stream_, 0, prefetch_.boundary_rate());
+    if (lookahead != 6) prefetch_mhc(r.mhc.ffn_fn, r.ffn_norm, rows);
+    // Prefetch the payload the active shared-expert kernels actually read.
+    static const int shared_projections = [] {
+      const char* value = std::getenv("DGPP_DSV41_SHARED_PREFETCH_PROJECTIONS");
+      if (!value) return 0;
+      if (value[0] < '0' || value[0] > '3' || value[1] != '\0')
+        throw std::invalid_argument("DGPP_DSV41_SHARED_PREFETCH_PROJECTIONS must be 0..3");
+      return value[0] - '0';
+    }();
+    for (int i = 0; i < shared_projections; ++i) {
+      if (r.moe.exl3()) prefetch_exl3(r.moe.shared_x[i]);
+      else prefetch_fp8(r.moe.shared[i]);
+    }
+    return;
+  }
+  prefetch_.open_window(stream_, 0, prefetch_.boundary_rate(), false, ready);
   prefetch_mhc(r.mhc.ffn_fn, r.ffn_norm, rows);
-  prefetch_bf16(r.moe.router, static_cast<size_t>(r.moe.n_experts) * H * 2, rows);
-  if (r.moe.router_bias) prefetch_.add(r.moe.router_bias, static_cast<size_t>(r.moe.n_experts) * 4);
+  prefetch_router(r, rows);
   if (r.moe.exl3()) {
     for (const Exl3Matrix& m : r.moe.shared_x) prefetch_exl3(m);
     return;
   }
-  for (const GlmQuantMatrix& m : r.moe.shared) prefetch_fp8(m);
+  static const bool omit_shared_down = [] {
+    const char* value = std::getenv("DGPP_DSV41_FFN_PREFETCH_SKIP_DOWN");
+    return value && std::string_view(value) == "1";
+  }();
+  const int projections = omit_shared_down && !cfg_.is_draft(r.layer) ? 2 : 3;
+  for (int i = 0; i < projections; ++i) prefetch_fp8(r.moe.shared[i]);
 }
 
 // Before the MoE fold (and at a walk's start for its first layer): the
@@ -1652,11 +2111,15 @@ void Dsv41Model::prefetch_head(const uint16_t* norm, bool draft, int rows, cudaE
   const size_t H = static_cast<size_t>(cfg_.hidden_size);
   prefetch_.open_window(stream_, 0, prefetch_.boundary_rate(), false, ready);  // the budget: engine.l2_prefetch_window_mib
   prefetch_bf16(norm, H * 2, rows);
-  if (draft && mx_draft_head_) {
+  if (draft && draft_head_.enabled()) {
+    const auto codes = draft_head_.codes();
+    prefetch_.add_isolated(codes.data(), codes.size_bytes());
+    return;
+  }
+  if ((draft && mx_draft_head_) || (compact_verify_ && screened_target_head())) {
     prefetch_.add_isolated(mx_draft_head_, size_t(lm_vocab_count_) * H);
     return;
   }
-  if (draft && draft_head_.enabled()) return;
   if (globals_.lm_head_x.tiles) {
     prefetch_exl3(globals_.lm_head_x);
     return;
@@ -1736,9 +2199,18 @@ void Dsv41Model::mhc_site(const uint16_t* streams, const GlmMhcWeights& w, const
   pre_nxt_ = pre_cur_ == pre_a_ ? pre_b_ : pre_a_;
 }
 
+static bool use_vector_mhc_update() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("DGPP_DSV41_PREFILL_MHC_VECTOR_UPDATE");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+}
+
 void Dsv41Model::stream_update(const uint16_t* sublayer_out, int T) {
   join_comb();
-  launch_mhc_stream_update_f32(post_f32_, comb_f32_, sublayer_out, cur_, nxt_, mhc_cfg_, T, stream_);
+  launch_mhc_stream_update_f32(post_f32_, comb_f32_, sublayer_out, cur_, nxt_, mhc_cfg_, T, stream_,
+                               use_vector_mhc_update());
   std::swap(cur_, nxt_);
 }
 
@@ -1749,16 +2221,28 @@ void Dsv41Model::stream_update(const uint16_t* sublayer_out, int T) {
 void Dsv41Model::mhc_site_fused(const uint16_t* streams, const GlmMhcWeights& w, const uint16_t* ln, size_t r,
                                 int count, MhcSinglePass sp) {
   const size_t H = static_cast<size_t>(cfg_.hidden_size);
-  sp.comb_f32 = nullptr;  // the deferred comb exports it
-  sp.one_round_norm = true;
+  static const bool split = [] {
+    const char* setting = std::getenv("DGPP_DSV41_SPLIT_MHC");
+    return setting && setting[0] == '1';
+  }();
   float* logits = mhc_logits_ + r * mhc_cfg_.coeff_rows();
-  const bool deferred = launch_mhc_compute_normed(streams + r * 4 * H, w, mhc_cfg_, nullptr, post_bf16_ + r * 4,
-                                                  comb_bf16_ + r * 16, logits, ln, x_ + r * H, cfg_.rms_norm_eps,
-                                                  count, stream_, mhc_counters_ + r, true, &sp, true);
-  if (!deferred) throw std::logic_error("mhc_site: the fused decode form must defer its comb");
-  DGPP_CUDA_OK(cudaEventRecord(mhc_fork_, stream_));
-  DGPP_CUDA_OK(cudaStreamWaitEvent(mhc_side_, mhc_fork_, 0));
-  launch_mhc_comb(logits, w, mhc_cfg_, comb_bf16_ + r * 16, count, mhc_side_, comb_f32_ + r * 16);
+  if (split && H == 5120 && count <= 16 && sp.pre_in && sp.comb_f32) {
+    DGPP_CUDA_OK(cudaEventRecord(mhc_fork_, stream_));
+    DGPP_CUDA_OK(cudaStreamWaitEvent(mhc_side_, mhc_fork_, 0));
+    launch_mhc_split_decode(streams + r * 4 * H, w, mhc_cfg_, sp, ln, cfg_.rms_norm_eps,
+                            x_ + r * H, post_bf16_ + r * 4, comb_bf16_ + r * 16, logits,
+                            mhc_counters_ + r, count, stream_, mhc_side_);
+  } else {
+    sp.comb_f32 = nullptr;  // the deferred comb exports it
+    sp.one_round_norm = true;
+    const bool deferred = launch_mhc_compute_normed(streams + r * 4 * H, w, mhc_cfg_, nullptr, post_bf16_ + r * 4,
+                                                    comb_bf16_ + r * 16, logits, ln, x_ + r * H, cfg_.rms_norm_eps,
+                                                    count, stream_, mhc_counters_ + r, true, &sp, true);
+    if (!deferred) throw std::logic_error("mhc_site: the fused decode form must defer its comb");
+    DGPP_CUDA_OK(cudaEventRecord(mhc_fork_, stream_));
+    DGPP_CUDA_OK(cudaStreamWaitEvent(mhc_side_, mhc_fork_, 0));
+    launch_mhc_comb(logits, w, mhc_cfg_, comb_bf16_ + r * 16, count, mhc_side_, comb_f32_ + r * 16);
+  }
   DGPP_CUDA_OK(cudaEventRecord(mhc_join_, mhc_side_));
   comb_pending_ = true;
 }
@@ -1820,7 +2304,7 @@ void Dsv41Model::update_rows(const uint16_t* sublayer_out, int r0, int rows) {
   join_comb();
   const size_t H = static_cast<size_t>(cfg_.hidden_size), R = static_cast<size_t>(r0);
   launch_mhc_stream_update_f32(post_f32_ + R * 4, comb_f32_ + R * 16, sublayer_out + R * H, cur_ + R * 4 * H,
-                               nxt_ + R * 4 * H, mhc_cfg_, rows, stream_);
+                               nxt_ + R * 4 * H, mhc_cfg_, rows, stream_, use_vector_mhc_update());
 }
 
 // A fold of rows [r0, r0 + n) of `buf` behind `ready`, the rows' producers'
@@ -2126,6 +2610,7 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
     DGPP_CUDA_OK(cudaEventRecord(p.draft_done, p.draft_input));
   }
   const bool draft = cfg_.is_draft(layer);
+  const int ffn_lookahead = early && (!draft || early->ffn_lookahead < 3) ? early->ffn_lookahead : 0;
   // ---- the attention site ----------------------------------------------------
   GlmMhcWeights aw;
   aw.fn = r.mhc.attn_fn;
@@ -2148,8 +2633,8 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   } else if (rows.decode) {
     csa2_->enqueue_decode(x_, pool_, rows.req_ids, rows.pos, rows.spans, rows.num_requests, T, attn_out, stream_,
                           (rows.snapshots && tail >= 0) ? spec_tails(tail, 0) : nullptr, pf, debug_capture_,
-                          early && early->ffn_lookahead == 1 ? early->ffn_window : nullptr,
-                          early && early->ffn_lookahead == 2 ? early->ffn_window : nullptr);
+                          ffn_lookahead == 1 || (ffn_lookahead == 4 && layer != 0) ? early->ffn_window : nullptr,
+                          ffn_lookahead == 2 || ffn_lookahead == 3 ? early->ffn_window : nullptr);
   } else if (rows.num_spans > 0) {
     int row0 = 0;
     if (rows.decode_spans) {
@@ -2171,7 +2656,7 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   } else {
     csa2_->enqueue_prefill(x_, pool_, rows.req, rows.pos0, T, attn_out, stream_, rows.window_floor, rows.publish, 0, debug_capture_);
   }
-  if (pf) prefetch_ffn_side(r, T, early ? early->ffn_window : nullptr);
+  if (pf) prefetch_ffn_side(r, T, ffn_lookahead ? early->ffn_window : nullptr, ffn_lookahead);
   fold(attn_out, T, H, rows.capture);  // block boundary 1: wo_b's partial
   if (debug_capture_) cap.attn_out = grab(attn_out, static_cast<size_t>(T) * H);
   stream_update(attn_out, T);
@@ -2190,10 +2675,19 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
     p.capturing->outputs[layer] = ffn_out;
     p.capturing->route_ids = moe_->decode_ids();
     p.capturing->route_weights = moe_->decode_weights();
-    moe_->enqueue_paged_device(x_, ffn_out, T, p.tables + layer * PagedGraphs::words,
-                              p.demands + layer, stream_,
-                              early && early->attention_lookahead == 1 ? early->next_attention_window : nullptr,
-                              early && early->attention_lookahead == 2 ? early->next_attention_window : nullptr, p.gpu_resident_wave);
+    if (exl3_paged_decode_) {
+      if (early && early->attention_lookahead == 1)
+        DGPP_CUDA_OK(cudaEventRecord(early->next_attention_window, stream_));
+      moe_->enqueue_exl3_paged_device(x_, ffn_out, T, layer, p.exl3_resident + layer * p.experts,
+                                      p.demands + layer, stream_);
+      if (early && early->attention_lookahead == 2)
+        DGPP_CUDA_OK(cudaEventRecord(early->next_attention_window, stream_));
+    } else {
+      moe_->enqueue_paged_device(x_, ffn_out, T, p.tables + layer * PagedGraphs::words,
+                                p.demands + layer, stream_,
+                                early && early->attention_lookahead == 1 ? early->next_attention_window : nullptr,
+                                early && early->attention_lookahead == 2 ? early->next_attention_window : nullptr, p.gpu_resident_wave);
+    }
   } else if (expert_cache_ && !(draft && cfg_.runtime_resident_draft_experts)) {
     if (rows.capture) throw std::logic_error("Dsv41Model: expert paging cannot execute in a captured walk");
     auto& moe = draft ? *draft_moe_ : *moe_;
@@ -2243,11 +2737,22 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   if (debug_capture_) debug_sites_.push_back(std::move(cap));
 }
 
+std::string Dsv41Model::exl3_graph_recipe() const {
+  const bool segments = boundary_ && boundary_->supports_graph_segments();
+  const char* candidates = std::getenv("DGPP_DSV41_GPU_CANDIDATES");
+  const char mode = candidates && candidates[0] >= '1' && candidates[0] <= '3' ? candidates[0] : '0';
+  return std::format("exl3-{}{}{}{}{}{}{}{}-{}{}", int(segments), int(exl3_paged_decode_),
+                     int(resident_draft_graphs_), int(resident_draft_graphs_ && expert::exl3_batch_draft_graph()),
+                     int(paged_graph_tail_), int(draft_candidates_enabled_),
+                     int(batch_draft_candidates_enabled_), mode, exl3_paged_decode_ ? paged_graph_limit() : 0,
+                     exl3_global_ ? "-global-lru" : "");
+}
+
 bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_tail) {
   if (!paged_graphs_) {
-    paged_graphs_ = std::make_unique<PagedGraphs>(cfg_.num_hidden_layers, rank_);
+    paged_graphs_ = std::make_unique<PagedGraphs>(cfg_.num_hidden_layers, rank_, exl3_paged_decode_);
     const char* flag = std::getenv("DGPP_EXPERT_GPU_RESIDENT_WAVE");
-    paged_graphs_->gpu_resident_wave = flag && flag[0] == '1' &&
+    paged_graphs_->gpu_resident_wave = expert_cache_ && flag && flag[0] == '1' &&
         expert_cache_->memory().mx_packed_scales() && !sm12x_projection_mode();
     if (paged_graphs_->gpu_resident_wave)
       DGPP_LOG_INFO("dsv41 GPU paging: execute published experts while demanded records are in flight");
@@ -2256,18 +2761,50 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
   const std::array<uint64_t,7> key{static_cast<uint64_t>(T), static_cast<uint64_t>(rows.num_requests),
       static_cast<uint64_t>(rows.snapshots), reinterpret_cast<uintptr_t>(rows.req_ids),
       reinterpret_cast<uintptr_t>(rows.pos), reinterpret_cast<uintptr_t>(rows.spans),
-      capture_tail ? (compact_verify_ ? 2u : 1u) : 0u};
+      capture_tail ? (compact_verify_ ? (screened_target_head() ? 3u : 2u) : 1u) : 0u};
   auto it = p.graphs.find(key);
-  // Bound graph executable memory. Uncached uncommon shapes retain the
-  // ordinary eager path; live request IDs/positions remain device inputs.
-  if (it == p.graphs.end() && p.graphs.size() >= PagedGraphs::max_target_graphs) return false;
+  const bool needs_capture = it == p.graphs.end() || !it->second.exec;
+  const bool replace = it == p.graphs.end() && p.graphs.size() >= p.graph_limit;
+  const bool retry_segment = it != p.graphs.end() && !it->second.exec && it->second.segment_recorded;
+  if ((replace && !exl3_paged_decode_) ||
+      ((replace || retry_segment) && boundary_ && !boundary_->supports_graph_replacement())) {
+    ++p.capacity_fallbacks[0];
+    return false;
+  }
   // During replay the graph follows the embedding on this same stream. The
   // external Engram event gates each consumer. Capture and sharded embedding
   // still settle producer work before (re)arming the transport segment.
-  if (it == p.graphs.end() || !paged_async_prologue_ || embed_sharded_)
+  if (needs_capture || !paged_async_prologue_ || embed_sharded_)
     DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
   if (boundary_) boundary_->settle();
-  if (it == p.graphs.end()) {
+  const auto bind_exl3 = [&](int l) {
+    const auto& layer = loader_.load_layer(l);
+    if (!moe_) build_layer_objects(layer);
+    else moe_->rebind(moe_view(layer.moe));
+    if (exl3_global_) moe_->bind_exl3_residency(nullptr, {}, exl3_request_rows_);
+    else if (!exl3_residency_.empty())
+      moe_->bind_exl3_residency(&exl3_residency_[l], layer.moe.exl3_sources, exl3_request_rows_);
+  };
+  if (exl3_paged_decode_) {
+    // Prefill, eager fallback or a prior miss may have exchanged slot owners.
+    // Each layer executes once per target pass. Republish only changed layers
+    // before its next pass, after the previous graph has released all users.
+    for (int l = 0; l < p.layers; ++l) {
+      const uint64_t revision = exl3_global_ ? exl3_global_->policy.revision(l)
+                                             : exl3_residency_.empty() ? 1 : exl3_residency_[l].revision();
+      if (revision == p.exl3_revisions[l]) continue;
+      bind_exl3(l);
+      auto* mask = p.exl3_resident + l * p.experts;
+      if (exl3_global_ && p.exl3_revisions[l]) moe_->publish_exl3_mask(l, mask, stream_);
+      else moe_->publish_exl3_layer(l, mask, stream_);
+      p.exl3_revisions[l] = revision;
+    }
+  }
+  // Hold at most one retired executable. Its final replay and transport
+  // have settled above. This owner also covers capture or launch failure.
+  std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, decltype(&cudaGraphExecDestroy)>
+      retired(nullptr, cudaGraphExecDestroy);
+  if (needs_capture) {
     // All plan creation and allocations precede capture. Decode uses device
     // request/position arrays, so advancing context does not bake a position.
     for (int l = 0; l < p.layers; ++l) {
@@ -2277,44 +2814,83 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
     if (capture_tail && !globals_.lm_head_x.tiles &&
         !gemm_.ensure_plan(T, lm_vocab_count_, cfg_.hidden_size, DType::BF16, GemmOut::F32, cfg_.hidden_size))
       return false;
-    auto& g = p.graphs[key];
-    g.projects_draft = capture_tail && compact_verify_ && early_draft_input_ == 2;
+    if (replace) {
+      // Shapes change as agents come and go. Reuse a retired variant's TP
+      // cells after its graph completes; its slot and memory cost stay bounded.
+      auto oldest = std::min_element(p.graphs.begin(), p.graphs.end(),
+          [](const auto& a, const auto& b) { return a.second.last_use < b.second.last_use; });
+      if (oldest->second.exec) {
+        if (p.overlap_target_destroy) retired.reset(oldest->second.exec);
+        else DGPP_CUDA_OK(cudaGraphExecDestroy(oldest->second.exec));
+        oldest->second.exec = nullptr;
+        ++p.target_replacements;
+      }
+      auto node = p.graphs.extract(oldest);
+      node.key() = key;
+      it = p.graphs.insert(std::move(node)).position;
+    } else if (it == p.graphs.end()) {
+      const int variant = static_cast<int>(p.graphs.size());
+      it = p.graphs.try_emplace(key).first;
+      it->second.variant = variant;
+    }
+    auto& g = it->second;
+    g.projects_draft = rows.num_requests == 1 && capture_tail && compact_verify_ && early_draft_input_ == 2;
     if (g.projects_draft && !p.draft_input) {
       DGPP_CUDA_OK(cudaStreamCreateWithFlags(&p.draft_input, cudaStreamNonBlocking));
       DGPP_CUDA_OK(cudaEventCreateWithFlags(&p.draft_start, cudaEventDisableTiming));
       DGPP_CUDA_OK(cudaEventCreateWithFlags(&p.draft_done, cudaEventDisableTiming));
     }
-    g.variant = static_cast<int>(p.graphs.size()) - 1;
     g.inputs.resize(p.layers); g.outputs.resize(p.layers);
     cudaGraph_t graph = nullptr;
     bool recording = false, capturing = false;
     try {
-      if (boundary_) { boundary_->graph_segment_begin(g.variant); recording = true; }
+      if (boundary_) {
+        if (g.segment_recorded) boundary_->graph_segment_replace(g.variant);
+        else boundary_->graph_segment_begin(g.variant);
+        recording = true;
+        g.segment_recorded = false;
+      }
       DGPP_CUDA_OK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
       capturing = true; paged_graph_capture_ = true; p.capturing = &g;
       // Capture the first window as well as the per-layer boundary windows.
       // Their side stream must fork and rejoin within this graph on every replay.
       const size_t prefetch_start = prefetch_.launches();
-      if (prefetching(rows.decode)) prefetch_attention_side(0, T);
+      if (prefetching(rows.decode)) {
+        if (p.ffn_lookahead == 4 || p.ffn_lookahead == 6) {
+          prefetch_.open_window(stream_, 0, prefetch_.boundary_rate());
+          prefetch_router(loader_.load_layer(0), T);
+        }
+        prefetch_attention_side(0, T);
+      }
       for (int l = 0; l < p.layers; ++l) {
         if (p.layer_stamps) launch_expert_layer_stamp(p.layer_stamps + l, stream_);
         enqueue_layer(loader_.load_layer(l), l, T, rows);
+        if (p.completed_layers && ((l + 1) % p.hit_group_layers == 0 || l + 1 == p.layers))
+          launch_expert_hit_progress(p.device_completed_layers, l + 1, stream_);
       }
       join_comb();
       prefetch_.join(stream_);
       if (p.layer_stamps) launch_expert_layer_stamp(p.layer_stamps + p.layers, stream_);
       if (capture_tail) {
         normalize_head(0, T);
-        head_logits(h_, T, logits_, stream_);
+        target_head_logits(h_, T, logits_);
         if (mtp_) store_draft_hidden(main_hidden_, rows.req_ids, rows.pos, T);
         if (compact_verify_)
-          dsv41_verify_tile_max(logits_, T, lm_vocab_count_, lm_vocab_begin_, verify_maxima_, stream_);
+          target_tile_max(T);
         else copy_decode_mirrors(T);
       }
       if (g.projects_draft) DGPP_CUDA_OK(cudaStreamWaitEvent(stream_, p.draft_done));
+      // This final publication wakes the same CPU that handles a paused
+      // layer. The ordinary completion event still owns graph retirement.
+      if (p.wait_for_gpu_signal)
+        launch_expert_hit_progress(p.device_pending_layer, p.layers + 1, stream_);
       paged_graph_capture_ = false; p.capturing = nullptr;
       DGPP_CUDA_OK(cudaStreamEndCapture(stream_, &graph)); capturing = false;
-      if (boundary_) { boundary_->graph_segment_end(); recording = false; }
+      if (recording) {
+        recording = false;
+        boundary_->graph_segment_end();
+        g.segment_recorded = true;
+      }
       if (paged_pdl_ || paged_woa_lead_) {
         const pdl::EdgeFilter attention_output_edge = [](const char* from, const char* to) {
           return from && to && std::strstr(from, "attn_finish_kernel") && std::strstr(to, "woa_decode_kernel");
@@ -2333,11 +2909,12 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
       prefetch_.discard_window();
       if (graph) (void)cudaGraphDestroy(graph);
       if (g.exec) (void)cudaGraphExecDestroy(g.exec);
-      p.graphs.erase(key);
-      if (recording) { try { boundary_->graph_segment_end(); } catch (...) {} }
+      g.exec = nullptr;
+      g.last_use = 0;
+      if (recording) { try { boundary_->graph_segment_end(); g.segment_recorded = true; } catch (...) {} }
+      if (!exl3_paged_decode_) p.graphs.erase(it);
       throw;
     }
-    it = p.graphs.find(key);
   }
   auto& g = it->second;
   cur_ = g.cur; nxt_ = g.next; pre_cur_ = g.pre; pre_nxt_ = g.pre_next;
@@ -2345,109 +2922,228 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
   // them. Only the request flag carries state across replays.
   for (int l = 0; l < p.layers; ++l) p.demands[l].request = 0;
   if (p.pending_layer) *p.pending_layer = 0;
+  if (p.completed_layers) __atomic_store_n(p.completed_layers, 0u, __ATOMIC_RELEASE);
   // Cache changes occur only in the engine thread while a demand gate
   // holds the main stream. Its independent service stream must never wait
   // on that paused stream. Before release, service kernels are completed.
-  expert_cache_->set_execution_context(p.service);
+  if (expert_cache_) expert_cache_->set_execution_context(p.service);
   const auto profile_started = p.profile_publish ? std::chrono::steady_clock::now()
                                                  : std::chrono::steady_clock::time_point{};
-  p.publish(*expert_cache_, expert_cache_map_, cfg_.hidden_size, cfg_.moe_intermediate_size / world_,
-                  cfg_.experts_nvfp4 ? 16 : 32);
+  if (expert_cache_)
+    p.publish(*expert_cache_, expert_cache_map_, cfg_.hidden_size, cfg_.moe_intermediate_size / world_,
+              cfg_.experts_nvfp4 ? 16 : 32);
   int accounted = 0;
   std::vector<uint64_t> layer_bytes, layer_reads;
   if (p.layer_stamps) { layer_bytes.resize(p.layers); layer_reads.resize(p.layers); }
   std::vector<size_t> hit_experts(T * cfg_.num_experts_per_tok);
-  auto account = [&](int end) {
+  auto account = [&](int end, bool after_graph = false) {
+    if (end <= accounted) return;
+    const auto start = p.profile_publish ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
     for (; accounted < end; ++accounted) {
       if (p.demands[accounted].serviced) continue;
+      if (exl3_paged_decode_) {
+        bind_exl3(accounted);
+        moe_->account_exl3_hits({p.demands[accounted].ids, hit_experts.size()});
+        continue;
+      }
       for (size_t j = 0; j < hit_experts.size(); ++j)
         hit_experts[j] = expert_cache_map_[accounted].at(p.demands[accounted].ids[j]);
       expert_cache_->record_native_hits(hit_experts);
     }
+    if (p.profile_publish) {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - start).count();
+      p.hit_account_ns += elapsed;
+      if (after_graph) p.tail_hit_account_ns += elapsed;
+    }
   };
+  const uint64_t initial_misses = p.misses, initial_reads = p.exl3_reads, initial_bytes = p.exl3_bytes;
+  const auto target_start = p.time_exl3 ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
+  static const bool early_exl3_release = [] {
+    const char* mode = std::getenv("DGPP_EXL3_EARLY_PROMOTION_RELEASE");
+    return mode && std::string_view(mode) == "1";
+  }();
+  bool promotions_pending = false;
+  std::future<bool> destroy;
+  cudaGraphExec_t retired_exec = nullptr;
   bool launched = false;
   try {
     if (boundary_) boundary_->graph_segment_arm(g.variant);
     expert::DemandReadWindow demand_window(expert_cache_.get());
     DGPP_CUDA_OK(cudaGraphLaunch(g.exec, stream_)); launched = true;
     DGPP_CUDA_OK(cudaEventRecord(p.done, stream_));
+    if (retired) {
+      CUcontext context = nullptr;
+      if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || !context)
+        throw std::runtime_error("GPU paging: missing context for target graph retirement");
+      retired_exec = retired.get();
+      destroy = std::async(std::launch::async, [context, exec = retired_exec] {
+        if (cuCtxSetCurrent(context) != CUDA_SUCCESS) return false;
+        DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+        return true;
+      });
+      retired.release();
+      ++p.async_target_destroys;
+    }
     for (;;) {
       if (const int l = p.next_demand(accounted); l < p.layers) {
         auto& demand = p.demands[l];
-        const auto bytes_before = p.layer_stamps ? expert_cache_->stats().demand_bytes : 0;
-        const auto reads_before = p.layer_stamps ? expert_cache_->read_stats().completed : 0;
-        const auto selected = std::span<const int32_t>(demand.ids, T * cfg_.num_experts_per_tok);
-        const bool early = expert::early_demand_enabled();
-        // The acquire-load above observes exact graph routes. Queue the first
-        // known misses before accounting prior layers or rebinding the MoE.
-        // This does not change residency; mutation still happens at the gate.
-        expert::ProjectionReads split;
-        if (sm12x_projection_mode()) {
-          split = expert_cache_->prime_projections(selected, expert_cache_map_[l]);
-          split.delay_gate = sm12x_projection_mode() == 2;
-        }
-        if (early && split.tickets.empty()) (void)expert_cache_->prime_demand(selected, expert_cache_map_[l]);
-        account(l);
-        // Reads into staging can overlap the graph wave. Wait for its last
-        // weight and slot access before service reuses the packet or admits
-        // an expert into a slot that the graph might still be reading.
-        if (p.gpu_resident_wave) {
-          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-          while (!__atomic_load_n(&demand.resident_done, __ATOMIC_ACQUIRE)) {
-            const auto status = cudaEventQuery(p.done);
-            if (status != cudaErrorNotReady) DGPP_CUDA_OK(status);
-            if (std::chrono::steady_clock::now() >= deadline)
-              throw std::runtime_error("GPU paging: resident wave did not complete");
-            std::this_thread::yield();
+        bool released = false;
+        const auto release_gate = [&] {
+          // The next layer cannot publish until this layer sees its release.
+          if (p.pending_layer) __atomic_store_n(p.pending_layer, 0u, __ATOMIC_RELAXED);
+          if (p.release_mailboxes) {
+            // The next layer cannot request another transfer until this write
+            // has executed, so the pinned binding source stays valid throughout.
+            const auto addr = reinterpret_cast<CUdeviceptr>(&p.release_mailboxes[l].request);
+            if (cuStreamWriteValue32(p.service, addr, 2u, CU_STREAM_WRITE_VALUE_DEFAULT) != CUDA_SUCCESS)
+              throw std::runtime_error("GPU paging: failed to release a serviced layer");
+          } else {
+            __atomic_store_n(&demand.request, 2u, __ATOMIC_RELEASE);
+          }
+          released = true;
+        };
+        if (exl3_paged_decode_) {
+          if (exl3_global_) account(l);
+          bind_exl3(l);
+          // Every layer shares the cold staging slab. A new read may not
+          // overwrite a source still being copied into the resident pool.
+          if (promotions_pending) moe_->wait_exl3_service();
+          const auto stats = moe_->service_exl3_misses(
+              g.inputs[l], T, l, &demand, p.service,
+              !exl3_global_ && early_exl3_release && p.release_mailboxes ? std::function<void()>(release_gate) : std::function<void()>{});
+          promotions_pending = stats.promotions_pending;
+          p.exl3_early_promotion_layers += promotions_pending;
+          p.exl3_bytes += stats.bytes;
+          p.exl3_reads += stats.reads;
+          if (p.layer_stamps) {
+            layer_bytes[l] = stats.bytes;
+            layer_reads[l] = stats.reads;
+          }
+          // The gated graph has consumed layers through l. A global eviction
+          // from a later layer must reach its mask before the gate opens. All
+          // expert addresses are stable, so these are mask-only uploads.
+          if (exl3_global_) {
+            for (int next = l + 1; next < p.layers; ++next) {
+              const auto revision = exl3_global_->policy.revision(next);
+              if (p.exl3_revisions[next] == revision) continue;
+              bind_exl3(next);
+              moe_->publish_exl3_mask(next, p.exl3_resident + next * p.experts, p.service);
+              p.exl3_revisions[next] = revision;
+            }
+          }
+          if (!p.release_mailboxes) DGPP_CUDA_OK(cudaStreamSynchronize(p.service));
+          if (!exl3_global_) account(l);
+        } else {
+          const auto bytes_before = p.layer_stamps ? expert_cache_->stats().demand_bytes : 0;
+          const auto reads_before = p.layer_stamps ? expert_cache_->read_stats().completed : 0;
+          const auto selected = std::span<const int32_t>(demand.ids, T * cfg_.num_experts_per_tok);
+          const bool early = expert::early_demand_enabled();
+          // The acquire-load above observes exact graph routes. Queue the first
+          // known misses before accounting prior layers or rebinding the MoE.
+          // This does not change residency; mutation still happens at the gate.
+          expert::ProjectionReads split;
+          if (sm12x_projection_mode()) {
+            split = expert_cache_->prime_projections(selected, expert_cache_map_[l]);
+            split.delay_gate = sm12x_projection_mode() == 2;
+          }
+          if (early && split.tickets.empty()) (void)expert_cache_->prime_demand(selected, expert_cache_map_[l]);
+          account(l);
+          // Reads into staging can overlap the graph wave. Wait for its last
+          // weight and slot access before service reuses the packet or admits
+          // an expert into a slot that the graph might still be reading.
+          if (p.gpu_resident_wave) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (!__atomic_load_n(&demand.resident_done, __ATOMIC_ACQUIRE)) {
+              const auto status = cudaEventQuery(p.done);
+              if (status != cudaErrorNotReady) DGPP_CUDA_OK(status);
+              if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("GPU paging: resident wave did not complete");
+              std::this_thread::yield();
+            }
+          }
+          // The graph started the shared expert before routing. Fill only its
+          // routed slots here, then release the gate for the ordered sum.
+          moe_->rebind(moe_view(loader_.load_layer(l).moe));
+          const GlmMoeLayer::ReadyRoutes ready{selected, g.route_ids, g.route_weights,
+              split.tickets.empty() ? nullptr : &split,
+              p.gpu_resident_wave ? p.host_tables + l * PagedGraphs::words : nullptr};
+          moe_->enqueue_paged(g.inputs[l], g.outputs[l], T, *expert_cache_, expert_cache_map_[l],
+                              p.service, MoeExpertKernel::kGemv, nullptr, &ready);
+          if (ready.projections) { ++p.projection_waves; p.projection_pending += split.down_pending_at_gate; }
+          // Submit dirty bindings behind the expert kernels. The release must
+          // become visible after both the bindings and the expert outputs.
+          p.publish(*expert_cache_, expert_cache_map_, cfg_.hidden_size, cfg_.moe_intermediate_size / world_,
+                    cfg_.experts_nvfp4 ? 16 : 32, /*pending_experts=*/true);
+          if (p.layer_stamps) {
+            layer_bytes[l] = expert_cache_->stats().demand_bytes - bytes_before;
+            layer_reads[l] = expert_cache_->read_stats().completed - reads_before;
           }
         }
-        // The graph started the shared expert before routing. Fill only its
-        // routed slots here, then release the gate for the ordered sum.
-        moe_->rebind(moe_view(loader_.load_layer(l).moe));
-        const GlmMoeLayer::ReadyRoutes ready{selected, g.route_ids, g.route_weights,
-            split.tickets.empty() ? nullptr : &split,
-            p.gpu_resident_wave ? p.host_tables + l * PagedGraphs::words : nullptr};
-        moe_->enqueue_paged(g.inputs[l], g.outputs[l], T, *expert_cache_, expert_cache_map_[l],
-                            p.service, MoeExpertKernel::kGemv, nullptr, &ready);
-        if (ready.projections) { ++p.projection_waves; p.projection_pending += split.down_pending_at_gate; }
-        // Submit dirty bindings behind the expert kernels. The release must
-        // become visible after both the bindings and the expert outputs.
-        p.publish(*expert_cache_, expert_cache_map_, cfg_.hidden_size, cfg_.moe_intermediate_size / world_,
-                  cfg_.experts_nvfp4 ? 16 : 32, /*pending_experts=*/true);
-        if (p.layer_stamps) {
-          layer_bytes[l] = expert_cache_->stats().demand_bytes - bytes_before;
-          layer_reads[l] = expert_cache_->read_stats().completed - reads_before;
-        }
         ++p.misses; accounted = l + 1;
-        // The next layer cannot publish until this layer sees its release.
-        if (p.pending_layer) __atomic_store_n(p.pending_layer, 0u, __ATOMIC_RELAXED);
-        if (p.release_mailboxes) {
-          // The next layer cannot request another transfer until this write
-          // has executed, so the pinned binding source stays valid throughout.
-          const auto addr = reinterpret_cast<CUdeviceptr>(&p.release_mailboxes[l].request);
-          if (cuStreamWriteValue32(p.service, addr, 2u, CU_STREAM_WRITE_VALUE_DEFAULT) != CUDA_SUCCESS)
-            throw std::runtime_error("GPU paging: failed to release a serviced layer");
-        } else {
-          __atomic_store_n(&demand.request, 2u, __ATOMIC_RELEASE);
+        if (!released) release_gate();
+      }
+      // A demanded read above always takes priority. The graph publishes
+      // these milestones in layer order, after its route writes and FFN fold.
+      // History still observes each hit exactly once, before any later miss
+      // changes residency. On resident passes the next layers hide the work.
+      if (p.completed_layers) {
+        const int through = static_cast<int>(__atomic_load_n(p.completed_layers, __ATOMIC_ACQUIRE));
+        if (through > accounted) {
+          if (p.profile_publish) p.overlapped_hit_layers += through - accounted;
+          account(through);
         }
       }
       const auto status = cudaEventQuery(p.done);
       if (status == cudaSuccess) break;
       if (status != cudaErrorNotReady) DGPP_CUDA_OK(status);
-      std::this_thread::yield();
+      if (p.wait_for_gpu_signal)
+        arm_wait_while_equal(p.pending_layer, 0, 64);
+      else
+        std::this_thread::yield();
     }
+    // It is now safe to republish bindings or to enter an eager path.
+    if (promotions_pending) moe_->wait_exl3_service();
     // Tile maxima are visible and every demand gate has retired. Read the
     // draft weights during transport retirement, hit accounting and the
     // host token pick. The cached weights are independent of the verdict.
-    if (capture_tail && compact_verify_) start_draft_input(rows.req, rows.pos0, T, g.projects_draft);
+    // A multi-slot target stores each hidden row by device slot and position.
+    // Only a single-slot pass can hand this contiguous projection to its draft.
+    if (rows.num_requests == 1 && capture_tail && compact_verify_)
+      start_draft_input(rows.req, rows.pos0, T, g.projects_draft);
     demand_window.end();
     if (boundary_) boundary_->graph_segment_finish();
-    account(p.layers);
-    expert_cache_->set_execution_context(stream_);
-    if (expert_cache_->observations() - expert_last_adapt_ >= expert_adapt_every_routes_) {
-      expert_cache_->adapt(); expert_last_adapt_ = expert_cache_->observations();
+    if (destroy.valid()) {
+      const auto join = std::chrono::steady_clock::now();
+      if (!destroy.get()) DGPP_CUDA_OK(cudaGraphExecDestroy(retired_exec));
+      p.target_destroy_join_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - join).count();
+    }
+    account(p.layers, true);
+    if (expert_cache_) {
+      expert_cache_->set_execution_context(stream_);
+      if (expert_cache_->observations() - expert_last_adapt_ >= expert_adapt_every_routes_) {
+        expert_cache_->adapt(); expert_last_adapt_ = expert_cache_->observations();
+      }
     }
     ++p.passes;
+    g.last_use = p.passes;
+    if (exl3_paged_decode_) {
+      if (p.time_exl3) {
+        const size_t bucket = std::min<uint64_t>(2, p.exl3_reads - initial_reads);
+        auto& t = p.exl3_timings[T][bucket];
+        ++t.count;
+        t.bytes += p.exl3_bytes - initial_bytes;
+        t.elapsed_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - target_start).count();
+      }
+      p.exl3_full_hit_passes += p.misses == initial_misses;
+      if (p.passes == 1 || p.passes % 100 == 0)
+        DGPP_LOG_INFO("EXL3 target graphs: {} passes, {} entirely resident, {} layer misses, {} expert reads, {} bytes",
+                      p.passes, p.exl3_full_hit_passes, p.misses, p.exl3_reads, p.exl3_bytes);
+    }
     if (p.layer_stamps) {
       const uint64_t unix_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::system_clock::now().time_since_epoch()).count();
@@ -2468,9 +3164,9 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
       // Cumulative host wall clocks, not GPU kernel timings. Publication is
       // nested in walk time; never add them together. Keep this diagnostic
       // opt-in so normal serving does not pay clock or per-pass logging cost.
-      DGPP_LOG_INFO("dsv41 publish profile: passes={} rows={} misses={} calls={} build_ns={} transfer_wait_ns={} bytes={} walk_ns={}",
+      DGPP_LOG_INFO("dsv41 publish profile: passes={} rows={} misses={} calls={} build_ns={} transfer_wait_ns={} bytes={} walk_ns={} hit_ns={} trailing_hit_ns={} early_layers={}",
           p.passes, T, p.misses, p.publish_calls, p.publish_build_ns,
-          p.publish_transfer_wait_ns, p.publish_bytes, p.profiled_walk_ns);
+          p.publish_transfer_wait_ns, p.publish_bytes, p.profiled_walk_ns, p.hit_account_ns, p.tail_hit_account_ns, p.overlapped_hit_layers);
     }
     if (p.passes == 1 || p.passes % 100 == 0)
       DGPP_LOG_INFO("dsv41 GPU paging: {} target replays, {} serviced layer misses", p.passes, p.misses);
@@ -2480,7 +3176,12 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
     if (p.release_mailboxes) (void)cudaStreamSynchronize(p.service);
     for (int l = 0; l < p.layers; ++l) __atomic_store_n(&p.demands[l].request, 3u, __ATOMIC_RELEASE);
     if (launched) (void)cudaStreamSynchronize(stream_);
-    try { expert_cache_->set_execution_context(stream_); } catch (...) {}
+    if (destroy.valid()) {
+      try {
+        if (!destroy.get()) (void)cudaGraphExecDestroy(retired_exec);
+      } catch (...) {}  // preserve the original replay failure
+    }
+    try { if (expert_cache_) expert_cache_->set_execution_context(stream_); } catch (...) {}
     throw;
   }
   return true;
@@ -2512,7 +3213,8 @@ void Dsv41Model::ensure_candidate_tiles() {
     h_verify_maxima_ = pinned_alloc<sample::Candidate>(size_t(max_decode_rows_) * dsv41_verify_tiles(lm_vocab_count_));
   DGPP_CUDA_OK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&verify_maxima_), h_verify_maxima_, 0));
   const char* sparse = std::getenv("DGPP_DSV41_SPARSE_GRAMMAR");
-  if (sparse && std::string_view(sparse) == "1")
+  sparse_target_projection_ = sparse && std::string_view(sparse) == "2";
+  if (sparse_target_projection_ || (sparse && std::string_view(sparse) == "1"))
     DGPP_CUDA_OK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped_sparse_logits_), h_tail_logits_, 0));
 }
 
@@ -2530,15 +3232,16 @@ void Dsv41Model::collect_candidate_tiles(Outputs& out, int rows) {
   compact_verify_rows_ = rows;
 }
 
-Dsv41Model::DraftCandidateScope Dsv41Model::draft_candidate_scope() {
-  if (draft_candidates_enabled_) ensure_candidate_tiles();
-  compact_draft_ = draft_candidates_enabled_;
+Dsv41Model::CandidateScope Dsv41Model::draft_candidate_scope(int requests) {
+  pending_full_head_rows_ = 0;
+  compact_draft_ = requests > 1 ? batch_draft_candidates_enabled_ : draft_candidates_enabled_;
+  if (compact_draft_) ensure_candidate_tiles();
   return {compact_draft_};
 }
 
-bool Dsv41Model::collect_draft_candidate(Outputs& out) {
+bool Dsv41Model::collect_draft_candidate(Outputs& out, int rows) {
   if (!compact_draft_) return false;
-  collect_candidate_tiles(out, 1);
+  collect_candidate_tiles(out, rows);
   return true;
 }
 
@@ -2551,23 +3254,66 @@ void Dsv41Model::publish_draft_logits(int rows) {
   }
 }
 
-Dsv41Model::Outputs Dsv41Model::session_verify_candidates(int req, const std::vector<int64_t>& tokens) {
+Dsv41Model::Outputs Dsv41Model::session_verify_candidates(int req, const std::vector<int64_t>& tokens, bool full_logits) {
   const char* flag = std::getenv("DGPP_DSV41_GPU_CANDIDATES");
-  // Only the eager greedy verifier requests compact output. All diagnostic,
-  // sampling, logprob and multi-request entry points retain full host outputs.
-  compact_verify_ = flag && flag[0] == '1';
+  compact_verify_ = !full_logits && flag && (flag[0] == '1' || flag[0] == '2' || flag[0] == '3');
   compact_verify_rows_ = 0;
+  pending_full_head_rows_ = 0;
   try {
     if (compact_verify_) ensure_candidate_tiles();
     auto out = Base::session_verify(req, tokens);
+    if (compact_verify_ && screen_tiles_ && verify_head_mode() == VerifyHead::Shadow) {
+      const int rows = static_cast<int>(tokens.size());
+      // Verify on the same hidden states and leave the full logits in place
+      // for the grammar. The draft base-logit buffer is free at this point.
+      mx_head_logits(h_, rows, base_logits_);
+      dsv41_rescore_verify_tiles(base_logits_, h_, globals_.lm_head, cfg_.hidden_size, rows, lm_vocab_count_,
+                                 lm_vocab_begin_, screen_tiles_, verify_maxima_, stream_);
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+      Outputs screened;
+      collect_candidate_tiles(screened, rows);
+      std::string picks;
+      for (int i = 0; i < rows; ++i) {
+        const auto ref = out.local_candidates.at(i), candidate = screened.local_candidates.at(i);
+        picks += std::format(" {}:{:08x}:{}:{:08x}", ref.id, std::bit_cast<uint32_t>(ref.logit),
+                             candidate.id, std::bit_cast<uint32_t>(candidate.logit));
+      }
+      DGPP_LOG_INFO("verify head shadow rank={} rows={} picks{}", rank_, rows, picks);
+    }
+    if (compact_verify_ && screened_target_head())
+      pending_full_head_rows_ = compact_verify_rows_;
     if (!compact_verify_) prefetch_draft_input_weights();
     compact_verify_ = false;
     return out;
   } catch (...) { compact_verify_ = false; throw; }
 }
 
+std::vector<Dsv41Model::Outputs> Dsv41Model::session_verify_batch_candidates(
+    const std::vector<int>& reqs, const std::vector<std::vector<int64_t>>& feeds, std::vector<int>* offsets) {
+  const char* flag = std::getenv("DGPP_DSV41_GPU_CANDIDATES");
+  // A single-row feed can require arbitrary sampling or logprobs. Its
+  // caller consumes the full row after rollback. Shadow diagnostics retain
+  // the ordinary batched head and their separate single-request comparison.
+  const std::string_view mode = flag ? flag : "";
+  if ((mode != "2" && mode != "3") || verify_head_mode() == VerifyHead::Shadow ||
+      std::any_of(feeds.begin(), feeds.end(), [](const auto& feed) { return feed.size() <= 1; }))
+    return Base::session_verify_batch(reqs, feeds, offsets);
+  ensure_candidate_tiles();
+  compact_verify_ = true;
+  CandidateScope restore{compact_verify_};
+  // A batch can transfer only local winners while retaining the ordinary
+  // target head's arithmetic. Single-request verification keeps its own head.
+  exact_batch_head_ = mode == "3";
+  CandidateScope restore_head{exact_batch_head_};
+  compact_verify_rows_ = pending_full_head_rows_ = 0;
+  auto outputs = Base::session_verify_batch(reqs, feeds, offsets);
+  if (screened_target_head())
+    pending_full_head_rows_ = compact_verify_rows_;
+  return outputs;
+}
+
 std::optional<sample::Candidate> Dsv41Model::verification_sparse_max(
-    int row, const uint32_t* mask, int vocab, int allowed) const {
+    int row, const uint32_t* mask, int vocab, int allowed) {
   if (!mapped_sparse_logits_ || !mask || allowed <= 0 || allowed > Dsv41SparseLogits::capacity)
     return std::nullopt;
   if (row < 0 || row >= compact_verify_rows_) throw std::out_of_range("compact verification row");
@@ -2586,7 +3332,21 @@ std::optional<sample::Candidate> Dsv41Model::verification_sparse_max(
   }
   sample::Candidate best{lm_vocab_begin_, -INFINITY};
   if (selected.count == 0) return best;
-  const float* logits = logits_ + static_cast<size_t>(row) * lm_vocab_count_;
+  float* logits = logits_ + static_cast<size_t>(row) * lm_vocab_count_;
+  // A screened target already has its normalized hidden rows. A sparse
+  // grammar needs only the original BF16 dots for its allowed vocabulary.
+  // Keep the full-head fallback armed for a later dense mask or logits read.
+  const int hidden = cfg_.hidden_size;
+  const bool projected = pending_full_head_rows_ && sparse_target_projection_ && dense_mma_ &&
+      !gemm_.bf12_lookup(globals_.lm_head) &&
+      try_mma_gemv_bf16_columns(h_ + size_t(row) * hidden, globals_.lm_head, logits, lm_vocab_count_,
+                                hidden, selected.offsets, selected.count, gemm_ws_, gemm_ws_bytes_, stream_);
+  if (projected) {
+    if (++sparse_projected_rows_ == 1)
+      DGPP_LOG_INFO("dsv41 sparse target head: projected {} allowed rank-local logits", selected.count);
+  } else {
+    restore_full_target_logits();
+  }
   if (selected.offsets[selected.count - 1] - selected.offsets[0] + 1 == selected.count) {
     DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits + selected.offsets[0], selected.count * sizeof(float),
                                  cudaMemcpyDeviceToHost, stream_));
@@ -2603,8 +3363,9 @@ std::optional<sample::Candidate> Dsv41Model::verification_sparse_max(
   return best;
 }
 
-std::vector<float> Dsv41Model::verification_logits_row(int row) const {
+std::vector<float> Dsv41Model::verification_logits_row(int row) {
   if (row < 0 || row >= compact_verify_rows_) throw std::out_of_range("compact verification row");
+  restore_full_target_logits();
   // Called before rollback/redrafting can overwrite the target head. Grammar
   // constraints need a full row only when its unmasked winner is forbidden.
   DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_ + static_cast<size_t>(row) * lm_vocab_count_,
@@ -2657,6 +3418,9 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
   gather_embedding(in.tokens, T, run.capture);
   Outputs out;
   const bool traces = !run.decode && route_traces_;
+  // Keep the existing fold-overlap decision independent of whether the
+  // caller needs the returned route vectors.
+  const bool collect_routes = traces && h_route_ids_ != nullptr;
   const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
   WalkRows rows;
   rows.decode_spans = run.decode_spans;
@@ -2779,13 +3543,37 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
   const bool overlap_walk = ((!expert_cache_ && fold_overlap_) || paged_overlap) && !run.decode && !run.capture && !capture_layers &&
                             debug_teacher_ == nullptr && !traces &&
                             (boundary_ != nullptr || fold_overlap_without_reducer_);
+  // Construct the CPU owner of each actual expert row using the same pack
+  // as the target walk. Park/resume keeps the session open; a new request
+  // (including prefix attachment) opens a fresh epoch on the recycled slot.
+  const auto bind_request_rows = [&] {
+    exl3_request_rows_.clear();
+    const auto identity = [&](int slot) {
+      return session_epochs_.at(slot) * uint64_t(max_requests_) + slot + 1;
+    };
+    if (group) {
+      for (int s = 0; s < rows.num_spans; ++s)
+        exl3_request_rows_.insert(exl3_request_rows_.end(), rows.span_lens[s],
+                                  rows.span_pos0[s] < 0 ? 0 : identity(rows.span_reqs[s]));
+    } else if (run.batch_requests > 0) {
+      for (int i = 0; i < walk_rows; ++i) exl3_request_rows_.push_back(identity(h_req_ids_[i]));
+    } else {
+      exl3_request_rows_.assign(walk_rows, identity(req));
+    }
+    if (exl3_request_rows_.size() != size_t(walk_rows))
+      throw std::logic_error("EXL3 request residency: packed row count mismatch");
+  };
+  if (exl3_global_ || !exl3_residency_.empty()) bind_request_rows();
   const char* gpu_paging = std::getenv("DGPP_EXPERT_GPU_PAGING");
-  // Multi-request verification retains the eager path: its draft/rollback
-  // state contract has not been qualified for these target graph captures.
-  const bool paged_candidate = gpu_paging && gpu_paging[0] == '1' && expert_cache_ &&
-      expert_cache_->packed_fp4() && run.decode && !run.capture && !capture_layers &&
-      !debug_teacher_ && !debug_capture_ && !traces && rows.num_requests == 1 &&
-      last_layer == cfg_.num_hidden_layers && T <= 16 &&
+  // Eager verification stages a device span for each request. Spans, positions
+  // and IDs change in place on replay, including when the scheduler swaps slots.
+  const bool batch_verify = (paged_batch_verify_ || exl3_paged_decode_) && run.batch_requests > 1 && run.all_rows && rows.snapshots;
+  const bool mx_paged = gpu_paging && gpu_paging[0] == '1' && expert_cache_ && expert_cache_->packed_fp4();
+  const int graph_rows = exl3_paged_decode_ ? std::min(max_decode_rows_, ExpertDemand::max_packed_rows)
+                                            : eager_verify_row_limit();
+  const bool paged_candidate = (mx_paged || exl3_paged_decode_) && run.decode && !run.capture && !capture_layers &&
+      !debug_teacher_ && !debug_capture_ && !traces && (rows.num_requests == 1 || batch_verify) &&
+      last_layer == cfg_.num_hidden_layers && T <= graph_rows &&
       (!boundary_ || boundary_->supports_graph_segments());
   const bool capture_tail = paged_graph_tail_ && !packed_prefill_logits(run) &&
                             !group && T <= max_decode_rows_ && T <= logits_capacity_rows_;
@@ -2935,11 +3723,12 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
       rows.publish = false;
       tail.rows = 0;
       }  // !group
+      if (exl3_global_ || !exl3_residency_.empty()) bind_request_rows();
     }
     MoeTraceStaging trace;
     rows.trace = nullptr;
     rows.moe_table_slot = run.capture ? layer : -1;
-    if (traces) {
+    if (collect_routes) {
       const size_t slot = static_cast<size_t>(layer) * static_cast<size_t>(max_tokens_) * K;
       trace.ids = h_route_ids_ + slot;
       trace.weights = h_route_weights_ + slot;
@@ -2956,7 +3745,7 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
       flush_overlap();
       enqueue_layer(r, layer, walk_rows, rows);
     }
-    trace_rows.push_back(walk_rows);
+    if (collect_routes) trace_rows.push_back(walk_rows);
     if (capture_layers) {
       DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
       std::vector<uint16_t> snap(static_cast<size_t>(walk_rows) * 4 * H);
@@ -3035,8 +3824,8 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
                     stream_);
       });
     } else {
-      head_logits(h_ + static_cast<size_t>(row_off) * H, walk_rows, logits_ + static_cast<size_t>(row_off) * lm_vocab_count_,
-                  stream_);
+      target_head_logits(h_ + static_cast<size_t>(row_off) * H, walk_rows,
+                         logits_ + static_cast<size_t>(row_off) * lm_vocab_count_);
     }
     if (!group && walk_rows > T) {
       const size_t src = static_cast<size_t>(walk_rows - 1);
@@ -3097,16 +3886,16 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
   if (!run.capture && boundary_) boundary_->settle();
   if (compact_verify_ && run.decode && run.all_rows && !run.capture) {
     if (!tail_ready) {
-      dsv41_verify_tile_max(logits_, run.T, lm_vocab_count_, lm_vocab_begin_, verify_maxima_, stream_);
+      target_tile_max(run.T);
       DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
-      start_draft_input(req, run.pos0, run.T, false);
+      if (rows.num_requests == 1) start_draft_input(req, run.pos0, run.T, false);
     }
     collect_candidate_tiles(out, run.T);
   } else {
     out = finish_run(run, std::move(out), packed_logits, -1,
                      output_hidden_rows.empty() ? nullptr : &output_hidden_rows, tail_ready);
   }
-  if (!run.capture && traces) {
+  if (!run.capture && collect_routes) {
     for (size_t l = 0; l < out.route_ids.size(); ++l) {
       const size_t slot = l * static_cast<size_t>(max_tokens_) * K;
       const size_t n = static_cast<size_t>(trace_rows[l]) * K;

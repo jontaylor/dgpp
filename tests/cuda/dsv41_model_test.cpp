@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -652,6 +653,32 @@ dgpp::Dsv41ExpertPaging fixture_paging(const Fixture& fx, dgpp::expert::Policy p
 }
 }
 
+DGPP_TEST(dsv41_prefill_route_output_is_optional) {
+  const Fixture fx = make_fixture(false);
+  const auto prompt = tokens_of(0xCA43, 23, fx.cfg.vocab_size);
+  const auto reference = dgpp::Dsv41Model::plan_memory(fx.cfg, 96, 512);
+  const auto compact = dgpp::Dsv41Model::plan_memory(
+      fx.cfg, 96, 512, 0, 1, dgpp::Dsv41Residency::Streaming, 1, false, 0, false, nullptr, false);
+  const size_t route_bytes = size_t(fx.cfg.num_hidden_layers) * 96 * fx.cfg.num_experts_per_tok *
+                             (sizeof(int32_t) + sizeof(float));
+  require(reference.device_bytes() == compact.device_bytes(), "route output uses no device allocation");
+  require(reference.pinned_bytes() == compact.pinned_bytes() + route_bytes, "route staging is charged only when collected");
+
+  dgpp::Dsv41Model::Outputs traced;
+  {
+    dgpp::Dsv41Model model(fx.cfg, fx.dir, 96, 512);
+    traced = model.session_prefill(0, prompt);
+  }
+  require(traced.route_ids.size() == size_t(fx.cfg.num_hidden_layers) &&
+              traced.route_weights.size() == traced.route_ids.size(),
+          "diagnostic callers receive the default route vectors");
+  dgpp::Dsv41Model model(fx.cfg, fx.dir, 96, 512, dgpp::Dsv41Residency::Streaming,
+                        nullptr, 0, 1, 1, false, 0, false, nullptr, false);
+  const auto untraced = model.session_prefill(0, prompt);
+  require(untraced.route_ids.empty() && untraced.route_weights.empty(), "route output is suppressed");
+  require(untraced.logits == traced.logits, "prefill logits are bitwise identical");
+}
+
 namespace {
 void check_paged_model_matches_resident(bool nvfp4) {
   using namespace dgpp::expert;
@@ -1007,6 +1034,42 @@ DGPP_TEST(dsv41_paged_eager_dspark_preserves_tool_and_json_constraints) {
   }
 }
 
+DGPP_TEST(dsv41_compact_batched_draft_candidates_preserve_each_grammar_row) {
+  const char* mode = std::getenv("DGPP_DSV41_DRAFT_CANDIDATES");
+  if (!mode || std::string_view(mode) != "2")
+    dgpp::test::skip("requires compact draft candidates for batches");
+  const auto fx = make_fixture(false);
+  dgpp::Dsv41Model model(fx.cfg, fx.dir, 96, 512, dgpp::Dsv41Residency::Resident,
+                         nullptr, 0, 1, 2, true, 16);
+  const std::vector<int> reqs{1, 0};
+  const auto prefill = [&] {
+    for (int req : reqs)
+      model.session_prefill(req, tokens_of(431 + req, 19 + req, fx.cfg.vocab_size));
+  };
+  prefill();
+  const auto first = model.session_draft_batch(reqs, {{13}, {19}});
+  const auto chain = model.session_draft_chain_batch({27, 31});
+  for (int req : reqs) model.session_close(req);
+  model.set_eager_draft_outputs(5, false, 2);
+  prefill();
+  auto selection = model.draft_candidate_scope(2);
+  const auto check = [&](const auto& compact, const auto& full) {
+    require(compact.logits.empty() && compact.local_candidates.size() == reqs.size(),
+            "one compact winner per request");
+    for (int i = 0; i < 2; ++i) {
+      const float* row = full.logits.data() + size_t(i) * full.lm_vocab_count;
+      const auto winner = dgpp::sample::local_max(row, full.lm_vocab_count, full.lm_vocab_begin);
+      require(compact.local_candidates[i].id == winner.id && compact.local_candidates[i].logit == winner.logit,
+              "batched draft token and score match their full row");
+      const auto downloaded = model.verification_logits_row(i);
+      require(std::equal(downloaded.begin(), downloaded.end(), row), "illegal draft can recover its own grammar row");
+    }
+  };
+  check(model.session_draft_batch(reqs, {{13}, {19}}), first);
+  check(model.session_draft_chain_batch({27, 31}), chain);
+  for (int req : reqs) model.session_close(req);
+}
+
 DGPP_TEST(dsv41_compact_neural_draft_candidates_match_full_logits) {
   const Fixture fx = make_fixture(false);
   const auto prompt = tokens_of(912, 23, fx.cfg.vocab_size);
@@ -1081,25 +1144,26 @@ DGPP_TEST(dsv41_dspark_early_input_matches_accepted_rows) {
 }
 
 DGPP_TEST(dsv41_eager_dspark_interior_snapshot_logits_match_live_cut) {
-  const Fixture fx = make_fixture(false);
+  auto fx = make_fixture(false);
+  fx.cfg.runtime_eager_verify_rows = 64;
   const auto prompt = tokens_of(751, 125, fx.cfg.vocab_size);
   auto paging = fixture_paging(fx, dgpp::expert::Policy::kWholeExpert, true);
-  // Both executions verify the same six rows. One rolls back to 128 and
+  // Both executions verify the same rows. One rolls back to 128 and
   // saves a live snapshot. The other commits past 128 and recovers row 2.
-  const auto resume = [&](bool interior) {
+  const auto resume = [&](int width, bool interior) {
     dgpp::Dsv41Model model(fx.cfg, fx.dir, 256, 1024, dgpp::Dsv41Residency::Resident,
-                           nullptr, 0, 1, 2, true, 16, false, &paging);
-    const std::vector<int64_t> fed{10, 20, 30, 40, 50, 60};
+                           nullptr, 0, 1, 2, true, 64, false, &paging);
+    const auto fed = tokens_of(943, width, fx.cfg.vocab_size);
     model.session_prefill(0, prompt);
     model.session_advance_draft(0, {fed.front()});
     model.session_verify(0, fed);
-    const int accepted = interior ? 5 : 3;
-    model.session_rollback(0, accepted, 6);
+    const int accepted = interior ? width - 1 : 3;
+    model.session_rollback(0, accepted, width);
     model.session_advance_draft(0, {fed.begin() + 1, fed.begin() + 1 + accepted});
     void* snapshot = nullptr;
     DGPP_CUDA_OK(cudaMalloc(&snapshot, model.session_snapshot_bytes()));
     struct Free { void* p; ~Free() { (void)cudaFree(p); } } cleanup{snapshot};
-    const auto meta = interior ? model.session_snapshot_post_row0(0, snapshot, 2, 2)
+    const auto meta = interior ? model.session_snapshot_post_row0(0, snapshot, 2, accepted - 3)
                                : model.session_snapshot(0, snapshot);
     model.session_close(0);
     model.session_attach(1, snapshot, meta);
@@ -1111,10 +1175,12 @@ DGPP_TEST(dsv41_eager_dspark_interior_snapshot_logits_match_live_cut) {
     model.session_close(1);
     return logits;
   };
-  const auto live = resume(false), interior = resume(true);
-  require(interior[0] == live[0], "all resumed prefill logits match the live aligned snapshot");
-  require(interior[1] == live[1], "all draft logits match after attaching the changed suffix");
-  require(interior[2] == live[2], "all following target verification logits match");
+  for (const int width : {6, 16, 32, 64}) {
+    const auto live = resume(width, false), interior = resume(width, true);
+    require(interior[0] == live[0], "all resumed prefill logits match the live aligned snapshot");
+    require(interior[1] == live[1], "all draft logits match after attaching the changed suffix");
+    require(interior[2] == live[2], "all following target verification logits match");
+  }
 }
 
 DGPP_TEST(dsv41_eager_dspark_restores_interior_prefix_for_each_request) {
@@ -1184,6 +1250,131 @@ DGPP_TEST(dsv41_eager_dspark_restores_interior_prefix_for_each_request) {
   }
 }
 
+// Replay the same work with a different physical KV slot assignment.
+// Both runs have identical logical rows and must produce identical logits.
+DGPP_TEST(dsv41_decode_packs_sparse_slots_at_every_live_width) {
+  const Fixture fx = make_fixture();
+  constexpr int slots = 16;
+  dgpp::Dsv41Model model(fx.cfg, fx.dir, 256, 4096, dgpp::Dsv41Residency::Resident,
+                         nullptr, 0, 1, slots, true, 96);
+  const auto replay = [&](bool sparse) {
+    std::vector<std::vector<float>> transcript;
+    const auto physical = [sparse](int q) {
+      if (sparse && q == 1) return 7;
+      if (sparse && q == 7) return 1;
+      return q;
+    };
+    int previous = 0;
+    for (int width : {16,15,14,13,12,11,10,9,8,2,7,6,5,4,3,2,1}) {
+      for (int q = width; q < previous; ++q) model.session_close(physical(q));
+      for (int q = previous; q < width; ++q)
+        model.session_prefill(physical(q), tokens_of(1001 + q, 17 + q, fx.cfg.vocab_size));
+      previous = width;
+      std::vector<int> reqs;
+      std::vector<std::vector<int64_t>> feeds;
+      for (int q = 0; q < width; ++q) {
+        reqs.push_back(physical(q));
+        const int rows = width == slots ? 6 : 1 + (width + q) % 6;
+        feeds.push_back(tokens_of(100 * width + q, rows, fx.cfg.vocab_size));
+      }
+      std::vector<int> offsets;
+      const auto outputs = model.session_verify_batch(reqs, feeds, &offsets);
+      int row = 0;
+      for (int q = 0; q < width; ++q) {
+        const int count = static_cast<int>(feeds[q].size());
+        require(offsets.at(q) == row, "inactive slot left a gap in the verification rows");
+        require(outputs.at(q).logits.size() == feeds[q].size() * outputs[q].lm_vocab_count,
+                "packed output must cover exactly this request's rows");
+        transcript.push_back(outputs[q].logits);
+        model.session_rollback(reqs[q], 1 + q % count, count, row);
+        row += count;
+      }
+    }
+    model.session_close(physical(0));
+    return transcript;
+  };
+  const auto contiguous = replay(false);
+  require(replay(true) == contiguous, "moving the surviving request to slot 7 changed the target logits");
+}
+
+DGPP_TEST(dsv41_live_kv_parking_restores_each_plane_and_resumes_speculation) {
+  const Fixture fx = make_fixture();
+  const auto prompt = tokens_of(0xB123, 139, fx.cfg.vocab_size);
+  auto paging = fixture_paging(fx, dgpp::expert::Policy::kWholeExpert, true);
+  dgpp::Dsv41Model model(fx.cfg, fx.dir, 256, 1024, dgpp::Dsv41Residency::Resident,
+                         nullptr, 0, 1, 2, true, 8, false, &paging);
+  dgpp::EagerEngineAdapter<dgpp::Dsv41Model> engine(&model, 2, dgpp::make_w1_pick(fx.cfg.vocab_size),
+                                                    nullptr, nullptr, 2);
+  engine.configure_eager_mtp(3, [](const std::vector<dgpp::sample::Candidate>& rows) {
+    std::vector<int32_t> picks;
+    for (const auto& row : rows) picks.push_back(row.id);
+    return picks;
+  });
+  char name[] = "park-tier-XXXXXX";
+  require(::mkdtemp(name) != nullptr, "private slab directory");
+  struct Cleanup { fs::path dir; ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); } } cleanup{name};
+  dgpp::sched::SchedulerEngine::DiskEnable en;
+  en.slab_path = std::string(name) + "/rank0.slab";
+  en.chunk_bytes = size_t{4} << 20;
+  en.capacity_bytes = size_t{32} << 20;
+  en.persist = false;
+  en.allow_buffered = true;
+  engine.disk_enable(en);
+  const auto transfer = [&](uint64_t op, bool restore) {
+    engine.transfer_live_blocks(op, 0, {0, 1}, restore);
+    for (int i = 0; i < 5000; ++i) {
+      engine.disk_pump();
+      const auto done = engine.disk_poll();
+      if (!done.empty()) {
+        require(done.size() == 1 && done[0].op == op && done[0].ok, "live KV transfer failed");
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    throw std::runtime_error("live KV transfer timed out");
+  };
+  const auto contents = [&] {
+    std::vector<uint8_t> bytes;
+    for (const auto& plane : model.cache_planes()) {
+      for (int i = 0; i < 2; ++i) {
+        const int block = model.pool().request_table_row(0)[i];
+        const auto start = bytes.size();
+        bytes.resize(start + plane.block_bytes);
+        DGPP_CUDA_OK(cudaMemcpy(bytes.data() + start, plane.base + block * plane.block_bytes,
+                                plane.block_bytes, cudaMemcpyDeviceToHost));
+      }
+    }
+    return bytes;
+  };
+  std::vector<int32_t> expected;
+  for (bool park : {false, true}) {
+    engine.prefill(0, prompt);
+    engine.reserve(0, 240);
+    engine.step(0);
+    if (park) {
+      const auto before = contents();
+      transfer(1, false);
+      engine.release_live_blocks(0);
+      require(model.kv_blocks_in_use() == 0, "parking releases the whole table");
+      // Give the original block IDs to another slot. Resuming must rebuild
+      // the device table, even when the partial last block has a new address.
+      engine.prefill(1, tokens_of(731, 139, fx.cfg.vocab_size));
+      engine.reserve(0, 240);
+      transfer(2, true);
+      require(contents() == before, "every committed full and partial block plane restored bitwise");
+      engine.close(1);
+    }
+    std::vector<int32_t> out;
+    for (int i = 0; i < 4; ++i) {
+      const auto fresh = engine.step(0);
+      out.insert(out.end(), fresh.begin(), fresh.end());
+    }
+    engine.close(0);
+    if (park) require(out == expected, "resumed DSpark token stream differs from the uninterrupted decoder");
+    else expected = std::move(out);
+  }
+}
+
 DGPP_TEST(dsv41_paged_eager_stale_draft_skips_optional_snapshot) {
   const Fixture fx = make_fixture(true);
   const auto prompt = tokens_of(0x5A9, 253, fx.cfg.vocab_size);
@@ -1232,6 +1423,115 @@ DGPP_TEST(dsv41_paged_eager_stale_draft_skips_optional_snapshot) {
   engine.close(0);
 }
 
+DGPP_TEST(dsv41_neural_depth_responds_to_verified_prefix_and_resets_on_close) {
+  const auto fx = make_fixture(true);
+  auto paging = fixture_paging(fx, dgpp::expert::Policy::kWholeExpert, true);
+  dgpp::Dsv41Model model(fx.cfg, fx.dir, 96, 512, dgpp::Dsv41Residency::Resident,
+                         nullptr, 0, 1, 1, true, 8, false, &paging);
+  dgpp::EagerEngineAdapter<dgpp::Dsv41Model> engine(&model, 1, dgpp::make_w1_pick(fx.cfg.vocab_size));
+  std::vector<int> widths;
+  bool reject = false;
+  constexpr auto option = "DGPP_DSV41_ADAPT_NEURAL_DEPTH";
+  const char* prior = std::getenv(option);
+  const std::optional<std::string> saved = prior ? std::optional<std::string>(prior) : std::nullopt;
+  setenv(option, "1", 1);
+  engine.configure_eager_mtp(5, [&](const auto& rows) {
+    std::vector<int32_t> picks(rows.size(), 11);
+    if (rows.size() > 1) {
+      widths.push_back(static_cast<int>(rows.size() - 1));
+      if (reject) picks.front() = 12;
+    }
+    return picks;
+  });
+  if (saved) setenv(option, saved->c_str(), 1);
+  else unsetenv(option);
+  auto open = [&] { engine.prefill(0, {1, 3, 7}); engine.reserve(0, 80); };
+  open();
+  for (int i = 0; i < 4; ++i) (void)engine.step(0);
+  reject = true;
+  require(engine.step(0) == std::vector<int32_t>{12}, "wide miss commits the target winner");
+  reject = false;
+  (void)engine.step(0);
+  require(widths == std::vector<int>({3, 3, 3, 5, 5, 3}), "wide proposals follow verified prefixes");
+  engine.close(0);
+  open();
+  (void)engine.step(0);
+  require(widths.back() == 3, "reused request slot starts at three");
+  engine.close(0);
+}
+
+DGPP_TEST(dsv41_mapped_confidence_selects_the_verified_neural_prefix) {
+  const char* mapped = std::getenv("DGPP_DSV41_MAPPED_CONFIDENCE");
+  const char* policy = std::getenv("DGPP_DSV41_ADAPT_NEURAL_DEPTH");
+  if (!mapped || std::string_view(mapped) != "1" || !policy || std::string_view(policy) != "4")
+    dgpp::test::skip("requires mapped confidence and adaptive neural depth 4");
+  const auto fx = make_fixture(true);
+  auto paging = fixture_paging(fx, dgpp::expert::Policy::kWholeExpert, true);
+  dgpp::Dsv41Model model(fx.cfg, fx.dir, 96, 512, dgpp::Dsv41Residency::Resident,
+                         nullptr, 0, 1, 1, true, 8, false, &paging);
+  require(model.host_confidence() != nullptr, "mapped confidence available after each local pick");
+  dgpp::EagerEngineAdapter<dgpp::Dsv41Model> engine(&model, 1, dgpp::make_w1_pick(fx.cfg.vocab_size));
+  std::vector<int> chosen, verified;
+  int position = 0;
+  engine.configure_eager_mtp(5, [&](const auto& locals) {
+    std::vector<int32_t> result(locals.size(), 11);
+    if (locals.size() == 1) {
+      // Every local output is ready. Control the first four published logits
+      // to exercise opposite decisions without depending on tiny fixture weights.
+      const_cast<float*>(model.host_confidence())[position++] = chosen.empty() ? -40.f : 40.f;
+    } else if (position == 4) {
+      require(locals.size() == 2, "width travels with the final neural pick");
+      result[1] = locals[1].id;
+      chosen.push_back(result[1]);
+      position = 0;
+    } else {
+      verified.push_back(static_cast<int>(locals.size()) - 1);
+    }
+    return result;
+  });
+  engine.prefill(0, {1, 3, 7});
+  engine.reserve(0, 48);
+  for (int round = 0; round < 2; ++round) (void)engine.step(0);
+  require(verified.size() == 2 && verified[0] == 1 && verified[1] >= 4 &&
+          verified[1] == chosen[1], "the two target forwards honor the consensus width");
+  engine.close(0);
+}
+
+DGPP_TEST(dsv41_early_neural_width_waits_for_peer_agreement) {
+  const char* mapped = std::getenv("DGPP_DSV41_MAPPED_CONFIDENCE");
+  const char* policy = std::getenv("DGPP_DSV41_ADAPT_NEURAL_DEPTH");
+  if (!mapped || std::string_view(mapped) != "1" || !policy || std::string_view(policy) != "5")
+    dgpp::test::skip("requires mapped confidence and early neural width");
+  const auto fx = make_fixture(true);
+  auto paging = fixture_paging(fx, dgpp::expert::Policy::kWholeExpert, true);
+  dgpp::Dsv41Model model(fx.cfg, fx.dir, 96, 512, dgpp::Dsv41Residency::Resident,
+                         nullptr, 0, 1, 1, true, 8, false, &paging);
+  dgpp::EagerEngineAdapter<dgpp::Dsv41Model> engine(&model, 1, dgpp::make_w1_pick(fx.cfg.vocab_size));
+  std::vector<int> executed;
+  int proposals = 0;
+  engine.configure_eager_mtp(5, [&](const auto& rows) {
+    std::vector<int32_t> picks(rows.size(), 11);
+    if (rows.size() > 2) {
+      require(rows.size() == 4, "both rounds verify the same three predictions");
+      executed.push_back(proposals);
+      proposals = 0;
+      return picks;
+    }
+    ++proposals;
+    if (proposals == 1) const_cast<float*>(model.host_confidence())[0] = -40.f;
+    if (rows.size() == 2) {
+      require(rows[1].id == 3, "low prefix survival settles the three-token width");
+      picks[1] = executed.empty() && proposals == 3 ? 0 : rows[1].id;
+    }
+    return picks;
+  });
+  engine.prefill(0, {1, 3, 7});
+  engine.reserve(0, 48);
+  for (int round = 0; round < 2; ++round) (void)engine.step(0);
+  require(executed == std::vector<int>({4, 3}), "an undecided peer requests exactly one more chain row");
+  engine.close(0);
+}
+
 DGPP_TEST(dsv41_eager_lookup_tail_shares_verification_rows) {
   const Fixture fx = make_fixture(false);
   auto paging = fixture_paging(fx, dgpp::expert::Policy::kWholeExpert, true);
@@ -1241,13 +1541,22 @@ DGPP_TEST(dsv41_eager_lookup_tail_shares_verification_rows) {
   // longest lookup on every tick. The target has room for 16 rows altogether.
   const auto pick = [](const dgpp::DecodeOutputs&) { return int32_t{11}; };
   dgpp::EagerEngineAdapter<dgpp::Dsv41Model> engine(&model, 3, pick);
-  engine.configure_eager_mtp(3, [](const auto& rows) { return std::vector<int32_t>(rows.size(), 11); });
+  bool reject = false;
+  engine.configure_eager_mtp(3, [&](const auto& rows) {
+    std::vector<int32_t> picks(rows.size(), 11);
+    if (reject && picks.size() == 16) picks[10] = 12;
+    return picks;
+  });
   engine.configure_eager_lookup(4, 4, 2, 4);
   require(engine.max_tokens_per_step() == 8 && engine.decode_batch_capacity() == 3,
           "one request can use eight rows and three requests can share sixteen");
-  const std::vector<int64_t> suffix{21, 22, 23, 24, 25, 26, 27, 28};
+  // Direct block proposals require at least 16 matching tokens.
+  std::vector<int64_t> suffix(24);
+  std::iota(suffix.begin(), suffix.end(), 21);
   auto prompt = suffix;
-  prompt.insert(prompt.end(), 32, 11);
+  // The 16-row pass and the shared batch consume 21 tokens before the
+  // injected rejection. Keep the following 15 history proposals identical.
+  prompt.insert(prompt.end(), 48, 11);
   prompt.push_back(12);
   prompt.insert(prompt.end(), suffix.begin(), suffix.end());
   engine.prefill(0, prompt);
@@ -1258,6 +1567,114 @@ DGPP_TEST(dsv41_eager_lookup_tail_shares_verification_rows) {
     require(emitted == std::vector<int32_t>(5, 11), "three slots fit their target and draft row budgets");
   require(engine.step_batch({0})[0].size() == 8, "the full lookup width returns when the batch shrinks");
   for (int slot = 0; slot < 3; ++slot) engine.close(slot);
+
+  // Production enables the direct-copy optimization as well as normal lookup.
+  // An explicit lookup-off configuration must win over that optimization.
+  const char* key = "DGPP_DSV41_LOOKUP_PROPOSALS";
+  const auto old = std::getenv(key);
+  const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
+  setenv(key, "1", 1);
+  engine.configure_eager_lookup(0, 4, 2, 12);
+  if (saved) setenv(key, saved->c_str(), 1);
+  else unsetenv(key);
+  engine.prefill(0, prompt);
+  require(engine.max_tokens_per_step() == 16 && engine.step_batch({0})[0].size() == 4,
+          "disabling history keeps tail capacity but only the neural predictions match an unconstrained repeat");
+  engine.close(0);
+
+  engine.configure_eager_lookup(4, 4, 2, 12);
+  engine.prefill(0, prompt);
+  require(engine.step_batch({0})[0].size() == 16, "one slot verifies fifteen history proposals");
+  const auto stats = static_cast<dgpp::sched::SchedulerEngine&>(engine).mtp_acceptance(0);
+  require(stats.depth == 15 && stats.attempts[14] == 1 && stats.accepts[14] == 1,
+          "full-width acceptance includes the last lookup position");
+  for (int slot : {1, 2}) engine.prefill(slot, prompt);
+  for (const auto& emitted : engine.step_batch({2, 0, 1}))
+    require(emitted == std::vector<int32_t>(5, 11), "wide lookup shares the physical batch budget");
+  reject = true;
+  const auto shorter = engine.step_batch({0})[0];
+  std::vector<int32_t> expected(10, 11);
+  expected.push_back(12);
+  require(shorter == expected, "late rejection commits the verified prefix and target winner");
+  for (int slot = 0; slot < 3; ++slot) engine.close(slot);
+}
+
+DGPP_TEST(dsv41_eager_mixed_reader_keeps_fresh_and_redrafted_slots_aligned) {
+  const auto fx = make_fixture(false);
+  auto paging = fixture_paging(fx, dgpp::expert::Policy::kWholeExpert, true);
+  dgpp::Dsv41Model model(fx.cfg, fx.dir, 512, 2048, dgpp::Dsv41Residency::Resident,
+                         nullptr, 0, 1, 4, true, 32, false, &paging);
+  dgpp::EagerEngineAdapter<dgpp::Dsv41Model> engine(&model, 4, dgpp::make_w1_pick(fx.cfg.vocab_size));
+  engine.configure_eager_mtp(3, [](const auto& local) {
+    std::vector<int32_t> ids;
+    for (const auto& pick : local) ids.push_back(pick.id);
+    return ids;
+  });
+  engine.prefill(0, tokens_of(720, 43, fx.cfg.vocab_size));
+  engine.step(0);
+  engine.prefill(1, tokens_of(721, 36, fx.cfg.vocab_size));
+  require(model.session_draft_position(0) == model.session_position(0), "slot zero holds a proposal");
+  require(model.session_draft_position(1) + 1 == model.session_position(1), "slot one has only a pending token");
+  for (int reader : {2, 3}) {
+    const auto prompt = tokens_of(722 + reader, 63, fx.cfg.vocab_size);
+    engine.begin_prefill(reader, prompt, 128, 128, {});
+    const auto result = engine.advance_prefill_and_step(reader, 128, {1, 0});
+    require(result.decoded.size() == 2 && result.decoded[0].size() == 1 && result.decoded[1].size() == 1,
+            "both decoders advance during each reader's prefill");
+    for (int req : {0, 1})
+      require(model.session_draft_position(req) + 1 == model.session_position(req),
+              "only the new pending token remains after a mixed tick");
+  }
+  const auto fresh = engine.step_batch({1, 0, 3});
+  for (const auto& tokens : fresh) require(!tokens.empty(), "each active slot resumes speculative decoding");
+  for (int req : {0, 1, 3}) require(model.session_draft_position(req) == model.session_position(req),
+                                    "redrafting commits the accepted prefix on each slot");
+  for (int req = 0; req < 4; ++req) engine.close(req);
+}
+
+DGPP_TEST(dsv41_eager_long_copy_accepts_and_rejects_across_the_window_wrap) {
+  const auto fx = make_fixture(false);
+  auto paging = fixture_paging(fx, dgpp::expert::Policy::kWholeExpert, true);
+  for (int width : {32, 64}) {
+    auto cfg = fx.cfg;
+    cfg.runtime_eager_verify_rows = width;
+    dgpp::Dsv41Model model(cfg, fx.dir, 256, 2048, dgpp::Dsv41Residency::Resident,
+                           nullptr, 0, 1, 3, true, width, false, &paging);
+    dgpp::EagerEngineAdapter<dgpp::Dsv41Model> engine(
+        &model, 3, [](const dgpp::DecodeOutputs&) { return int32_t{11}; });
+    bool reject = false;
+    const int cut = width - 9;
+    engine.configure_eager_mtp(3, [&](const auto& rows) {
+      std::vector<int32_t> winners(rows.size(), 11);
+      if (reject && static_cast<int>(winners.size()) == width) winners[cut] = 12;
+      return winners;
+    });
+    engine.configure_eager_lookup(4, 4, 2, width - 4);
+    const std::vector<int64_t> suffix{21, 22, 23, 24, 25, 26, 27, 28};
+    auto prompt = tokens_of(2753, 2 * model.pool().shape().ring_slots - width / 2 - 113, cfg.vocab_size);
+    prompt.insert(prompt.end(), suffix.begin(), suffix.end());
+    prompt.insert(prompt.end(), 96, 11);
+    prompt.push_back(12);
+    prompt.insert(prompt.end(), suffix.begin(), suffix.end());
+    engine.prefill(0, prompt);
+    const char* confirm = std::getenv("DGPP_DSV41_CONFIRMED_COPY");
+    if (width > 32 && confirm && std::string_view(confirm) == "1")
+      require(engine.step(0) == std::vector<int32_t>(32, 11), "a fresh history offer starts at 32 rows");
+    require(engine.step(0) == std::vector<int32_t>(width, 11), "every copied prediction can commit");
+    const auto stats = static_cast<dgpp::sched::SchedulerEngine&>(engine).mtp_acceptance(0);
+    require(stats.depth == width - 1 && stats.attempts[width - 2] == 1 && stats.accepts[width - 2] == 1,
+            "the scheduler counts the last copied position");
+    engine.close(0);
+    for (int req : {0, 1, 2}) engine.prefill(req, prompt);
+    for (const auto& emitted : engine.step_batch({2, 0, 1}))
+      require(emitted == std::vector<int32_t>(width / 3, 11), "three requests share the target rows");
+    for (int req : {1, 2}) engine.close(req);
+    reject = true;
+    auto expected = std::vector<int32_t>(cut, 11);
+    expected.push_back(12);
+    require(engine.step(0) == expected, "a late rejection restores the copied prefix");
+    engine.close(0);
+  }
 }
 
 DGPP_TEST(dsv41_paged_eager_dspark_batches_and_matches_plain_greedy) {

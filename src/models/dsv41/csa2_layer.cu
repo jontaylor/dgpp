@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "common/cuda_check.hpp"
+#include "common/spec_limits.hpp"
 #include "kernels/pdl.cuh"
 #include "common/log.hpp"
 #include "kernels/dsa.hpp"
@@ -135,11 +136,12 @@ Csa2Layer::Layout Csa2Layer::layout(const Csa2Config& cfg, int max_tokens, int64
   L.m_main = alloc(size_t(L.ws_slots) * lh * 4);
   L.l_main = alloc(size_t(L.ws_slots) * lh * 4);
   L.c_main = alloc(size_t(L.ws_slots) * lh * kCsa2Latent * 4);
-  // The window partials carry a split dimension too (the decode fix below):
-  // sized like the main source so a small-row window can fill the GPU.
-  L.m_win = alloc(size_t(L.ws_slots) * lh * 4);
-  L.l_win = alloc(size_t(L.ws_slots) * lh * 4);
-  L.c_win = alloc(size_t(L.ws_slots) * lh * kCsa2Latent * 4);
+  // Decode splits the window at most eight ways. A prefill tile has one
+  // window partial per row, independently of the main source's split count.
+  const int window_slots = std::max(max_decode_rows * std::min(decode_n_split, kWinDecodeSplit), kPrefillAttnRows);
+  L.m_win = alloc(size_t(window_slots) * lh * 4);
+  L.l_win = alloc(size_t(window_slots) * lh * 4);
+  L.c_win = alloc(size_t(window_slots) * lh * kCsa2Latent * 4);
   // The split groups' partials (one per kAttnSplitGroup splits) and the
   // groups' tickets per row pair (the listed kernel's 32 M-rows), both
   // sources (2026-10-23).
@@ -148,9 +150,12 @@ Csa2Layer::Layout Csa2Layer::layout(const Csa2Config& cfg, int max_tokens, int64
   L.m_grp_main = alloc(grp_slots * lh * 4);
   L.l_grp_main = alloc(grp_slots * lh * 4);
   L.c_grp_main = alloc(grp_slots * lh * kCsa2Latent * 4);
-  L.m_grp_win = alloc(grp_slots * lh * 4);
-  L.l_grp_win = alloc(grp_slots * lh * 4);
-  L.c_grp_win = alloc(grp_slots * lh * kCsa2Latent * 4);
+  // Grouped window partials are published only on decode, one per
+  // complete group. Prefill publishes its unsplit window directly.
+  const size_t window_groups = std::max<size_t>(1, size_t(window_slots) / kAttnSplitGroup);
+  L.m_grp_win = alloc(window_groups * lh * 4);
+  L.l_grp_win = alloc(window_groups * lh * 4);
+  L.c_grp_win = alloc(window_groups * lh * kCsa2Latent * 4);
   const size_t row_pairs = (size_t(std::max(max_decode_rows, 8)) * lh + 31) / 32;
   L.tickets_per_source =
       std::max(row_pairs * (size_t(std::max(decode_n_split, 8)) / kAttnSplitGroup + 1),
@@ -159,7 +164,9 @@ Csa2Layer::Layout Csa2Layer::layout(const Csa2Config& cfg, int max_tokens, int64
   L.gather_k = alloc(size_t(L.max_entries) * kCsa2IndexDim);
   L.gather_scale = alloc(size_t(L.max_entries) * 4);
   L.logits = alloc(size_t(tile_cap) * size_t(L.max_entries) * 4);
-  L.select_ws = alloc(dsa_select_workspace_bytes(max_decode_rows, L.max_entries));
+  const auto key_stride = csa2_candidate_key_stride(L.max_entries, cfg.candidate_block, cfg.candidate_blocks);
+  L.select_ws = alloc(std::max(dsa_select_workspace_bytes(max_decode_rows, L.max_entries),
+                               csa2_select_workspace_bytes(max_decode_rows, key_stride)));
   L.counter = alloc(16);
   L.violations = alloc(16);
   if (cfg.exl3) {
@@ -399,7 +406,29 @@ bool Csa2Layer::project_q_kv(const void* hidden_in, int tokens, const int64_t* p
   const bool paired = !w_.exl3() && cfg_.dense_mma && !prefill_tile_ &&
                       mma_gemv_pair_ok(w_.wq_a.payload, w_.wkv.payload, h, h, size_t(cfg_.hidden), tokens, cfg_.q_lora,
                                        kCsa2Latent, cfg_.hidden, gemm_ws_, gemm_ws_bytes_);
-  if (w_.exl3()) {
+  static const int exl3_qkv = [] {
+    const char* value = std::getenv("DGPP_EXL3_QKV_PAIR");
+    return value && (value[0] == '1' || value[0] == '2') && value[1] == '\0' ? value[0] - '0' : 0;
+  }();
+  if (w_.exl3() && exl3_qkv && !prefill_tile_ && tokens <= 64) {
+    const bool grouped = exl3_qkv == 2 &&
+        try_launch_exl3_gemm_bf16_pair(h, cfg_.hidden, tokens, w_.wq_a_x, qr_, w_.wkv_x, kv_,
+                                       stream, exl3_ws_, exl3_ws_bytes_);
+    if (grouped) {
+      static const bool announced = [] {
+        DGPP_LOG_INFO("dsv41 decode: grouped EXL3 wq_a and wkv");
+        return true;
+      }();
+      (void)announced;
+    } else {
+      launch_exl3_gemm_bf16(h, cfg_.hidden, w_.wq_a_x, qr_, tokens, cfg_.q_lora, cfg_.hidden, 0,
+                            stream, exl3_ws_, exl3_ws_bytes_);
+      launch_exl3_gemm_bf16(h, cfg_.hidden, w_.wkv_x, kv_, tokens, kCsa2Latent, cfg_.hidden, 0,
+                            stream, exl3_ws_, exl3_ws_bytes_);
+    }
+    csa2_norms_rope(qr_, cfg_.q_lora, w_.q_norm, cfg_.q_lora, kv_, kCsa2Latent, w_.kv_norm, kCsa2Latent, cfg_.eps,
+                    kCsa2Latent - kCsa2Rope, kCsa2Rope, pos, w_.inv_freq, tokens, stream);
+  } else if (w_.exl3()) {
     // The EXL3 launchers: wq_a, its norm, then wkv's chain (project_kv).
     launch_exl3_gemm_bf16(h, size_t(cfg_.hidden), w_.wq_a_x, qr_, tokens, cfg_.q_lora, cfg_.hidden, 0, stream, exl3_ws_,
                           exl3_ws_bytes_);
@@ -611,6 +640,10 @@ void Csa2Layer::attend_rows(Csa2StatePool& pool, const int32_t* req_ids_win, con
   }
   int n_main_pub = 0;
   const float *m_main_pub = m_main_, *l_main_pub = l_main_, *c_main_pub = c_main_;
+  static const bool omit_empty_values = [] {
+    const char* value = std::getenv("DGPP_CSA2_OMIT_EMPTY_ATTENTION_VALUES");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
   if (w_.ratio > 0) {
     const int ord = w_.cache_ord;
     const int epb = pool.entries_per_block(ord);
@@ -622,7 +655,7 @@ void Csa2Layer::attend_rows(Csa2StatePool& pool, const int32_t* req_ids_win, con
                         n_main, lh, kCsa2Latent, epb, pool.block_tables(), int(pool.total_blocks()),
                         attn_scale_, m_main_, l_main_, c_main_, stream, Csa2StatePool::kMainFormat,
                         nullptr, 0, -1, main_group, tickets_main_, m_grp_main_, l_grp_main_,
-                        c_grp_main_)) {
+                        c_grp_main_, omit_empty_values)) {
       n_main_pub = n_main / main_group;
       if (main_group > 1) {
         m_main_pub = m_grp_main_;
@@ -714,8 +747,10 @@ void Csa2Layer::project_out(int tokens, void* out, cudaStream_t stream, const ui
     // wo_a consumed the larger packed attention tensor on this stream.
     // Reuse its allocation for the rank-local wo_b input (one group).
     auto* packed = static_cast<uint8_t*>(gemm_ws_);
-    launch_mxfp8_wob_decode(oa_, w_.wo_b.payload, w_.wo_b.scales, static_cast<uint16_t*>(out),
-                            tokens, cfg_.hidden, packed, native_wob == 2, stream);
+    for (int first = 0; first < tokens; first += 8)
+      launch_mxfp8_wob_decode(oa_ + size_t(first) * input_width, w_.wo_b.payload, w_.wo_b.scales,
+                              static_cast<uint16_t*>(out) + size_t(first) * cfg_.hidden,
+                              std::min(8, tokens - first), cfg_.hidden, packed, native_wob == 2, stream);
     return;
   }
   launch_csa2_projection(oa_, size_t(lg) * cfg_.o_lora, w_.wo_b.payload, w_.wo_b.scales,
@@ -852,12 +887,19 @@ void Csa2Layer::enqueue_decode(const void* hidden_in, Csa2StatePool& pool, const
       indexer_query(hidden_in, tokens, pos, stream, index_projected);
       open_output_window(stream);  // behind the indexer's projection, under the selection and the attention
       const int epb = pool.entries_per_block(ord);
+      // Verification can reuse the prefill key-gather allocation until the
+      // source layer's listed selector consumes its scores.
+      Csa2SourceScores source_scores;
+      if (w_.candidate_source) {
+        const auto stride = csa2_source_score_stride(tokens, max_entries_);
+        if (stride) source_scores = {reinterpret_cast<float*>(gather_k_), stride};
+      }
       if (w_.candidate_source) {
         csa2_select_candidates_decode(
             q_fp8_, w_folded_, req_ids, pos_sel_, tokens, pool.block_tables(),
             int(pool.total_blocks()), pool.index_k(ord), pool.index_scale(ord), epb,
             cfg_.index_heads, cfg_.candidate_block, cfg_.candidate_blocks,
-            static_cast<uint64_t*>(select_ws_), max_entries_, cand_, cand_counts_, stream);
+            static_cast<uint64_t*>(select_ws_), max_entries_, cand_, cand_counts_, stream, source_scores);
         cand_at(0) = shape;
       } else if (w_.uses_candidates) {
         require_shape(cand_at(0), shape, "the candidate pool");
@@ -868,12 +910,12 @@ void Csa2Layer::enqueue_decode(const void* hidden_in, Csa2StatePool& pool, const
                                   pool.index_scale(ord), epb, cfg_.index_heads, cand_,
                                   cfg_.candidate_blocks, cand_counts_, cfg_.candidate_block,
                                   cfg_.index_topk, static_cast<uint64_t*>(select_ws_), max_entries_,
-                                  topk_, counts_, stream);
+                                  topk_, counts_, stream, source_scores);
       else
-        dsa_select_decode(q_fp8_, w_folded_, req_ids, pos_sel_, tokens, pool.block_tables(), int(pool.total_blocks()),
-                          pool.index_k(ord), pool.index_scale(ord), epb, cfg_.index_heads, kCsa2IndexDim,
-                          cfg_.index_topk, 1, cfg_.index_topk, topk_, counts_, select_ws_, max_entries_, counter_ws_, 0,
-                          stream, true);
+        csa2_select_plain_decode(q_fp8_, w_folded_, req_ids, pos_sel_, tokens, pool.block_tables(),
+                                 int(pool.total_blocks()), pool.index_k(ord), pool.index_scale(ord), epb,
+                                 cfg_.index_heads, cfg_.index_topk, topk_, counts_, select_ws_, max_entries_,
+                                 counter_ws_, stream);
       sel_at(0) = shape;
     } else {
       require_shape(sel_at(0), shape, "the selection");
@@ -885,11 +927,19 @@ void Csa2Layer::enqueue_decode(const void* hidden_in, Csa2StatePool& pool, const
   }();
   const size_t values = size_t(tokens) * lh * kCsa2Latent;
   uint8_t* mx_out = nullptr;
-  if (native_woa && !w_.exl3() && cfg_.dense_mma && tokens <= 8 && cfg_.local_groups() == 4 &&
+  if (native_woa && !w_.exl3() && cfg_.dense_mma &&
+      (tokens <= 16 || (num_requests == 1 && tokens <= kMaxEagerVerifyRows)) && cfg_.local_groups() == 4 &&
       cfg_.o_lora == 1024 && cfg_.heads_per_group() == 8 && gemm_ws_bytes_ >= values + values / 32)
     mx_out = static_cast<uint8_t*>(gemm_ws_);
+  // Packed verification already has query-row parallelism. Keep the window
+  // at its usual eight splits and reduce the main source's partial writes.
+  static const bool wide_splits = [] {
+    const char* value = std::getenv("DGPP_CSA2_WIDE_DECODE_SPLITS");
+    return value && std::strcmp(value, "8") == 0;
+  }();
+  const int splits = wide_splits && tokens >= 16 ? std::min(decode_n_split_, 8) : decode_n_split_;
   attend_rows(pool, req_ids, pool.ring(layer_), cfg_.ring_slots, pool.ring_table(), req_ids, pos, 0, tokens,
-              decode_n_split_, stream, wlist_, cfg_.window, wcounts_, /*split_window=*/true, 0, false, mx_out, keep_attn_out, window_ready);
+              splits, stream, wlist_, cfg_.window, wcounts_, /*split_window=*/true, 0, false, mx_out, keep_attn_out, window_ready);
   if (before_wo_a) DGPP_CUDA_OK(cudaEventRecord(before_wo_a, stream));
   project_out(tokens, out, stream, mx_out, before_wo_b);
 }

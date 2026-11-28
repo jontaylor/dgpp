@@ -24,6 +24,34 @@ namespace dgpp::serve {
 
 namespace {
 
+bool notify_idle_admission() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("DGPP_ADMISSION_NOTIFY_IDLE");
+    return value && std::string_view(value) == "1";
+  }();
+  return enabled;
+}
+
+bool ready_aware_admission_gather() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("DGPP_ADMISSION_GATHER_READY_AWARE");
+    return value && std::string_view(value) == "1";
+  }();
+  return enabled;
+}
+
+bool trace_admission_events() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("DGPP_TRACE_ADMISSION_EVENTS");
+    return value && std::string_view(value) == "1";
+  }();
+  return enabled;
+}
+
+int64_t admission_time_ns(std::chrono::steady_clock::time_point at) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
+}
+
 // A tool definition's schema notes are per DEFINITION, and an agent client
 // sends the same definitions with every request: each distinct line is
 // logged once — WARN for an argument left free, INFO for a bound merely not
@@ -808,6 +836,17 @@ void GenerationService::respond_unavailable(HttpResponseWriter& writer) {
                 engine_failed ? "engine_failure" : "server_shutdown");
 }
 
+void GenerationService::finish_preparation() {
+  if (ready_aware_admission_gather()) {
+    // Pair the transition to zero with the same mutex used by the
+    // gather predicate, so it cannot sleep through the last handoff.
+    std::lock_guard lock(mutex_);
+    if (preparation_count_.fetch_sub(1) == 1) admission_cv_.notify_one();
+  } else {
+    preparation_count_.fetch_sub(1);
+  }
+}
+
 void GenerationService::pump_preparations() {
   std::deque<std::shared_ptr<PreparationJob>> ready;
   {
@@ -822,15 +861,15 @@ void GenerationService::pump_preparations() {
     struct Release {
       std::shared_ptr<PreparationJob>& job;
       std::atomic<size_t>& bytes;
-      std::atomic<size_t>& count;
+      GenerationService& service;
       size_t& charge;
       ~Release() {
         const auto n = charge;
         job.reset();
         bytes.fetch_sub(n);
-        count.fetch_sub(1);
+        service.finish_preparation();
       }
-    } release{job, *preparation_bytes_, preparation_count_, result.accounted_bytes};
+    } release{job, *preparation_bytes_, *this, result.accounted_bytes};
     if (job->cancelled.load() || !job->writer) continue;
     bool stopped;
     {
@@ -870,6 +909,12 @@ void GenerationService::pump_preparations() {
       result.accounted_bytes = 0;
       result.records.front()->group->preparation_reservation = std::move(reservation);
       for (auto& record : result.records) record->writer = job->writer;
+      if (trace_admission_events()) {
+        const auto at = std::chrono::steady_clock::now();
+        for (const auto& record : result.records)
+          DGPP_LOG_INFO("admission event prepared id={} ready_ns={} handoff_ns={}",
+                        record->sched_id, admission_time_ns(result.finished), admission_time_ns(at));
+      }
       enqueue_group(std::move(result.records), std::move(result.requests));
     }
   }
@@ -2461,6 +2506,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
     sr.cache_key = prompt_cache_key;
     sr.images = images;
     sr.prompt = prompt;
+    retention_identity(req, sr, true);
     sr.max_steps = steps;
     sr.ignore_eos = ignore_eos;
     sr.sampling = sampling;
@@ -2667,6 +2713,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
   sr.no_cache = !prefix_cache;
   sr.cache_key = prompt_cache_key;
   sr.prompt = std::move(ids);
+  retention_identity(req, sr, false);
   sr.max_steps = steps;
   sr.ignore_eos = ignore_eos;
   sr.sampling = sampling;
@@ -2759,7 +2806,7 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
     count_live(&m, prefills);
   }
   uint64_t drafted = 0, accepted = 0;
-  for (int p = 0; p < m.mtp.depth && p < 8; ++p) {
+  for (int p = 0; p < m.mtp.depth && p < kMaxEagerVerifyRows - 1; ++p) {
     drafted += m.mtp.attempts[p];
     accepted += m.mtp.accepts[p];
   }
@@ -2878,7 +2925,7 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
   out.counter("dgpp_reservations_grown_total", "Grow-on-demand reservation growth events.", m.reservations_grown);
   {
     static constexpr const char* kReason[Stats::kReasons] = {"none", "eos", "length", "cancelled", "pool_exhausted",
-                                                              "stop"};
+                                                              "stop", "kv_storage_error"};
     for (int i = 0; i < Stats::kReasons; ++i)
       out.counter("dgpp_request_finished_total", "Retired requests (choices) by scheduler reason.", st.finished[i],
                   std::string("reason=\"") + kReason[i] + "\"");
@@ -2933,10 +2980,10 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
   out.counter("dgpp_spec_decode_num_lookup_sampled_fused_total",
               "Sampled lookup fusion is disabled; this counter stays zero.",
               m.mtp.lookup_sampled_fused);
-  for (int p = 0; p < m.mtp.depth && p < 8; ++p)
+  for (int p = 0; p < m.mtp.depth && p < kMaxEagerVerifyRows - 1; ++p)
     out.counter("dgpp_spec_decode_num_draft_tokens_per_pos_total", "Draft tokens verified at each draft position.",
                 m.mtp.attempts[p], "position=\"" + std::to_string(p) + "\"");
-  for (int p = 0; p < m.mtp.depth && p < 8; ++p)
+  for (int p = 0; p < m.mtp.depth && p < kMaxEagerVerifyRows - 1; ++p)
     out.counter("dgpp_spec_decode_num_accepted_tokens_per_pos_total", "Draft tokens accepted at each draft position.",
                 m.mtp.accepts[p], "position=\"" + std::to_string(p) + "\"");
 
@@ -3027,6 +3074,12 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
   }
   std::string out = "{\"scheduler\":{\"active\":";
   append_json_int(&out, m.active);
+  out.append(",\"parked\":");
+  append_json_int(&out, m.parked);
+  out.append(",\"parks_completed\":");
+  append_json_int(&out, m.parks_completed);
+  out.append(",\"resumes_completed\":");
+  append_json_int(&out, m.resumes_completed);
   out.append(",\"queued\":");
   append_json_int(&out, m.queued);
   out.append(",\"terminal\":");
@@ -3108,7 +3161,7 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
   out.append(",\"num_drafts_total\":");
   append_json_int(&out, m.mtp.attempts[0]);
   uint64_t drafted = 0, accepted = 0;
-  for (int p = 0; p < m.mtp.depth && p < 8; ++p) {
+  for (int p = 0; p < m.mtp.depth && p < kMaxEagerVerifyRows - 1; ++p) {
     drafted += m.mtp.attempts[p];
     accepted += m.mtp.accepts[p];
   }
@@ -3117,12 +3170,12 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
   out.append(",\"num_accepted_tokens_total\":");
   append_json_int(&out, accepted);
   out.append(",\"num_draft_tokens_per_pos_total\":[");
-  for (int p = 0; p < m.mtp.depth && p < 8; ++p) {
+  for (int p = 0; p < m.mtp.depth && p < kMaxEagerVerifyRows - 1; ++p) {
     if (p) out.push_back(',');
     append_json_int(&out, m.mtp.attempts[p]);
   }
   out.append("],\"num_accepted_tokens_per_pos_total\":[");
-  for (int p = 0; p < m.mtp.depth && p < 8; ++p) {
+  for (int p = 0; p < m.mtp.depth && p < kMaxEagerVerifyRows - 1; ++p) {
     if (p) out.push_back(',');
     append_json_int(&out, m.mtp.accepts[p]);
   }
@@ -3181,6 +3234,8 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
   append_json_int(&out, sched_.admission_policy().prefill_budget_tokens);
   out.append(",\"prefill_idle_budget_tokens\":");
   append_json_int(&out, sched_.admission_policy().prefill_idle_budget_tokens);
+  out.append(",\"prefill_first_quanta\":");
+  append_json_int(&out, sched_.admission_policy().prefill_latency.prefill_first_quanta);
   out.append(",\"prefill_early_admission\":");
   out.append(sched_.admission_policy().prefill_early_admission ? "true" : "false");
   out.append(",\"prefill_budget_automatic\":");
@@ -3411,9 +3466,13 @@ void GenerationService::enqueue_group(
     return;
   }
   if (records.front()->stream) records.front()->writer->begin_stream();
-  for (size_t i = 0; i < records.size(); ++i)
-    pending_admissions_.push_back(
-        PendingAdmission{records[i], std::move(requests[i])});
+  for (size_t i = 0; i < records.size(); ++i) {
+    pending_admissions_.push_back(PendingAdmission{records[i], std::move(requests[i])});
+    if (trace_admission_events())
+      DGPP_LOG_INFO("admission event pending id={} ns={}", records[i]->sched_id,
+                    admission_time_ns(std::chrono::steady_clock::now()));
+  }
+  if (ready_aware_admission_gather() || notify_idle_admission()) admission_cv_.notify_one();
 }
 
 void GenerationService::on_disconnect(uint64_t tag) {
@@ -3422,13 +3481,17 @@ void GenerationService::on_disconnect(uint64_t tag) {
     if (job->result.tag != tag) continue;
     job->writer = nullptr;
     job->cancelled.store(true);
-    std::lock_guard lock(preparation_mutex_);
-    if (job->state == PreparationJob::State::queued) {
-      std::erase(preparation_queue_, job);
-      preparation_bytes_->fetch_sub(job->result.accounted_bytes);
-      preparation_count_.fetch_sub(1);
-      preparation_jobs_.erase(it);
+    bool removed = false;
+    {
+      std::lock_guard lock(preparation_mutex_);
+      if (job->state == PreparationJob::State::queued) {
+        std::erase(preparation_queue_, job);
+        preparation_bytes_->fetch_sub(job->result.accounted_bytes);
+        preparation_jobs_.erase(it);
+        removed = true;
+      }
     }
+    if (removed) finish_preparation();
     break;
   }
   for (auto& pending : file_work_)
@@ -3658,10 +3721,41 @@ void GenerationService::on_admit(const std::string& id, int slot) {
     if (r->sched_id != id || r->admit_seen) continue;
     r->admit_seen = true;
     r->admitted_at = std::chrono::steady_clock::now();
+    if (trace_admission_events())
+      DGPP_LOG_INFO("admission event slot id={} ns={} slot={}", r->sched_id,
+                    admission_time_ns(r->admitted_at), slot);
     stats_.queue_s.observe(std::chrono::duration<double>(r->admitted_at - r->arrived).count());
     break;
   }
   if (audit_) audit_->on_admit(id, slot);
+}
+
+void GenerationService::retention_identity(const HttpRequest& req, sched::SchedulerRequest& sr, bool chat) const {
+  if (sr.no_cache) return;
+  for (const char* name : {"x-thread-id", "session_id", "x-session-id"}) {
+    const auto* value = req.header(name);
+    if (value && !value->empty() && value->size() <= 256) {
+      sr.thread_key = *value;
+      break;
+    }
+  }
+  if (!chat) return;
+  int64_t user = -1, assistant = -1;
+  for (const auto& marker : markers_.role_markers) {
+    if (marker.text == "<｜User｜>" || marker.text == "<|user|>") user = marker.id;
+    if (marker.text == "<｜Assistant｜>" || marker.text == "<|assistant|>") assistant = marker.id;
+  }
+  if (user < 0) return;
+  const auto first = std::find(sr.prompt.begin(), sr.prompt.end(), user);
+  if (first == sr.prompt.end()) return;
+  sr.first_user = first - sr.prompt.begin();
+  if (!sr.thread_key.empty() || !sr.cache_key.empty() || assistant < 0) return;
+  const auto end = std::find(first + 1, sr.prompt.end(), assistant);
+  if (end == sr.prompt.end()) return;
+  // A proxy can strip session headers. Group by the first user message
+  // in that case; the shared system instructions alone identify no thread.
+  const auto hash = sched::PrefixCache::hash_prefix(&*first, end - first);
+  sr.thread_key = "first-user/" + std::to_string(hash);
 }
 
 std::vector<int64_t> GenerationService::prompt_boundaries(
@@ -3848,6 +3942,8 @@ void GenerationService::on_retire(const std::string& id,
       }
       r->done = true;
       r->reason = result.reason;
+      if (result.reason == Scheduler::Result::Reason::kStorageError)
+        r->generation_error = "Live request KV storage failed on a serving rank";
       {
         const auto now = std::chrono::steady_clock::now();
         observe_token_pass(*r, now);
@@ -4146,7 +4242,8 @@ void GenerationService::pump_records() {
                 ? "the server is shutting down; retry on another instance"
                 : "the server is shutting down — this response is "
                   "incomplete; retry on another instance";
-        const char* code = !r->generation_error.empty() ? "invalid_tool_output" : failed ? "engine_failure"
+        const char* code = r->reason == Scheduler::Result::Reason::kStorageError ? "kv_storage_error"
+                           : !r->generation_error.empty() ? "invalid_tool_output" : failed ? "engine_failure"
                            : shutdown ? "server_shutdown"
                                       : "overloaded";
         if (g.ended) {
@@ -4323,6 +4420,19 @@ void GenerationService::pump_records() {
 // engine_pass() — the app's engine loop body
 // ---------------------------------------------------------------------------
 
+void GenerationService::wait_for_admission(std::chrono::milliseconds timeout) {
+  if (!notify_idle_admission()) {
+    std::this_thread::sleep_for(timeout);
+    return;
+  }
+  std::unique_lock lock(mutex_);
+  // Keep the original periodic tick for disk-tier polling and peer
+  // progress. HTTP publication can wake an idle pass before the tick.
+  admission_cv_.wait_for(lock, timeout, [&] {
+    return shutdown_ || !pending_admissions_.empty();
+  });
+}
+
 bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
   std::vector<PendingAdmission> admissions;
   std::vector<PendingCancel> cancels;
@@ -4338,11 +4448,40 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
   // would otherwise start its read-in alone, one tick ahead of the rest.
   // An idle engine waits once for the burst — rank 0's timing only: the
   // peers replay the journal's order.
+  int gather_ms = 0;
   if (cfg_.admission_gather_ms > 0 && !admissions.empty()) {
     const auto meters = sched_.meters();
     if (meters.active == 0 && meters.queued == 0) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.admission_gather_ms));
-      std::lock_guard<std::mutex> lock(mutex_);
+      gather_ms = cfg_.admission_gather_ms;
+      std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+      if (ready_aware_admission_gather()) {
+        const auto begin = std::chrono::steady_clock::now();
+        const auto deadline = begin + std::chrono::milliseconds(gather_ms);
+        const auto discover = std::min(deadline, begin + std::chrono::milliseconds(3));
+        lock.lock();
+        const auto full_or_stopping = [&] {
+          return shutdown_ ||
+                 admissions.size() + pending_admissions_.size() >= preparation_workers_.size();
+        };
+        // Keep the ordinary burst discovery window, but avoid waiting
+        // past it unless preparation is actually in flight. A full
+        // batch can leave before either deadline.
+        bool extended = false;
+        if (!admission_cv_.wait_until(lock, discover, full_or_stopping) &&
+            preparation_count_.load() != 0) {
+          extended = true;
+          admission_cv_.wait_until(lock, deadline, [&] {
+            return full_or_stopping() || preparation_count_.load() == 0;
+          });
+        }
+        if (trace_admission_events())
+          DGPP_LOG_INFO("admission gather window id={} start_ns={} end_ns={} extended={}",
+                        admissions.front().record->sched_id, admission_time_ns(begin),
+                        admission_time_ns(std::chrono::steady_clock::now()), extended);
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(gather_ms));
+        lock.lock();
+      }
       admissions.insert(admissions.end(), std::make_move_iterator(pending_admissions_.begin()),
                         std::make_move_iterator(pending_admissions_.end()));
       pending_admissions_.clear();
@@ -4357,6 +4496,9 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
   PassEvents events;
   bool rejected = false;
   for (auto& a : admissions) {
+    if (trace_admission_events())
+      DGPP_LOG_INFO("admission event apply id={} ns={} gather_ms={} group={}", a.record->sched_id,
+                    admission_time_ns(std::chrono::steady_clock::now()), gather_ms, admissions.size());
     bool admitted = false;
     bool journaled = false;
     try {
@@ -4493,6 +4635,7 @@ int GenerationService::begin_shutdown() {
     ++interrupted;
   }
   lock.unlock();
+  admission_cv_.notify_one();
   stop_preparation();
   work_wakeup_();
   wakeup_();
@@ -4549,6 +4692,7 @@ int GenerationService::fail_engine(const std::string& what) {
     ++interrupted;
   }
   lock.unlock();
+  admission_cv_.notify_one();
   stop_preparation();
   work_wakeup_();
   wakeup_();

@@ -10,8 +10,10 @@ Adjacent spans share a timestamp marker; one extra kernel per boundary adds
 diagnostic overhead. Graph setup, draft generation and head/sampling are out
 of scope. Only the paged target decode/verification graph is instrumented.
 
-Whole-expert load bins require --expert-bytes matching the deployed store.
-Partial loads fail rather than being rounded. Optional windows JSON contains
+Fixed-width stores require --expert-bytes matching the deployed store.
+Partial loads fail rather than being rounded. Prepared EXL3 stores use
+--exl3, since the count field records complete experts and their sizes can
+differ. Optional windows JSON contains
 {name, start_ns, end_ns}, tested against the pass-end Unix timestamp.
 """
 import argparse
@@ -24,12 +26,17 @@ import struct
 def summarize(records, expert_bytes):
     groups = {'0': [], '1': [], '2+': []}
     loads = {k: [] for k in groups}
-    for _, _, _, start, end, file_bytes, _, _ in records:
+    for _, _, _, start, end, file_bytes, completed, _ in records:
         if end < start:
             raise ValueError('GPU timestamps run backwards')
-        n, remainder = divmod(file_bytes, expert_bytes)
-        if remainder:
-            raise ValueError('partial expert read: whole-expert bins are invalid')
+        if expert_bytes is None:
+            if bool(file_bytes) != bool(completed):
+                raise ValueError('EXL3 expert count disagrees with demanded bytes')
+            n = completed
+        else:
+            n, remainder = divmod(file_bytes, expert_bytes)
+            if remainder:
+                raise ValueError('partial expert read: whole-expert bins are invalid')
         key = str(n) if n < 2 else '2+'
         groups[key].append((end-start)/1e6)
         loads[key].append(n)
@@ -53,10 +60,13 @@ def summarize(records, expert_bytes):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('trace', type=Path)
-    p.add_argument('--expert-bytes', type=int, required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--expert-bytes', type=int)
+    mode.add_argument('--exl3', dest='expert_bytes', action='store_const', const=None,
+                      help='use the completed whole-expert count in prepared EXL3 traces')
     p.add_argument('--windows', type=Path)
     args = p.parse_args()
-    if args.expert_bytes <= 0:
+    if args.expert_bytes is not None and args.expert_bytes <= 0:
         p.error('--expert-bytes must be positive')
     records = list(struct.iter_unpack('<8Q', args.trace.read_bytes()))
     windows = json.loads(args.windows.read_text()) if args.windows else [

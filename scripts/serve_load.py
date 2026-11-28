@@ -221,9 +221,16 @@ def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0,
 
 
 def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update=None):
+    if isinstance(prompt, str):
+        messages = [{"role": "user", "content": prompt}]
+        prompt_bytes = prompt.encode()
+    else:
+        messages = prompt
+        prompt_bytes = json.dumps(messages, ensure_ascii=False, sort_keys=True,
+                                  separators=(",", ":")).encode()
     body = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": True,
@@ -259,7 +266,7 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
         conn.close()
     out["t0"] = t0
     out["end"] = time.perf_counter()
-    out["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
+    out["prompt_sha256"] = hashlib.sha256(prompt_bytes).hexdigest()
 
 
 def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, temperature=0, label="", reports=None):

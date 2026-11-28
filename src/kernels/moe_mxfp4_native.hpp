@@ -22,7 +22,10 @@ void launch_moe_mxfp4_packed_gate_up(const uint8_t* a, const uint8_t* as, const 
 void launch_moe_mxfp4_native_bf16(const uint8_t*, const uint8_t*, const MoeSegment*, int, int,
                                   const MoeExpertView*, int, uint16_t*, size_t, int, int,
                                   cudaStream_t, const int32_t* = nullptr);
+// Optional writable tile-list scratch serves skewed 128-row down waves.
+// A positive capacity must bound the live tiles and fit the supplied buffer.
 void launch_moe_mxfp4_native_f32(const uint8_t*, const uint8_t*, const MoeSegment*, int, int,
                                  const MoeExpertView*, int, float*, size_t, int, int, cudaStream_t,
-                                 const int32_t* = nullptr);
+                                 const int32_t* = nullptr, MoeTile* tiles = nullptr,
+                                 int32_t* tile_count = nullptr, int capacity = 0);
 }  // namespace dgpp

@@ -47,6 +47,217 @@ only): 192,495 tensors matched with their dtypes and shapes, nothing
 unexpected, and exactly the four Engram table tensors missing — the ones
 the base release supplies.
 
+## Request-based expert residency on prepared TP2 shards
+
+In each rank’s `dgpp_exl3_resident.json`, the existing `resident` list seeds the
+cache and sets each layer’s slot count. Set the optional `request_window_seconds`
+to a positive integer on both ranks to enable online replacement. For example,
+`300` counts requests seen in the past five minutes. An omitted or zero window
+selects the fixed placement.
+
+Each target layer counts distinct requests that selected an expert during the
+window. More rows or verification passes from the same request refresh its last
+use. A demanded expert can replace an idle resident with a lower count. Ties
+preserve placement, and all experts in the current batch retain their slots
+until execution finishes. Promotions reuse the layer’s existing device storage.
+Each layer keeps its original capacity. The policy follows the router’s exact
+choices and applies only to target routed experts. The prefill and decode
+staging summaries report cold expert calls,
+file bytes staged (including filesystem-cache hits) and promotions.
+
+### Cold expert transfers during decode
+
+In the mapped transfer path, the serving thread prepares the selected file ranges and a GPU
+kernel copies the packed projections directly into execution or resident
+storage. Adjacent ranges sharing an OS page are locked and registered together.
+The stream finishes reading before the host releases those pages.
+The CPU also handles routing decisions, page faults and source
+registration during decode. The staging counters report GPU bytes separately.
+
+On November 24 a warm 8.44 MiB transfer took about 550 µs by CPU and
+90–96 µs for the GPU kernel. That suggests roughly 55 ms per GiB available
+before page faults, registration, synchronization and SSD reads. Merely
+populating the source PTEs produced multi-second TP stalls at C8. Holding the
+pages through copy completion removed those stalls in the repeated probe.
+Both ranks copied all 5,615,861,760 decode staging bytes with the GPU across
+the final loopback workload, including warmup and a two-turn tool call.
+Those tests averaged 27 MiB of staged weights per 40-layer target pass;
+the earlier live trace averaged about 1 GiB.
+
+The targeted TP2 comparison used the 91.99 GiB seed placement on both
+builds. The candidate also enabled the five-minute request window. Greedy
+outputs matched for the 18 measured requests. At C1 the two 128-token
+probes went from 48.8 and 42.6 to 45.6 and 42.8 engine decode tok/s. At C8
+they went from 96.7 and 109.6 to 85.2 and 109.1 tok/s. Cold prefill took
+2.03–2.04 s at C1 and 14.57–14.99 s at C8 across the two deployments. The
+first measured C8 batch also read 2.50 GiB from the local disk on rank zero,
+up from 1.18 GiB. These runs establish transfer offload and exact output on
+the tested requests. They do not isolate residency policy from transfer cost
+or establish a throughput gain on long-context agent traffic.
+
+Both binaries came from working trees based on `f56957550a87`. Binary SHA-256
+was `3fc122ceb8d1bf8759ecb9ca9e8ae8bcc5bdd6219c89bf1d3bfcb003b12e07f1`
+for the fixed-placement CPU control and
+`d2f9af01535e3cc18970baf9e076807e058ac2ec8ffd46934802993817b2d40a` for
+the deployed build. Both ranks had zero process swap on the tested builds.
+
+### Direct expert reads during prefill on two Sparks
+
+With `DGPP_EXL3_DIRECT_PREFILL=1`, eight file workers per rank use
+`O_DIRECT` to read the gate, up and down trellises of each demanded cold
+expert from the prepared TP2 shards. The destination is the expert’s
+existing GPU-visible scratch slot. The packer aligns the file header and
+the prepared trellises support 4 KiB direct reads. The mapped prefill path
+remains available with the switch off.
+
+The GPU runs resident experts and the shared expert while the workers read.
+Once a group of cold experts has all three projections available, the GPU
+uses their staging slots directly. The row gather runs once per layer.
+Each wave writes its original segment rows, and the ordered reduction runs
+after the waves. A promoted expert moves from staging into its resident
+slot after its current use. The prefill switch controls only prefill.
+
+On November 25, the main thread on each rank spent 59–60% of a sampled
+live prefill waiting for file pages. The predicted saving was up to that
+share of the sampled interval if resident work covered the reads. A
+targeted loopback comparison used four concurrent code-review prompts
+of 29,056, 30,174, 31,012 and 50,484 tokens, prefix reuse disabled and
+96 output tokens per request. Each build served two identical cohorts.
+
+| C4 measurement | Mapped, runs 1 / 2 | Direct with ready groups, runs 1 / 2 |
+|---|---:|---:|
+| Cold prefill, engine seconds | 210.85 / 198.89 | 94.50 / 91.58 |
+| Decode during engine steps, aggregate tok/s | 33.1 / 46.4 | 35.2 / 51.0 |
+| Service wall time through all four completions, seconds | 222.38 / 207.12 | 105.35 / 99.08 |
+
+All eight generated messages matched across builds. Both builds completed
+the two-turn file-list tool check. Each rank had zero process swap and the
+two ranks recorded identical operation streams within each boot. Both
+binaries used working trees based on `f56957550a87`. SHA-256 was
+`ca29fa3b4c9cdb82e790660c44281021a1b6be5da2b9ae3e3d7b713bddda44d9`
+for the control and
+`5480b11c7a61c7bb1a09981e4c0a8a576686d055e6a93ec95e7a64775afdd0cf`
+for direct prefill.
+
+Pooling the repeats gives 687 versus 1,513 computed prompt tokens/s.
+During sampled prefill-only intervals of the second run, the control
+incurred approximately 7,755 and 5,663 process major faults/s on ranks
+zero and one. Both measured zero major faults/s with direct reads.
+The candidate's decode kernel and mapped decode read path were unchanged.
+Across the two candidate cohorts and the tool check, each rank staged
+4,246 cold expert uses among 165,064 per-layer distinct expert selections
+during decode. The GPU copied all 31.02 GiB staged per rank. This counter
+includes file pages already present in memory. The decode path still
+synchronizes to inspect route IDs and waits for mapped-page registration
+and copy completion before launching the grouped expert computation.
+
+These timings cover contexts through 50,484 tokens. The earlier live
+requests ranged from 139,931 to 419,411 tokens.
+
+### Graph replay and direct expert reads during TP2 decode
+
+For the prepared TP2 shards, `DGPP_EXL3_PAGED_DECODE=1` enables target
+graph replay within the eager scheduler. Keep `engine.decode_graph`
+false. Set `DGPP_EXL3_DIRECT_PREFILL=1` to use the same rank-local
+direct-read workers for prefill. Each worker reads a distinct expert's
+three packed projections into its assigned GPU-visible slot.
+
+After routing, the GPU tests the six original IDs per verification row
+against the layer's residency mask. On a hit it continues directly to
+expert execution. On a miss it publishes the IDs immediately. The host
+starts the reads while the GPU executes the shared and resident experts.
+As reads finish, the service stream executes ready groups using the
+same sorted slots and equal-expert runs. It releases the graph for one
+reduction in the original order. Gates, rotations, trellis arithmetic,
+router weights and DSpark acceptance retain their EXL3 implementations.
+
+The request-window policy sees the same route multiplicities and request
+identities. The CPU accounts for completed layers while the graph advances.
+Promotions from prefill or decode invalidate the affected layer's device
+views and residency mask before its next target replay. Each rank logs
+graph passes, wholly resident passes, layers that missed, and expert
+triples and bytes read. An expert triple comprises three file extents.
+
+The target graph uses the aggregate packed width, up to 96 rows at C16.
+A prepared rank with all experts resident participates in the same TP
+graph as a paging peer. Both ranks check their graph settings before
+serving. A new shape can reuse a retired graph's TP slots. The eager
+fallback also reads cold triples directly when the prepared extents are
+available. The fallback still waits for the selected reads before running
+the expert chain.
+
+With `DGPP_DSV41_PAGED_DRAFT_GRAPH=1`, resident DSpark stages can replay
+their first proposal block from the live token, position and slot arrays.
+The EXL3 batched graph keys on the number of requests and their padded
+accepted width. Static expert views are uploaded once per draft stage.
+`DGPP_EXL3_BATCH_DRAFT_GRAPH=0` selects eager batched drafts for comparison.
+To check a deployment, look for the request and row counts on each rank's
+captured target and draft graphs. The local expert read totals can differ
+between ranks when their placement differs.
+
+The comparison predicted that removing the mapped copy alone would save
+about 2 ms per target pass over the mixed workload. This estimate uses
+the earlier 90–96 µs warm copy and roughly 23 cold expert triples per
+pass. The graph also removes the per-layer route readback from resident
+execution and overlaps demanded reads with GPU work on missed layers.
+The November 25 graph-off and graph-on controls on the same build
+(`9bce0c1cf096`, 430 target passes in the graph-on run) staged 80.066
+and 80.051 decimal GB per rank. Both selected 10,011 cold triples. The
+graph run executed 11,823 of 17,200 target layer calls with resident
+weights throughout and issued direct reads on the other 5,377.
+
+The final TP2 comparison used the same working-tree binary based on
+`f56957550a87`, SHA-256
+`2cdf1205bd5066768ae73c5d2e04abd985744a60355c6925e179f2c947fd2768`.
+Both configurations used direct prefill, request-window residency and
+the same 16 slots, prefix settings, DSpark depth and lookup allowance.
+The selected configuration enabled paged EXL3 decode, batched draft
+graphs and exact compact batched winners (`DGPP_DSV41_GPU_CANDIDATES=3`).
+Each reported warm value is the arithmetic mean of two repeated cohorts
+after the first exposure. All probes disabled prefix reuse. Rates count
+generated tokens after the first token and charge only engine decode time.
+
+| Concurrent requests | Mapped decode, tok/s | Selected decode, tok/s | Gain |
+|---:|---:|---:|---:|
+| 1 | 44.0 | 48.6 | 10% |
+| 4 | 62.0 | 78.2 | 26% |
+| 8 | 106.0 | 149.3 | 41% |
+| 16 | 129.9 | 195.6 | 51% |
+
+C1 and C4 used repository excerpts and 160 output tokens per request.
+C8 and C16 used short coding prompts and 96 output tokens per request.
+The first C8 cohort measured 65.0 and 125.3 tok/s and the first C16 cohort
+99.1 and 182.5 tok/s. As requests finished, the engine averaged 6.08 and
+11.69 live decode rows per step respectively. Both ranks captured the full
+96-row, 16-request target and the 16-request neural draft. Across the
+complete selected workload the bounded caches recycled three target and
+97 draft variants.
+
+A separate long C4 cohort computed 140,726 prompt tokens in 94.26 and
+94.20 seconds. Decode took 14.83 and 8.56 seconds for the same 380
+post-prefill tokens in 42 passes. Two earlier mapped control boots on these
+prompts spent 10.58 and 10.86 seconds in decode. All 91 fixed-length
+completions in the final comparison matched byte for byte. Both ranks had
+zero process swap and matching operation streams within each deployment.
+
+| Tool service wall time through the final answer | Mapped decode | Selected decode |
+|---|---:|---:|
+| One two-turn directory lookup | 3.65 s | 2.80 s |
+| Four concurrent two-turn lookups over 3.3k–4.6k-token contexts | 24.16 s | 23.91 s |
+
+All four concurrent calls used the correct directory and returned the
+correct CSV filename. Recomputing both prompts took 21.71 of the 24.16
+seconds on the control and 22.07 of the 23.91 seconds on the selected
+configuration. The two short decode phases ran at 91 and 63 aggregate
+tok/s on the control and 124 and 83 tok/s on the selected configuration.
+
+The target graph and direct reads produced most of the measured gain.
+On the intermediate build `b1a74c6d8284`, enabling exact compact
+batched winners added about 1% on each warm C4 repeat with identical
+outputs. The separate increment from capturing the batched draft was
+within the observed variation. The largest individual prompt tested
+here was 50,484 tokens.
+
 ## The numerics
 
 A product with an EXL3 matrix is `svh ∘ H_N (H_K (x ∘ suh) · W_inner)`
@@ -102,6 +313,41 @@ task-level evaluations (`scripts/serve_eval.py`) it is indistinguishable
 from the release — the campaign below reads HumanEval 159/164, GSM8K
 293/300 (294 in the morning's six-slot run), schema extraction 100/100
 against the release's 157 / 295 / 100.
+
+### Rank-local SSD experts on two Sparks
+
+A TP2 rank owns 110.74 GiB of routed target trellis codes. To put a
+bounded part of that payload in device allocations, prepare a snapshot on
+each rank's local SSD. Pass the same source revision and demand trace to
+both runs. Set `RANK` to 0 on the head and 1 on the peer.
+
+```sh
+python3 scripts/pack_exl3_tp2.py "$SOURCE" "$LOCAL_SNAPSHOT" "$RANK" \
+    --routes "$DEMAND_TRACE" --resident-gib 89
+```
+
+The budget covers the codes of the selected target experts. Scales,
+dense weights, draft weights, KV and runtime memory have separate
+allocations. Placement ranks experts by layer-call touches per byte in
+the trace. The snapshot records each expert's original bit width and
+contains only the rank's intermediate slice in the projection kernel's
+tile order.
+
+With mapped TP2 decode transfers, the loader keeps the remaining target codes
+mapped from the local SSD. A layer containing cold experts collects its
+router IDs, then copies each distinct cold expert selected by the batch
+once into a reusable pinned buffer. The expert kernels read it directly
+on GB10. A fully resident layer skips that synchronization and copy.
+The buffer is sized for the widest layer's cold trellises. Linux can
+retain recently read expert pages in the filesystem cache. A staged
+expert therefore does not necessarily cause a physical disk read.
+
+Set `engine.decode_graph` to false for this path. GPU demand faults from
+the file mappings caused collective timeouts in two-rank serving. Register the local
+snapshot under the model ID on each rank and set `engine.engram_source`
+to the local Engram provider. Its checkpoint configuration determines
+the table format. Leave `engine.expert_streaming` unset for this layout.
+If the placement file is absent, every target expert uses the cold tier.
 
 ## Measured (2026-10-24, four nodes): the campaign of record
 

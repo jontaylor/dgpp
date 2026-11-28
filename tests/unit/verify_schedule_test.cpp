@@ -22,6 +22,59 @@ void require(bool c, const char* w) {
 float logit(double p) { return static_cast<float>(std::log(p / (1.0 - p))); }
 }  // namespace
 
+DGPP_TEST(verify_schedule_rejected_first_position_bounds_all_future_positions) {
+  constexpr float value = 0.30f;
+  const float confidence[]{logit(0.25), logit(0.9999), logit(0.9999)};
+  for (int positions : {1, 2, 3})
+    require(dgpp::scheduled_verify_depth(confidence, positions, 1.0f, value) == 0,
+            "later confidence cannot offset already insufficient prefix survival");
+}
+
+DGPP_TEST(verify_schedule_forced_second_position_bounds_the_optional_chain) {
+  constexpr float value = 0.30f;
+  const float levels[]{-INFINITY, -2.0f, 0.0f, 0.5f, 2.0f, INFINITY,
+                       std::numeric_limits<float>::quiet_NaN()};
+  int stopped = 0, continued = 0;
+  for (float first : levels) for (float second : levels) {
+    float confidence[]{first, second, 0.0f};
+    const bool stop = dgpp::scheduled_verify_depth(confidence, 2, 1.0f, value) < 2;
+    for (float third : levels) {
+      confidence[2] = third;
+      const bool later_kept = dgpp::scheduled_verify_depth(confidence, 3, 1.0f, value) == 3;
+      require(!stop || !later_kept, "the forced prefix cannot prune a qualifying third position");
+      if (stop) ++stopped;
+      if (later_kept) ++continued;
+    }
+  }
+  require(stopped > 0 && continued > 0, "cover both outcomes");
+}
+
+DGPP_TEST(verify_schedule_score_gate_keeps_every_accepted_position) {
+  constexpr float value = 0.30f;
+  const float inf = std::numeric_limits<float>::infinity();
+  const float levels[] = {-inf, -1.f, 0.f, 1.f, 3.f, inf, std::numeric_limits<float>::quiet_NaN()};
+  int skipped = 0, retained = 0;
+  for (int pattern = 0; pattern < 2401; ++pattern) {
+    float logits[5]{};
+    int digits = pattern;
+    for (int i = 0; i < 4; ++i) { logits[i] = levels[digits % 7]; digits /= 7; }
+    for (int c = 1; c < 5; ++c) {
+      const float bound = dgpp::conservative_rejected_logit(logits, c, value);
+      const float saved = logits[c];
+      for (float next : {-inf, -2.f, 0.f, 2.f, inf, bound,
+                         std::nextafter(bound, -inf), std::nextafter(bound, inf)}) {
+        logits[c] = next;
+        const bool skip = next <= bound;
+        require(!skip || dgpp::scheduled_verify_depth(logits, c+1, 1.0f, value) < c+1,
+                "the gate cannot reject a position the host retained");
+        skip ? ++skipped : ++retained;
+      }
+      logits[c] = saved;
+    }
+  }
+  require(skipped > 0 && retained > 0, "cover rejected and retained groups");
+}
+
 DGPP_TEST(verify_schedule_hot_stream_verifies_whole_block) {
   // Every position ~99% likely, lambda at the plain-decode reservation rate
   // (profiled curve: base ~20 ms, ~9 ms/row): the whole block clears.
@@ -29,6 +82,37 @@ DGPP_TEST(verify_schedule_hot_stream_verifies_whole_block) {
   const float lam = dgpp::verify_reservation_lambda(20.0f, 9.0f);
   require(dgpp::scheduled_verify_depth(c.data(), 5, 9.0f, lam) == 5,
           "hot draft verifies all five");
+}
+
+DGPP_TEST(confidence_rate_can_finish_a_prefix_without_changing_the_winning_width) {
+  const float levels[] = {-40.f, -1.f, 0.f, 1.f, 40.f};
+  int early = 0, full = 0;
+  for (int pattern = 0; pattern < 3125; ++pattern) {
+    float row[5];
+    int digits = pattern;
+    for (auto& logit : row) {
+      logit = levels[digits % 5];
+      digits /= 5;
+    }
+    double emitted = 1, probability = 1, best_rate = 0;
+    int winner = 3;
+    for (int i = 0; i < 5; ++i) {
+      probability /= 1 + std::exp(-double(row[i]));
+      emitted += probability;
+      if (i < 2) continue;
+      const double rate = emitted / (1 + .105 * (i - 2));
+      if (rate > best_rate) { winner = i + 1; best_rate = rate; }
+    }
+    for (int seen = 3; seen <= 5; ++seen) {
+      int depth = dgpp::confidence_rate_depth(row, seen, 5, .105);
+      if (depth == 0 && seen < 5) continue;
+      require(depth == winner, "early decision preserves exhaustive width");
+      if (seen < 5) ++early;
+      else ++full;
+      break;
+    }
+  }
+  require(early > 0 && full > 0, "both abbreviated and complete proposals covered");
 }
 
 DGPP_TEST(verify_schedule_cold_stream_verifies_nothing) {

@@ -1,12 +1,15 @@
 #include "kernels/csa2.hpp"
+#include "kernels/dsa.hpp"
 #include "kernels/mxfp8_quant.cuh"
 #include "kernels/pdl.cuh"
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -53,12 +56,15 @@ __device__ __forceinline__ float block_sum_256(float v, float* red /*[8]*/) {
 // weight is applied in fp32 after the fp32 normalization (two fp32
 // products, the reference's `x * rsqrt(var + eps)` then `weight * x`),
 // one bf16 rounding at the end.
+template <bool Grouped>
 __global__ void rmsnorm_kernel(const uint16_t* x, int64_t x_stride, const uint16_t* w,
-                               uint16_t* y, int64_t y_stride, int dim, float eps) {
+                               uint16_t* y, int64_t y_stride, int dim, float eps,
+                               int group_rows, int kept_rows) {
   dgpp_pdl_wait();
   __shared__ float red[8];
-  const int64_t r = blockIdx.x;
-  const uint16_t* xr = x + r * x_stride;
+  const int r = static_cast<int>(blockIdx.x);
+  const int64_t src_row = Grouped ? int64_t(r / kept_rows) * group_rows + r % kept_rows : r;
+  const uint16_t* xr = x + src_row * x_stride;
   uint16_t* yr = y + r * y_stride;
   float ss = 0.0f;
   for (int i = threadIdx.x; i < dim; i += blockDim.x) {
@@ -404,7 +410,9 @@ __global__ void compress_decode_update_kernel(const float* kv, const float* scor
 // with contraction-proof arithmetic, relu, the folded weight, the entry's
 // scale, the warp sum — dsa_select_decode's DecodeKeyFn arithmetic. q8:
 // smem [16 chunks][32 heads] uint2 (8 e4m3 each); krow: smem [32] u32
-// (the entry's 128 codes, lane l loads word l).
+// (the entry's 128 codes, lane l loads word l). A finite E4M3 product
+// has at most eight significant bits, with magnitude from 2^-18 to 448^2
+// when nonzero. It is exact in FP32, so FMA preserves the ordered sum.
 __device__ __forceinline__ float entry_logit(const uint2* q8, const uint32_t* krow, const float* w,
                                              float ks) {
   const int lane = threadIdx.x & 31;
@@ -420,13 +428,42 @@ __device__ __forceinline__ float entry_logit(const uint2* q8, const uint32_t* kr
     for (int j = 0; j < 4; ++j) {
       const float2 a = e4m3x2_to_float2(qq[j]);
       const float2 b = e4m3x2_to_float2(kk[j]);
-      partial = __fadd_rn(partial, __fmul_rn(a.x, b.x));
-      partial = __fadd_rn(partial, __fmul_rn(a.y, b.y));
+      partial = __fmaf_rn(a.x, b.x, partial);
+      partial = __fmaf_rn(a.y, b.y, partial);
     }
   }
   partial = fmaxf(partial, 0.0f);
   const float contrib = __fmul_rn(__fmul_rn(w[lane], ks), partial);
   return warp_sum(contrib);
+}
+// A warp scores the four keys it staged together. Its query is common
+// to the four independent accumulators; each sum retains its K order.
+__device__ __forceinline__ void four_entry_logits(const uint2* q, const uint32_t* staged,
+                                                  const float* weights, const float (&scales)[4],
+                                                  float (&scores)[4]) {
+  const int lane = threadIdx.x & 31;
+  const auto* keys = reinterpret_cast<const uint2*>(staged);
+  float sums[4]{};
+#pragma unroll 4
+  for (int chunk = 0; chunk < 16; ++chunk) {
+    const uint2 query = q[chunk * 32 + lane];
+    uint2 codes[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) codes[u] = keys[u * 16 + chunk];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 a = e4m3x2_to_float2(reinterpret_cast<const uint16_t*>(&query)[j]);
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const float2 b = e4m3x2_to_float2(reinterpret_cast<const uint16_t*>(&codes[u])[j]);
+        sums[u] = __fmaf_rn(a.x, b.x, sums[u]);
+        sums[u] = __fmaf_rn(a.y, b.y, sums[u]);
+      }
+    }
+  }
+#pragma unroll
+  for (int u = 0; u < 4; ++u)
+    scores[u] = warp_sum(__fmul_rn(__fmul_rn(weights[lane], scales[u]), fmaxf(sums[u], 0.0f)));
 }
 // Stages a row's q (32 heads x 128 e4m3) chunk-major into smem and its
 // folded weights.
@@ -454,7 +491,6 @@ constexpr int kCandTile = 2 * kSelectTile;  // prefill top-2048 block selection
 // list order, then the newest partial block's [nb * bs, visible).
 __device__ __forceinline__ int64_t pool_entry(const int32_t* cand, int n_blocks, int block_size, int64_t visible,
                                               int64_t i) {
-  dgpp_pdl_wait();
   const int64_t listed = int64_t(n_blocks) * block_size;
   if (i < listed) {
     const int32_t b = cand[i / block_size];
@@ -575,12 +611,12 @@ __device__ inline void csa_select_radix(const uint64_t* keys, int64_t visible, i
 // Independent scoring stripes fill the existing decode key workspace.
 // Four index rows are fetched before their dots, preserving entry_logit's
 // per-head arithmetic while hiding the dependent table/key/scale loads.
-template <bool Candidates>
+template <bool Candidates, bool Reuse = false>
 __global__ void csa_decode_scores_kernel(
     const uint8_t* q_fp8, const float* w_folded, const int32_t* req_ids, const int64_t* pos_sel,
     const int32_t* block_tables, int blocks_per_request, const uint8_t* index_k,
     const float* index_scale, int entries_per_block, const int32_t* cand, int cand_stride,
-    const int32_t* cand_counts, int block_size, int select_k, uint64_t* keys, int64_t keys_stride) {
+    const int32_t* cand_counts, int block_size, int select_k, uint64_t* keys, int64_t keys_stride, Csa2SourceScores source_scores) {
   dgpp_pdl_wait();
   __shared__ uint2 q8[16 * 32];
   __shared__ float w[32];
@@ -596,19 +632,37 @@ __global__ void csa_decode_scores_kernel(
   if (n <= select_k) return;
   const int32_t* table = block_tables + int64_t(req_ids[r]) * blocks_per_request;
   const int32_t* list = cand ? cand + int64_t(r) * cand_stride : nullptr;
+  if constexpr (Reuse && !Candidates) {
+    // A short row bypassed candidate scoring. Its ordinary listed dot below
+    // still applies, including when another row in this graph used the memo.
+    if (visible <= source_scores.stride && n_blocks < visible / block_size) {
+      for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+           i += int64_t(gridDim.x) * blockDim.x) {
+        const int64_t id = pool_entry(list, n_blocks, block_size, visible, i);
+        const bool mapped = id >= 0 && id < visible && table[id / entries_per_block] >= 0;
+        keys[int64_t(r) * keys_stride + i] =
+            mapped ? make_key(source_scores.data[int64_t(r) * source_scores.stride + id], id)
+                   : kCsa2KeyMax;
+      }
+      return;
+    }
+  }
   stage_query(q_fp8 + int64_t(r) * 32 * kCsa2IndexDim, w_folded + int64_t(r) * 32, q8, w);
   __syncthreads();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   uint32_t* staged = krows + warp * 4 * 32;
-  const int64_t stripe = (n + gridDim.x - 1) / gridDim.x;
-  const int64_t lo = min(n, int64_t(blockIdx.x) * stripe), hi = min(n, lo + stripe);
+  // The newest partial block has entries for the final selector but no maximum.
+  const bool save = Reuse && Candidates && visible <= source_scores.stride;
+  const int64_t groups = n + (save && visible % block_size != 0);
+  const int64_t stripe = (groups + gridDim.x - 1) / gridDim.x;
+  const int64_t lo = min(groups, int64_t(blockIdx.x) * stripe), hi = min(groups, lo + stripe);
   const int64_t sub = (hi - lo + 7) / 8;
   const int64_t wlo = min(hi, lo + warp * sub), whi = min(hi, wlo + sub);
   if constexpr (Candidates) {
     const int64_t pinned = visible % block_size == 0 ? n - 1 : -1;
     for (int64_t b = wlo; b < whi; ++b) {
       float best = -INFINITY;
-      if (b == pinned) {
+      if (!save && b == pinned) {
         best = INFINITY;
       } else {
         for (int j = 0; j < block_size; j += 4) {
@@ -617,7 +671,7 @@ __global__ void csa_decode_scores_kernel(
           float scales[4];
 #pragma unroll
           for (int u = 0; u < 4; ++u)
-            slots[u] = j + u < block_size
+            slots[u] = j + u < block_size && (!Reuse || b * block_size + j + u < visible)
                            ? entry_slot(table, entries_per_block, b * block_size + j + u)
                            : -1;
 #pragma unroll
@@ -633,11 +687,18 @@ __global__ void csa_decode_scores_kernel(
           __syncwarp();
 #pragma unroll
           for (int u = 0; u < 4; ++u)
-            if (slots[u] >= 0) best = fmaxf(best, entry_logit(q8, staged + u * 32, w, scales[u]));
+            if (slots[u] >= 0) {
+              const float score = entry_logit(q8, staged + u * 32, w, scales[u]);
+              best = fmaxf(best, score);
+              if constexpr (Reuse)
+                if (save && lane == 0)
+                  source_scores.data[int64_t(r) * source_scores.stride + b * block_size + j + u] = score;
+            }
           __syncwarp();
         }
       }
-      if (lane == 0) keys[int64_t(r) * keys_stride + b] = make_key(best, b);
+      if (lane == 0 && (!Reuse || b < n))
+        keys[int64_t(r) * keys_stride + b] = make_key(b == pinned ? INFINITY : best, b);
     }
   } else {
     for (int64_t i = wlo; i < whi; i += 4) {
@@ -661,17 +722,205 @@ __global__ void csa_decode_scores_kernel(
 #pragma unroll
       for (int u = 0; u < 4; ++u) staged[u * 32 + lane] = words[u];
       __syncwarp();
+      float scores[4];
+      four_entry_logits(q8, staged, w, scales, scores);
 #pragma unroll
       for (int u = 0; u < 4; ++u) {
         if (i + u >= whi) break;
         const uint64_t key = slots[u] >= 0
-                                 ? make_key(entry_logit(q8, staged + u * 32, w, scales[u]), ids[u])
+                                 ? make_key(scores[u], ids[u])
                                  : kCsa2KeyMax;
         if (lane == 0) keys[int64_t(r) * keys_stride + i + u] = key;
       }
       __syncwarp();
     }
   }
+}
+
+// The two queries use the same physical key. Widen its FP8 bytes once and
+// keep independent sums in the same order as entry_logit.
+__device__ __forceinline__ float2 paired_entry_logit(const uint2 (&q)[2][512],
+    const uint32_t* key, const float (&weight)[2][32], float scale) {
+  const int lane = threadIdx.x & 31;
+  const auto* k = reinterpret_cast<const uint2*>(key);
+  float sums[2]{};
+#pragma unroll 8
+  for (int p = 0; p < 16; ++p) {
+    const uint2 kv = k[p];
+    const uint2 qa = q[0][p * 32 + lane], qb = q[1][p * 32 + lane];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 b = e4m3x2_to_float2(reinterpret_cast<const uint16_t*>(&kv)[j]);
+      const float2 a = e4m3x2_to_float2(reinterpret_cast<const uint16_t*>(&qa)[j]);
+      const float2 c = e4m3x2_to_float2(reinterpret_cast<const uint16_t*>(&qb)[j]);
+      sums[0] = __fmaf_rn(a.x, b.x, sums[0]);
+      sums[0] = __fmaf_rn(a.y, b.y, sums[0]);
+      sums[1] = __fmaf_rn(c.x, b.x, sums[1]);
+      sums[1] = __fmaf_rn(c.y, b.y, sums[1]);
+    }
+  }
+  return make_float2(warp_sum(__fmul_rn(__fmul_rn(weight[0][lane], scale), fmaxf(sums[0], 0.f))),
+                     warp_sum(__fmul_rn(__fmul_rn(weight[1][lane], scale), fmaxf(sums[1], 0.f))));
+}
+
+struct PairedScoreTile {
+  uint2 q[2][512];
+  float w[2][32];
+  uint32_t staged[8][2][4][32];
+};
+
+template <bool Candidates, bool Save>
+__device__ __forceinline__ void score_query_pair(PairedScoreTile& tile, const uint8_t* q_fp8, const float* w_folded,
+    const int32_t* req_ids, const int64_t* pos_sel, const int32_t* block_tables, int blocks_per_request,
+    const uint8_t* index_k, const float* index_scale, int entries_per_block, const int32_t* cand,
+    int cand_stride, const int32_t* cand_counts, int block_size, int select_k, uint64_t* keys, int64_t keys_stride,
+    Csa2SourceScores source_scores) {
+  const int row = 2 * blockIdx.y, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  auto& q = tile.q;
+  auto& w = tile.w;
+  auto& staged = tile.staged;
+  int64_t visible[2], count[2];
+  bool save[2];
+  int blocks[2];
+  const int32_t* table[2];
+  const int32_t* list[2];
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    const int i = row + r;
+    visible[r] = pos_sel[i] + 1;
+    save[r] = Save && visible[r] <= source_scores.stride;
+    table[r] = visible[r] > 0 ? block_tables + int64_t(req_ids[i]) * blocks_per_request : nullptr;
+    list[r] = cand ? cand + int64_t(i) * cand_stride : nullptr;
+    blocks[r] = cand ? cand_counts[i] : 0;
+    count[r] = Candidates ? visible[r] / block_size :
+        (cand ? pool_size(blocks[r], block_size, visible[r]) : visible[r]);
+    if (visible[r] <= 0 || count[r] <= select_k) count[r] = 0;
+    stage_query(q_fp8 + int64_t(i) * 32 * kCsa2IndexDim, w_folded + int64_t(i) * 32, q[r], w[r]);
+  }
+  __syncthreads();
+  const int64_t n = max(count[0] + (save[0] && count[0] && visible[0] % block_size),
+                        count[1] + (save[1] && count[1] && visible[1] % block_size));
+  const int64_t group_width = Candidates ? 1 : 4;
+  for (int64_t group = (int64_t(blockIdx.x) * 8 + warp) * group_width;
+       group < n; group += int64_t(gridDim.x) * 8 * group_width) {
+    bool pinned[2]{};
+    float best[2]{-INFINITY, -INFINITY};
+    if constexpr (Candidates) {
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        pinned[r] = visible[r] % block_size == 0 && group == count[r] - 1;
+        if (pinned[r]) best[r] = INFINITY;
+      }
+    }
+    const int width = Candidates ? block_size : 4;
+    for (int j = 0; j < width; j += 4) {
+      int64_t id[2][4], slot[2][4];
+      float scales[2][4];
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int64_t i = group + u;
+          if constexpr (Candidates) {
+            const bool scan = save[r] ? (count[r] && group <= count[r]) : (group < count[r] && !pinned[r]);
+            id[r][u] = scan && j + u < width
+                ? group * block_size + j + u : -1;
+          } else {
+            id[r][u] = i >= count[r] ? -1 : list[r] ?
+                pool_entry(list[r], blocks[r], block_size, visible[r], i) : i;
+          }
+          slot[r][u] = id[r][u] >= 0 && id[r][u] < visible[r] ?
+              entry_slot(table[r], entries_per_block, id[r][u]) : -1;
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int64_t s = slot[r][u];
+          if (s < 0 || (r && s == slot[0][u])) continue;
+          staged[warp][r][u][lane] = reinterpret_cast<const uint32_t*>(index_k + s * kCsa2IndexDim)[lane];
+          scales[r][u] = index_scale[s];
+        }
+      }
+      __syncwarp();
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        float scores[2]{-INFINITY, -INFINITY};
+        if (slot[0][u] >= 0 && slot[0][u] == slot[1][u]) {
+          const float2 pair = paired_entry_logit(q, staged[warp][0][u], w, scales[0][u]);
+          scores[0] = pair.x;
+          scores[1] = pair.y;
+        } else {
+#pragma unroll
+          for (int r = 0; r < 2; ++r)
+            if (slot[r][u] >= 0) scores[r] = entry_logit(q[r], staged[warp][r][u], w[r], scales[r][u]);
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          if constexpr (Save)
+            if (save[r] && lane == 0 && slot[r][u] >= 0)
+              source_scores.data[int64_t(row + r) * source_scores.stride + id[r][u]] = scores[r];
+          if constexpr (Candidates) best[r] = fmaxf(best[r], scores[r]);
+          else if (lane == 0 && group + u < count[r])
+            keys[int64_t(row + r) * keys_stride + group + u] =
+                slot[r][u] >= 0 ? make_key(scores[r], id[r][u]) : kCsa2KeyMax;
+        }
+      }
+      __syncwarp();
+    }
+    if constexpr (Candidates) {
+#pragma unroll
+      for (int r = 0; r < 2; ++r)
+        if (lane == 0 && group < count[r]) keys[int64_t(row + r) * keys_stride + group] = make_key(best[r], group);
+    }
+  }
+}
+
+template<bool Candidates, bool Save = false>
+__global__ void csa_paired_scores_kernel(const uint8_t* q_fp8, const float* w_folded,
+    const int32_t* req_ids, const int64_t* pos_sel, const int32_t* block_tables, int blocks_per_request,
+    const uint8_t* index_k, const float* index_scale, int entries_per_block, const int32_t* cand,
+    int cand_stride, const int32_t* cand_counts, int block_size, int select_k, uint64_t* keys, int64_t keys_stride, Csa2SourceScores source_scores) {
+  dgpp_pdl_wait();
+  __shared__ PairedScoreTile tile;
+  const auto score = [&]<bool Store>() {
+    score_query_pair<Candidates, Store>(tile, q_fp8, w_folded, req_ids, pos_sel, block_tables,
+        blocks_per_request, index_k, index_scale, entries_per_block, cand, cand_stride, cand_counts,
+        block_size, select_k, keys, keys_stride, source_scores);
+  };
+  if constexpr (Save) {
+    // Dispatch once per CTA. Two long rows can use the lean weight loop
+    // without carrying per-row score-store predicates through every entry.
+    const int row = 2 * blockIdx.y;
+    if (min(pos_sel[row], pos_sel[row + 1]) < source_scores.stride) {
+      score.template operator()<true>();
+      return;
+    }
+  }
+  score.template operator()<false>();
+}
+
+int wide_verify_score_rows() {
+  static const int rows = [] {
+    const char* flag = std::getenv("DGPP_CSA2_WIDE_VERIFY");
+    if (flag && flag[0] == '3') return 64;
+    if (flag && flag[0] == '2') return 32;
+    return flag && flag[0] == '1' ? 16 : 0;
+  }();
+  return rows;
+}
+
+bool pair_verify_scores(int rows, bool candidate_source) {
+  static const bool enabled = [] {
+    const char* value = std::getenv("DGPP_CSA2_VERIFY_PAIR");
+    return value && value[0] == '1';
+  }();
+  static const bool source_only = [] {
+    const char* value = std::getenv("DGPP_CSA2_SOURCE_PAIR");
+    return value && value[0] == '1';
+  }();
+  return rows == 4 && (enabled || (candidate_source && source_only));
 }
 
 template <bool Candidates>
@@ -715,6 +964,107 @@ __global__ void csa_decode_select_kernel(const uint64_t* keys, int64_t keys_stri
   const int kept =
       expand_from_best(best_hi, best_lo, select_k, last, 1, select_k, dst, scratch, &count);
   if (threadIdx.x == 0) counts[r] = kept;
+}
+
+// One cluster owns a row. The scorers encode the logical entry ID in each
+// comparison key, and candidate lists are ascending. Stable compaction of
+// the winning keys therefore publishes the required ID order directly.
+constexpr int kSelectCluster = 4;
+
+template <bool Candidates>
+__global__ void __cluster_dims__(kSelectCluster, 1, 1) csa_cluster_select_kernel(
+    const uint64_t* keys, int64_t stride, const int64_t* positions, const int32_t* candidates,
+    int candidate_stride, const int32_t* candidate_counts, int block_size, int k,
+    int32_t* output, int32_t* counts) {
+  dgpp_pdl_wait();
+  auto cluster = cooperative_groups::this_cluster();
+  const int part = cluster.block_rank(), row = blockIdx.y, tid = threadIdx.x;
+  const int64_t visible = positions[row] + 1;
+  const int blocks = !Candidates && candidates && visible > 0 ? candidate_counts[row] : 0;
+  const int n = visible <= 0 ? 0 : int(Candidates ? visible / block_size :
+      (candidates ? pool_size(blocks, block_size, visible) : visible));
+  int32_t* dst = output + int64_t(row) * k;
+  if (n <= k) {
+    const int32_t* list = candidates ? candidates + int64_t(row) * candidate_stride : nullptr;
+    for (int i = part * blockDim.x + tid; i < k; i += kSelectCluster * blockDim.x)
+      dst[i] = i >= n ? -1 : (!Candidates && list ? int(pool_entry(list, blocks, block_size, visible, i)) : i);
+    if (part == 0 && tid == 0) counts[row] = n;
+    return;
+  }
+  const int slice = ((n + kSelectCluster * 32 - 1) / (kSelectCluster * 32)) * 32;
+  const int first = min(n, part * slice), end = min(n, first + slice);
+  keys += int64_t(row) * stride;
+  __shared__ int histogram[kCsaHistBins], merged[kCsaHistBins], boundary, below;
+  uint64_t prefix = 0, cutoff = kCsa2KeyMax;
+  int remaining = k;
+  for (int bits = 32 + kIdxBits; bits > 0;) {
+    const int shift = max(0, bits - kCsaRadixBits);
+    for (int i = tid; i < kCsaHistBins; i += blockDim.x) histogram[i] = 0;
+    if (tid == 0) boundary = -1;
+    __syncthreads();
+    for (int i = first + tid; i < end; i += blockDim.x) {
+      const uint64_t key = keys[i];
+      if ((key >> bits) == prefix) csa_hist_add(histogram, (key >> shift) & ((1u << (bits - shift)) - 1));
+    }
+    cluster.sync();
+    for (int i = tid; i < kCsaHistBins; i += blockDim.x) {
+      int sum = 0;
+      for (int b = 0; b < kSelectCluster; ++b)
+        sum += cluster.map_shared_rank(histogram, b)[i];
+      merged[i] = sum;
+    }
+    __syncthreads();
+    csa_boundary_bin(merged, remaining, &boundary, &below);
+    if (boundary < 0) break;  // Fewer than k mapped inputs.
+    remaining -= below;
+    prefix = (prefix << (bits - shift)) | uint64_t(boundary);
+    if (remaining == merged[boundary] || shift == 0) {
+      cutoff = ((prefix + 1) << shift) - 1;
+      break;
+    }
+    cluster.sync();  // All remote histogram reads precede reuse.
+    bits = shift;
+  }
+
+  __shared__ int warp_counts[kCsa2Threads / 32], part_count;
+  extern __shared__ int winners[];
+  int kept = 0;
+  for (int base = first; base < end; base += blockDim.x) {
+    const int i = base + tid;
+    const uint64_t key = i < end ? keys[i] : kCsa2KeyMax;
+    const bool keep = key != kCsa2KeyMax && key <= cutoff;
+    const unsigned mask = __ballot_sync(0xffffffffu, keep);
+    const int lane = tid % 32, warp = tid / 32;
+    if (lane == 0) warp_counts[warp] = __popc(mask);
+    __syncthreads();
+    int offset = kept + __popc(mask & ((1u << lane) - 1));
+    for (int w = 0; w < warp; ++w) offset += warp_counts[w];
+    if (keep) winners[offset] = int(key & kIdxMask);
+    for (int w = 0; w < kCsa2Threads / 32; ++w) kept += warp_counts[w];
+    __syncthreads();
+  }
+  if (tid == 0) part_count = kept;
+  cluster.sync();
+  int offset = 0, total = 0;
+  for (int b = 0; b < kSelectCluster; ++b) {
+    const int count = *cluster.map_shared_rank(&part_count, b);
+    if (b < part) offset += count;
+    total += count;
+  }
+  for (int i = tid; i < kept; i += blockDim.x) dst[offset + i] = winners[i];
+  if (part == 0) {
+    if (tid == 0) counts[row] = total;
+    for (int i = total + tid; i < k; i += blockDim.x) dst[i] = -1;
+  }
+  cluster.sync();  // Keep every peer's shared storage live through its last read.
+}
+
+bool use_cluster_select(int rows) {
+  static const bool enabled = [] {
+    const char* value = std::getenv("DGPP_CSA2_CLUSTER_SELECT");
+    return !value || value[0] != '0';
+  }();
+  return enabled && rows >= 4 && rows <= 6;
 }
 
 size_t decode_select_smem(int select_k) {
@@ -765,62 +1115,25 @@ struct ListedKeys {
   const int32_t* counts;
   int block_size;
 };
-template <bool Listed>
-__global__ void __launch_bounds__(128, 4)
-score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_folded, const float* k_scale,
-                     const int64_t* pos_sel, int rows, int64_t n, float* logits, int64_t logits_stride, ListedKeys list) {
-  dgpp_pdl_wait();
-  constexpr int S = 144, N = kScoreTile;
-  __shared__ __align__(16) uint8_t a[32 * S];
-  __shared__ __align__(16) uint8_t b[N * S];
-  const int r = blockIdx.x % rows;
-  const int64_t p0 = int64_t(blockIdx.x / rows) * N;
-  if (p0 >= n) return;
-  const int64_t p = pos_sel[r];
-  const int64_t visible = p < 0 ? 0 : min(p + 1, n);
-  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-  __shared__ int64_t physical[Listed ? N : 1], logical[Listed ? N : 1];
-  if constexpr (Listed) {
-    const int count = list.counts[r];
-    const int64_t size = pool_size(count, list.block_size, visible);
-    if (p0 >= size || visible == 0) return;
-    const int64_t e = p0 + tid < size ? pool_entry(list.candidates + int64_t(r) * list.stride,
-        count, list.block_size, visible, p0 + tid) : -1;
-    logical[tid] = e >= 0 && e < visible ? e : -1;
-    physical[tid] = logical[tid] >= 0 ? entry_slot(list.table, list.entries_per_block, e) : -1;
-    __syncthreads();
-  } else if (p0 >= visible) {  // Invisible dense tile.
-    const int64_t e = p0 + tid;
-    if (e < n) logits[int64_t(r) * logits_stride + e] = -INFINITY;
-    return;
-  }
-  for (int i = tid; i < 32 * 8; i += 128) {
-    const int row = i / 8, col = (i % 8) * 16;
-    *reinterpret_cast<uint4*>(a + row * S + col) =
-        *reinterpret_cast<const uint4*>(q_fp8 + (int64_t(r) * 32 + row) * kCsa2IndexDim + col);
-  }
-  for (int i = tid; i < N * 8; i += 128) {
-    const int row = i / 8, col = (i % 8) * 16;
-    const int64_t e = Listed ? physical[row] : p0 + row;
-    *reinterpret_cast<uint4*>(b + row * S + col) =
-        (Listed ? e >= 0 : e < visible) ? *reinterpret_cast<const uint4*>(k + e * kCsa2IndexDim + col) : make_uint4(0, 0, 0, 0);
-  }
-  __syncthreads();
-  float acc[2][4][4] = {};
+__device__ __forceinline__ void load_score_query(const uint8_t* a, int kk, int lane, uint32_t (&af)[2][4]) {
+  constexpr int S = 144;
 #pragma unroll
-  for (int kk = 0; kk < kCsa2IndexDim; kk += 32) {
-    uint32_t af[2][4], bf[4][2];
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 2; ++i) {
       const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(
           a + (i * 16 + lane % 16) * S + kk + (lane / 16) * 16));
       asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                    : "=r"(af[i][0]), "=r"(af[i][1]), "=r"(af[i][2]), "=r"(af[i][3])
                    : "r"(addr));
     }
+}
+
+__device__ __forceinline__ void accumulate_score_fragment(const uint8_t* b, int kk, int lane,
+    const uint32_t (&af)[2][4], float (&acc)[2][4][4]) {
+  constexpr int S = 144;
+  uint32_t bf[4][2];
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
-      const int row = warp * 32 + j * 16 + (lane / 16) * 8 + lane % 8;
+      const int row = j * 16 + (lane / 16) * 8 + lane % 8;
       const int col = kk + ((lane / 8) % 2) * 16;
       const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(b + row * S + col));
       uint32_t v[4];
@@ -841,6 +1154,64 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
             : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
             : "r"(af[i][0]), "r"(af[i][1]), "r"(af[i][2]), "r"(af[i][3]), "r"(bf[j][0]), "r"(bf[j][1]));
+}
+
+template <bool Listed, bool Decode, bool Candidate = false>
+__device__ __forceinline__ void score_index_tile(
+    const uint8_t* q_fp8, const uint8_t* k, const float* w_folded, const float* k_scale,
+    const int64_t* pos_sel, int r, int64_t p0, int64_t n, float* logits, int64_t logits_stride,
+    ListedKeys list, const int32_t* req_ids, int table_stride, uint64_t* decode_keys,
+    Csa2SourceScores source_scores = {}) {
+  constexpr int S = 144, N = kScoreTile;
+  __shared__ __align__(16) uint8_t a[32 * S];
+  __shared__ __align__(16) uint8_t b[N * S];
+  if (p0 >= n) return;
+  const int64_t p = pos_sel[r];
+  const int64_t visible = p < 0 ? 0 : min(p + 1, n);
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  constexpr bool paged = Listed || Decode;
+  __shared__ int64_t physical[paged ? N : 1], logical[paged ? N : 1];
+  __shared__ float maxima[Candidate ? N : 1];
+  if constexpr (Candidate || (Decode && !Listed)) {
+    const int64_t e = p0 + tid;
+    logical[tid] = e < visible ? e : -1;
+    physical[tid] = e < visible
+        ? entry_slot(list.table + int64_t(req_ids[r]) * table_stride, list.entries_per_block, e) : -1;
+    __syncthreads();
+  } else if constexpr (Listed) {
+    const int count = list.counts[r];
+    const int64_t size = pool_size(count, list.block_size, visible);
+    if (p0 >= size || visible == 0) return;
+    const int64_t e = p0 + tid < size ? pool_entry(list.candidates + int64_t(r) * list.stride,
+        count, list.block_size, visible, p0 + tid) : -1;
+    logical[tid] = e >= 0 && e < visible ? e : -1;
+    const int32_t* table = list.table;
+    if constexpr (Decode) table += int64_t(req_ids[r]) * table_stride;
+    physical[tid] = logical[tid] >= 0 ? entry_slot(table, list.entries_per_block, e) : -1;
+    __syncthreads();
+  } else if (p0 >= visible) {  // Invisible dense tile.
+    const int64_t e = p0 + tid;
+    if (e < n) logits[int64_t(r) * logits_stride + e] = -INFINITY;
+    return;
+  }
+  for (int i = tid; i < 32 * 8; i += 128) {
+    const int row = i / 8, col = (i % 8) * 16;
+    *reinterpret_cast<uint4*>(a + row * S + col) =
+        *reinterpret_cast<const uint4*>(q_fp8 + (int64_t(r) * 32 + row) * kCsa2IndexDim + col);
+  }
+  for (int i = tid; i < N * 8; i += 128) {
+    const int row = i / 8, col = (i % 8) * 16;
+    const int64_t e = paged ? physical[row] : p0 + row;
+    *reinterpret_cast<uint4*>(b + row * S + col) =
+        (paged ? e >= 0 : e < visible) ? *reinterpret_cast<const uint4*>(k + e * kCsa2IndexDim + col) : make_uint4(0, 0, 0, 0);
+  }
+  __syncthreads();
+  float acc[2][4][4] = {};
+#pragma unroll
+  for (int kk = 0; kk < kCsa2IndexDim; kk += 32) {
+    uint32_t af[2][4];
+    load_score_query(a, kk, lane, af);
+    accumulate_score_fragment(b + warp * 32 * S, kk, lane, af, acc);
   }
   // The fragments: head i * 16 + h * 8 + lane / 4 at entry warp * 32 + j * 8
   // + (lane % 4) * 2 + v holds acc[i][j][h * 2 + v]. Fold the lane's four
@@ -856,9 +1227,9 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
 #pragma unroll
     for (int v = 0; v < 2; ++v) {
       const int col = warp * 32 + j * 8 + (lane % 4) * 2 + v;
-      const int64_t e = Listed ? logical[col] : p0 + col;
-      const bool valid = Listed ? e >= 0 : e < visible;
-      const float ks = valid ? k_scale[Listed ? physical[col] : e] : 0.0f;
+      const int64_t e = paged ? logical[col] : p0 + col;
+      const bool valid = paged ? physical[col] >= 0 : e < visible;
+      const float ks = valid ? k_scale[paged ? physical[col] : e] : 0.0f;
       float c[2][2];
 #pragma unroll
       for (int i = 0; i < 2; ++i)
@@ -868,9 +1239,191 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
       float sum = __fadd_rn(__fadd_rn(c[0][0], c[1][0]), __fadd_rn(c[0][1], c[1][1]));
 #pragma unroll
       for (int off = 16; off >= 4; off >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, off));
-      if (lane < 4 && (Listed ? valid : e < n)) logits[int64_t(r) * logits_stride + e] = e < visible ? sum : -INFINITY;
+      if (lane < 4) {
+        if constexpr (Candidate) {
+          maxima[col] = valid ? sum : -INFINITY;
+          if (valid && source_scores.data && visible <= source_scores.stride)
+            source_scores.data[int64_t(r) * source_scores.stride + e] = sum;
+        } else if constexpr (Decode) {
+          // The decode radix selector consumes keys in pool order. The low bits
+          // retain the logical entry for deterministic tie breaking.
+          if (p0 + col < n)
+            decode_keys[int64_t(r) * logits_stride + p0 + col] = valid ? make_key(sum, e) : kCsa2KeyMax;
+        } else if (paged ? e >= 0 : e < n) {
+          logits[int64_t(r) * logits_stride + e] = valid ? sum : -INFINITY;
+        }
+      }
     }
+  if constexpr (Candidate) {
+    __syncthreads();
+    constexpr int block = 8;
+    const int64_t id = p0 / block + tid;
+    if (tid < N / block && id < visible / block) {
+      float best = -INFINITY;
+#pragma unroll
+      for (int j = 0; j < block; ++j) best = fmaxf(best, maxima[tid * block + j]);
+      if (visible % block == 0 && id == visible / block - 1) best = INFINITY;
+      decode_keys[int64_t(r) * logits_stride + id] = make_key(best, id);
+    }
+  }
 }
+
+template <bool Listed, bool Decode = false, bool Reuse = false>
+__global__ void __launch_bounds__(128, 4)
+score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_folded, const float* k_scale,
+                     const int64_t* pos_sel, int rows, int64_t n, float* logits, int64_t logits_stride, ListedKeys list,
+                     const int32_t* req_ids = nullptr, int table_stride = 0, uint64_t* decode_keys = nullptr,
+                     Csa2SourceScores saved = {}) {
+  dgpp_pdl_wait();
+  const int row = blockIdx.x % rows;
+  const int64_t first = int64_t(blockIdx.x / rows) * kScoreTile;
+  if constexpr (Reuse) {
+    const int64_t visible = pos_sel[row] + 1;
+    const int blocks = list.counts[row];
+    if (visible <= saved.stride && blocks < visible / list.block_size) {
+      const int64_t i = first + threadIdx.x;
+      if (i < pool_size(blocks, list.block_size, visible)) {
+        const int64_t id = pool_entry(list.candidates + int64_t(row) * list.stride,
+                                      blocks, list.block_size, visible, i);
+        const int32_t* table = list.table + int64_t(req_ids[row]) * table_stride;
+        const bool mapped = id >= 0 && id < visible && table[id / list.entries_per_block] >= 0;
+        decode_keys[int64_t(row) * logits_stride + i] = mapped
+            ? make_key(saved.data[int64_t(row) * saved.stride + id], id) : kCsa2KeyMax;
+      }
+      return;
+    }
+  }
+  score_index_tile<Listed, Decode>(q_fp8, k, w_folded, k_scale, pos_sel, row,
+      first, n, logits, logits_stride, list,
+      req_ids, table_stride, decode_keys);
+}
+
+__global__ void __launch_bounds__(128, 4)
+score_candidate_tiles_kernel(const uint8_t* q, const uint8_t* k, const float* w, const float* scales,
+                             const int64_t* pos, const int32_t* req_ids, ListedKeys list, int table_stride,
+                             uint64_t* keys, int64_t entries, int64_t stride, Csa2SourceScores source_scores) {
+  dgpp_pdl_wait();
+  const int r = blockIdx.y;
+  const int64_t visible = pos[r] + 1;
+  if (visible / 8 <= list.stride) return;
+  // The captured grid also serves short requests in a million-token arena.
+  for (int64_t start = int64_t(blockIdx.x) * kScoreTile; start < visible;
+       start += int64_t(gridDim.x) * kScoreTile) {
+    score_index_tile<true, true, true>(q, k, w, scales, pos, r, start, entries, nullptr, stride,
+        list, req_ids, table_stride, keys, source_scores);
+    __syncthreads();
+  }
+}
+
+// Plain index layers scan compressed entries through each request's page
+// table. Emit one key per entry; only the visible prefix needs to be scored.
+__global__ void __launch_bounds__(128, 4)
+score_plain_tiles_kernel(const uint8_t* q, const uint8_t* k, const float* w, const float* scales,
+                         const int64_t* positions, const int32_t* req_ids, ListedKeys pages,
+                         int table_stride, int select_k, uint64_t* keys, int64_t stride) {
+  dgpp_pdl_wait();
+  const int row = blockIdx.y;
+  const int64_t visible = positions[row] + 1;
+  if (visible <= select_k) return;
+  for (int64_t start = int64_t(blockIdx.x) * kScoreTile; start < visible;
+       start += int64_t(gridDim.x) * kScoreTile) {
+    score_index_tile<false, true>(q, k, w, scales, positions, row, start, visible, nullptr,
+                                  stride, pages, req_ids, table_stride, keys);
+    __syncthreads();
+  }
+}
+
+// Four verification queries can address the same request's index keys. Keep
+// each warp's query in registers and share the key tile across all four dots.
+__global__ void __launch_bounds__(128, 2) score_four_queries_kernel(
+    const uint8_t* q, const uint8_t* k, const float* w, const float* scales, const int64_t* pos,
+    const int32_t* req_ids, ListedKeys list, int table_stride, uint64_t* keys, int64_t entries, int64_t stride,
+    Csa2SourceScores source_scores) {
+  dgpp_pdl_wait();
+  constexpr int S = 144;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  if (req_ids[1] != req_ids[0] || req_ids[2] != req_ids[0] || req_ids[3] != req_ids[0]) {
+    const int r = blockIdx.x % 4;
+    if ((pos[r] + 1) / 8 <= list.stride) return;
+    for (int64_t start = int64_t(blockIdx.x / 4) * kScoreTile; start <= pos[r];
+         start += int64_t(gridDim.x / 4) * kScoreTile) {
+      score_index_tile<true, true, true>(q, k, w, scales, pos, r, start, entries, nullptr, stride,
+          list, req_ids, table_stride, keys, source_scores);
+      __syncthreads();
+    }
+    return;
+  }
+
+  const int64_t end = max(max(pos[0], pos[1]), max(pos[2], pos[3])) + 1;
+  if (end / 8 <= list.stride || int64_t(blockIdx.x) * 32 >= end) return;
+  const int64_t visible = pos[warp] + 1;
+  __shared__ __align__(16) uint8_t tile[4 * 32 * S];
+  __shared__ int64_t physical[32];
+  __shared__ float k_scale[32];
+  for (int i = tid; i < 4 * 32 * 8; i += 128)
+    *reinterpret_cast<uint4*>(tile + (i / 8) * S + i % 8 * 16) =
+        reinterpret_cast<const uint4*>(q)[i];
+  __syncthreads();
+  uint32_t af[4][2][4];
+#pragma unroll
+  for (int t = 0; t < 4; ++t) load_score_query(tile + warp * 32 * S, t * 32, lane, af[t]);
+  float weight[2][2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) weight[i][h] = w[warp * 32 + i * 16 + h * 8 + lane / 4];
+  const auto* table = list.table + int64_t(req_ids[0]) * table_stride;
+  for (int64_t start = int64_t(blockIdx.x) * 32; start < end; start += int64_t(gridDim.x) * 32) {
+    __syncthreads();
+    if (tid < 32) {
+      const int64_t at = start + tid < end ? entry_slot(table, list.entries_per_block, start + tid) : -1;
+      physical[tid] = at;
+      k_scale[tid] = at >= 0 ? scales[at] : 0.0f;
+    }
+    __syncthreads();
+    for (int i = tid; i < 32 * 8; i += 128) {
+      const int64_t at = physical[i / 8];
+      *reinterpret_cast<uint4*>(tile + i / 8 * S + i % 8 * 16) = at >= 0 ?
+          reinterpret_cast<const uint4*>(k + at * kCsa2IndexDim)[i % 8] : make_uint4(0, 0, 0, 0);
+    }
+    __syncthreads();
+    float acc[2][4][4]{};
+#pragma unroll
+    for (int t = 0; t < 4; ++t) accumulate_score_fragment(tile, t * 32, lane, af[t], acc);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float best = -INFINITY;
+#pragma unroll
+      for (int v = 0; v < 2; ++v) {
+        const int col = j * 8 + (lane % 4) * 2 + v;
+        const int64_t e = start + col;
+        const float ks = k_scale[col];
+        float c[2][2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+          for (int h = 0; h < 2; ++h)
+            c[i][h] = __fmul_rn(__fmul_rn(weight[i][h], ks), fmaxf(acc[i][j][h * 2 + v], 0.f));
+        float sum = __fadd_rn(__fadd_rn(c[0][0], c[1][0]), __fadd_rn(c[0][1], c[1][1]));
+#pragma unroll
+        for (int d = 16; d >= 4; d >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, d));
+        if (e < visible && physical[col] >= 0) {
+          best = fmaxf(best, sum);
+          if (lane < 4 && source_scores.data && visible <= source_scores.stride && visible / 8 > list.stride)
+            source_scores.data[int64_t(warp) * source_scores.stride + e] = sum;
+        }
+      }
+      best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, 1));
+      best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, 2));
+      const int64_t block = start / 8 + j;
+      if (lane == 0 && visible / 8 > list.stride && block < visible / 8) {
+        if (visible % 8 == 0 && block == visible / 8 - 1) best = INFINITY;
+        keys[int64_t(warp) * stride + block] = make_key(best, block);
+      }
+    }
+  }
+}
+
 struct RowKeyFn {
   static constexpr bool kWarpCooperative = false;
   const float* logits;
@@ -1148,9 +1701,20 @@ void csa2_rmsnorm_bf16(const void* x, int64_t x_stride, const void* w, void* y, 
                        int rows, int dim, float eps, cudaStream_t stream) {
   if (rows <= 0) return;
   if (dim <= 0 || dim > 8192) throw std::invalid_argument("csa2_rmsnorm_bf16: dim must be in [1, 8192]");
-  rmsnorm_kernel<<<unsigned(rows), kCsa2Threads, 0, stream>>>(
+  rmsnorm_kernel<false><<<unsigned(rows), kCsa2Threads, 0, stream>>>(
       static_cast<const uint16_t*>(x), x_stride, static_cast<const uint16_t*>(w),
-      static_cast<uint16_t*>(y), y_stride, dim, eps);
+      static_cast<uint16_t*>(y), y_stride, dim, eps, 1, 1);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void csa2_rmsnorm_bf16_grouped_prefix(const uint16_t* x, const uint16_t* w, uint16_t* y,
+                                      int groups, int group_rows, int kept_rows, int dim, float eps,
+                                      cudaStream_t stream) {
+  if (groups <= 0) return;
+  if (dim <= 0 || dim > 8192 || kept_rows <= 0 || kept_rows > group_rows || x == y)
+    throw std::invalid_argument("csa2_rmsnorm_bf16_grouped_prefix: invalid grouped geometry or aliased output");
+  rmsnorm_kernel<true><<<unsigned(groups) * unsigned(kept_rows), kCsa2Threads, 0, stream>>>(
+      x, dim, w, y, dim, dim, eps, group_rows, kept_rows);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1315,13 +1879,88 @@ size_t csa2_select_workspace_bytes(int max_rows, int64_t max_entries) {
   return size_t(max_rows) * size_t(max_entries) * sizeof(uint64_t);
 }
 
+int64_t csa2_candidate_key_stride(int64_t entries, int block_size, int candidate_blocks) {
+  if (entries <= 0 || entries > (int64_t(1) << kIdxBits) || block_size <= 0 || candidate_blocks <= 0)
+    throw std::invalid_argument("invalid CSA2 candidate key dimensions");
+  // Candidate selection emits one key per complete block. Listed selection
+  // emits one per listed entry and newest partial block, with a final MMA tile.
+  const int64_t listed = (int64_t(candidate_blocks) + 1) * block_size - 1;
+  const int64_t live = std::min(entries, std::max(entries / block_size, listed));
+  return std::min(entries, ((live + kScoreTile - 1) / kScoreTile) * kScoreTile);
+}
+
+int64_t csa2_source_score_stride(int rows, int64_t max_entries) {
+  static const bool reuse = [] {
+    const char* flag = std::getenv("DGPP_CSA2_SOURCE_REUSE");
+    return flag && flag[0] == '1';
+  }();
+  if (!reuse || rows <= 0 || (rows != 4 && rows > wide_verify_score_rows())) return 0;
+  // Across widths retain the four-row path's 4 MiB bound on score writes.
+  return std::min({max_entries, kCsa2SavedScoreEntries, 4 * kCsa2SavedScoreEntries / rows});
+}
+
+void csa2_select_plain_decode(const void* q_fp8, const float* w_folded, const int32_t* req_ids,
+                              const int64_t* positions, int rows, const int32_t* block_tables,
+                              int blocks_per_request, const void* index_k, const float* index_scale,
+                              int entries_per_block, int heads, int select_k, int32_t* selected,
+                              int32_t* counts, void* workspace, int64_t max_entries,
+                              int32_t* counters, cudaStream_t stream) {
+  static const bool tiled = [] {
+    const char* flag = std::getenv("DGPP_CSA2_PLAIN_MMA");
+    return !flag || flag[0] != '0';
+  }();
+  static const bool wide_tiled = [] {
+    const char* flag = std::getenv("DGPP_CSA2_PLAIN_WIDE_MMA");
+    return flag && flag[0] == '1';
+  }();
+  const bool clustered = use_cluster_select(rows);
+  const bool wide = wide_tiled && rows >= 7 && rows <= 48;
+  if (!tiled || heads != 32 || (!clustered && !wide)) {
+    dsa_select_decode(q_fp8, w_folded, req_ids, positions, rows, block_tables, blocks_per_request,
+                      index_k, index_scale, entries_per_block, heads, kCsa2IndexDim, select_k, 1,
+                      select_k, selected, counts, workspace, max_entries, counters, 0, stream, true);
+    return;
+  }
+  check_select_common(heads, select_k, "csa2_select_plain_decode");
+  if (entries_per_block <= 0 || blocks_per_request <= 0 || !workspace)
+    throw std::invalid_argument("csa2_select_plain_decode: invalid page or workspace dimensions");
+  (void)csa2_select_workspace_bytes(rows, max_entries);
+  auto* keys = static_cast<uint64_t*>(workspace);
+  const unsigned stripes = std::min<int64_t>(192, (max_entries + kScoreTile - 1) / kScoreTile);
+  // The DSA workspace has eight full-width key rows. Retire each group
+  // through selection on this stream before reusing those rows.
+  constexpr int max_score_rows = 8;
+  for (int first = 0; first < rows; first += max_score_rows) {
+    const int count = std::min(rows - first, max_score_rows);
+    score_plain_tiles_kernel<<<dim3(stripes, count), kScoreTile, 0, stream>>>(
+        static_cast<const uint8_t*>(q_fp8) + int64_t(first) * heads * kCsa2IndexDim,
+        static_cast<const uint8_t*>(index_k), w_folded + int64_t(first) * heads, index_scale,
+        positions + first, req_ids + first, {block_tables, entries_per_block}, blocks_per_request,
+        select_k, keys, max_entries);
+    DGPP_CUDA_OK(cudaGetLastError());
+    auto* ids = selected + int64_t(first) * select_k;
+    if (clustered) {
+      csa_cluster_select_kernel<false>
+          <<<dim3(kSelectCluster, count), kCsa2Threads, select_k * sizeof(int), stream>>>(
+              keys, max_entries, positions + first, nullptr, 0, nullptr, 1, select_k,
+              ids, counts + first);
+    } else {
+      csa_decode_select_kernel<false>
+          <<<unsigned(count), kCsa2Threads, decode_select_smem(select_k), stream>>>(
+              keys, max_entries, positions + first, nullptr, 0, nullptr, 1, select_k,
+              ids, counts + first);
+    }
+    DGPP_CUDA_OK(cudaGetLastError());
+  }
+}
+
 void csa2_select_candidates_decode(const void* q_fp8, const float* w_folded, const int32_t* req_ids,
                                    const int64_t* pos_sel, int rows, const int32_t* block_tables,
                                    int blocks_per_request, const void* index_k,
                                    const float* index_scale, int entries_per_block, int heads,
                                    int block_size, int topk_blocks, uint64_t* keys_ws,
                                    int64_t max_entries, int32_t* cand_out, int32_t* cand_counts,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, Csa2SourceScores source_scores) {
   if (rows <= 0) return;
   check_select_common(heads, topk_blocks, "csa2_select_candidates_decode");
   if (block_size <= 0 || entries_per_block <= 0 || blocks_per_request <= 0 || keys_ws == nullptr)
@@ -1329,17 +1968,51 @@ void csa2_select_candidates_decode(const void* q_fp8, const float* w_folded, con
   if (topk_blocks > kCsa2CandidateMaxBlocks)
     throw std::invalid_argument("csa2_select_candidates_decode: topk_blocks exceeds the select bound");
   (void)csa2_select_workspace_bytes(rows, max_entries);
+  const int64_t key_stride = csa2_candidate_key_stride(max_entries, block_size, topk_blocks);
   const int stripes = std::max(1, 96 / rows);
-  csa_decode_scores_kernel<true>
-      <<<dim3(unsigned(stripes), unsigned(rows)), kCsa2Threads, 0, stream>>>(
-          static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos_sel, block_tables,
-          blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale, entries_per_block,
-          nullptr, 0, nullptr, block_size, topk_blocks, keys_ws, max_entries);
+  const auto score = [&]<bool Reuse>() {
+    if (pair_verify_scores(rows, true)) {
+      const int pairs = rows / 2;
+      csa_paired_scores_kernel<true, Reuse>
+          <<<dim3(unsigned(96 / pairs), unsigned(pairs)), kCsa2Threads, 0, stream>>>(
+            static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos_sel, block_tables,
+            blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale, entries_per_block,
+            nullptr, 0, nullptr, block_size, topk_blocks, keys_ws, key_stride, source_scores);
+    } else {
+      csa_decode_scores_kernel<true, Reuse>
+          <<<dim3(unsigned(stripes), unsigned(rows)), kCsa2Threads, 0, stream>>>(
+            static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos_sel, block_tables,
+            blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale, entries_per_block,
+            nullptr, 0, nullptr, block_size, topk_blocks, keys_ws, key_stride, source_scores);
+    }
+  };
+  static const int tensor_scores = [] {
+    const char* flag = std::getenv("DGPP_CSA2_SOURCE_MMA");
+    return flag && flag[0] == '2' ? 2 : int(flag && flag[0] == '1');
+  }();
+  if (tensor_scores == 2 && rows == 4 && block_size == 8) {
+    score_four_queries_kernel<<<192, 128, 0, stream>>>(static_cast<const uint8_t*>(q_fp8),
+        static_cast<const uint8_t*>(index_k), w_folded, index_scale, pos_sel, req_ids,
+        {block_tables, entries_per_block, nullptr, topk_blocks, nullptr, block_size},
+        blocks_per_request, keys_ws, max_entries, key_stride, source_scores);
+  } else if (tensor_scores && block_size == 8 && rows <= std::max(8, wide_verify_score_rows())) {
+    const unsigned stripes_per_row = std::min<int64_t>(192, (max_entries + kScoreTile - 1) / kScoreTile);
+    score_candidate_tiles_kernel<<<dim3(stripes_per_row, rows), kScoreTile, 0, stream>>>(
+        static_cast<const uint8_t*>(q_fp8), static_cast<const uint8_t*>(index_k), w_folded,
+        index_scale, pos_sel, req_ids, {block_tables, entries_per_block, nullptr, topk_blocks, nullptr, 8},
+        blocks_per_request, keys_ws, max_entries, key_stride, source_scores);
+  } else if (source_scores.data) score.template operator()<true>();
+  else score.template operator()<false>();
   DGPP_CUDA_OK(cudaGetLastError());
-  csa_decode_select_kernel<true>
+  if (use_cluster_select(rows)) {
+    csa_cluster_select_kernel<true><<<dim3(kSelectCluster, rows), kCsa2Threads, topk_blocks * sizeof(int), stream>>>(
+        keys_ws, key_stride, pos_sel, nullptr, 0, nullptr, block_size, topk_blocks, cand_out, cand_counts);
+  } else {
+    csa_decode_select_kernel<true>
       <<<unsigned(rows), kCsa2Threads, decode_select_smem(topk_blocks), stream>>>(
-          keys_ws, max_entries, pos_sel, nullptr, 0, nullptr, block_size, topk_blocks, cand_out,
+          keys_ws, key_stride, pos_sel, nullptr, 0, nullptr, block_size, topk_blocks, cand_out,
           cand_counts);
+  }
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1349,7 +2022,7 @@ void csa2_select_listed_decode(const void* q_fp8, const float* w_folded, const i
                                const float* index_scale, int entries_per_block, int heads,
                                const int32_t* cand, int cand_stride, const int32_t* cand_counts,
                                int block_size, int select_k, uint64_t* keys_ws, int64_t max_entries,
-                               int32_t* topk_out, int32_t* counts, cudaStream_t stream) {
+                               int32_t* topk_out, int32_t* counts, cudaStream_t stream, Csa2SourceScores source_scores) {
   if (rows <= 0) return;
   // The radix path has no streaming tile: the expansion (eight rounds of
   // the 256-thread block) bounds select_k at kSelectMaxK, checked above.
@@ -1359,17 +2032,54 @@ void csa2_select_listed_decode(const void* q_fp8, const float* w_folded, const i
   if (entries_per_block <= 0 || blocks_per_request <= 0 || keys_ws == nullptr)
     throw std::invalid_argument("csa2_select_listed_decode: shape or workspace");
   (void)csa2_select_workspace_bytes(rows, max_entries);
+  if (source_scores.data && !cand) throw std::invalid_argument("CSA2 source scores require a candidate list");
+  const int64_t key_stride = cand ? csa2_candidate_key_stride(max_entries, block_size, cand_stride) : max_entries;
   const int stripes = std::max(1, 96 / rows);
-  csa_decode_scores_kernel<false>
-      <<<dim3(unsigned(stripes), unsigned(rows)), kCsa2Threads, 0, stream>>>(
-          static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos_sel, block_tables,
-          blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale, entries_per_block,
-          cand, cand_stride, cand_counts, block_size, select_k, keys_ws, max_entries);
+  const auto score = [&]<bool Reuse>() {
+    if (!Reuse && pair_verify_scores(rows, false)) {
+      const int pairs = rows / 2;
+      csa_paired_scores_kernel<false, false>
+          <<<dim3(unsigned(96 / pairs), unsigned(pairs)), kCsa2Threads, 0, stream>>>(
+            static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos_sel, block_tables,
+            blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale, entries_per_block,
+            cand, cand_stride, cand_counts, block_size, select_k, keys_ws, key_stride, source_scores);
+    } else {
+      csa_decode_scores_kernel<false, Reuse>
+          <<<dim3(unsigned(stripes), unsigned(rows)), kCsa2Threads, 0, stream>>>(
+            static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos_sel, block_tables,
+            blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale, entries_per_block,
+            cand, cand_stride, cand_counts, block_size, select_k, keys_ws, key_stride, source_scores);
+    }
+  };
+  static const bool tensor_scores = [] {
+    const char* flag = std::getenv("DGPP_CSA2_LISTED_MMA");
+    return flag && flag[0] == '1';
+  }();
+  const int wide = wide_verify_score_rows();
+  if (tensor_scores && cand && (wide || !source_scores.data) && rows <= std::max(8, wide)) {
+    const int64_t limit = std::min(max_entries, (int64_t(cand_stride) + 1) * block_size - 1);
+    const unsigned tiles = unsigned((limit + kScoreTile - 1) / kScoreTile);
+    auto score_tiles = [&]<bool Reuse>() {
+      score_prefill_kernel<true, true, Reuse><<<tiles * rows, kScoreTile, 0, stream>>>(
+          static_cast<const uint8_t*>(q_fp8), static_cast<const uint8_t*>(index_k), w_folded,
+          index_scale, pos_sel, rows, max_entries, nullptr, key_stride,
+          {block_tables, entries_per_block, cand, cand_stride, cand_counts, block_size},
+          req_ids, blocks_per_request, keys_ws, source_scores);
+    };
+    if (source_scores.data) score_tiles.template operator()<true>();
+    else score_tiles.template operator()<false>();
+  } else if (source_scores.data) score.template operator()<true>();
+  else score.template operator()<false>();
   DGPP_CUDA_OK(cudaGetLastError());
-  csa_decode_select_kernel<false>
+  if (use_cluster_select(rows)) {
+    csa_cluster_select_kernel<false><<<dim3(kSelectCluster, rows), kCsa2Threads, select_k * sizeof(int), stream>>>(
+        keys_ws, key_stride, pos_sel, cand, cand_stride, cand_counts, block_size, select_k, topk_out, counts);
+  } else {
+    csa_decode_select_kernel<false>
       <<<unsigned(rows), kCsa2Threads, decode_select_smem(select_k), stream>>>(
-          keys_ws, max_entries, pos_sel, cand, cand_stride, cand_counts, block_size, select_k,
+          keys_ws, key_stride, pos_sel, cand, cand_stride, cand_counts, block_size, select_k,
           topk_out, counts);
+  }
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

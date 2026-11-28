@@ -2,10 +2,12 @@
 #include "kernels/pdl.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
+#include "common/log.hpp"
 
 namespace dgpp {
 namespace {
@@ -199,7 +201,7 @@ struct MhcFinishArgs {
   int one_round_norm = 0;  // the fused norm applies its weight in fp32 (one rounding)
 };
 
-template <int kPerThread, int kRegVecs = 0>
+template <int kPerThread, int kRegVecs = 0, bool kCoefficientsOnly = false>
 __device__ __forceinline__ void mhc_finish_block(
     int token, const uint16_t* __restrict__ streams,
     const float* __restrict__ logits_in, const MhcFinishArgs& fin,
@@ -260,6 +262,8 @@ __device__ __forceinline__ void mhc_finish_block(
   // the block_sum of the norm is where the rest waits for it.
   if (!defer_comb && threadIdx.x < 32)
     mhc_sinkhorn_warp(comb_seed, hc_eps, sinkhorn_iters, comb_out, t, threadIdx.x, fin.comb_f32);
+
+  if constexpr (kCoefficientsOnly) return;
 
   // Phase C: collapsed[d] = bf16(sum_j pre[j] * streams[j][d]), fp32. Each
   // thread owns kPerThread/8 runs of 8 consecutive d (16-byte loads of
@@ -346,13 +350,14 @@ __device__ __forceinline__ void mhc_finish_block(
 // reference normalizes every element before the linear; x[d]*r in fp32 is
 // its per-element multiply). Vector path when the launcher verified
 // 16-byte alignment and K % 8 == 0; scalar fallback otherwise.
-template <bool kVec, int kPerThread>
+template <bool kVec, int kPerThread, int kFixedHidden = 0, bool kCoefficientsOnly = false>
 __global__ void mhc_dots_kernel(const uint16_t* __restrict__ streams,
                                 const uint16_t* __restrict__ fn,
                                 float* __restrict__ logits, int tokens,
                                 int hidden, float norm_eps,
                                 MhcFinishArgs fin) {
   dgpp_pdl_wait();
+  if constexpr (kFixedHidden != 0) hidden = kFixedHidden;
   __shared__ float scratch[kThreads / 32];
   __shared__ int s_last;
 
@@ -374,7 +379,8 @@ __global__ void mhc_dots_kernel(const uint16_t* __restrict__ streams,
   // tiled prefill form stays pinned to it. kRegVecs covers K/8 <=
   // kRegVecs x kThreads (the decode geometry; K = 4 x hidden); larger K
   // takes the loop form.
-  constexpr int kRegVecs = kPerThread > 0 ? kPerThread / 2 : 8;
+  constexpr int kRegVecs = kFixedHidden ? (kN * kFixedHidden / 8 + kThreads - 1) / kThreads :
+                           kPerThread > 0 ? kPerThread / 2 : 8;
   float ssq = 0.f;
   float dot = 0.f;
   uint4 xq[kRegVecs];  // the register path's stream vectors (the finish reuses them)
@@ -455,8 +461,14 @@ __global__ void mhc_dots_kernel(const uint16_t* __restrict__ streams,
     __syncthreads();
     if (!s_last) return;
     __threadfence();
-    mhc_finish_block<kPerThread, kVec ? kRegVecs : 0>(
-        token, streams, logits, fin, hidden, fin.defer_comb != 0, regs ? xq : nullptr);
+    if constexpr (kFixedHidden && (kFixedHidden / 8) % kThreads != 0) {
+      // The stream stride at 5120 changes which thread owns the next
+      // stream's fragment. The finishing CTA reloads those four short rows.
+      mhc_finish_block<kPerThread, 0, kCoefficientsOnly>(token, streams, logits, fin, hidden, fin.defer_comb != 0);
+    } else {
+      mhc_finish_block<kPerThread, kVec ? kRegVecs : 0, kCoefficientsOnly>(
+          token, streams, logits, fin, hidden, fin.defer_comb != 0, regs ? xq : nullptr);
+    }
   }
 }
 
@@ -628,11 +640,52 @@ __global__ void mhc_stream_update_f32_kernel(const float* __restrict__ post,
   }
 }
 
+// Four adjacent hidden columns per thread. The five input vectors and
+// four output vectors retain the original stream layout and FMA order.
+__global__ void mhc_stream_update_f32_vector_kernel(const float* __restrict__ post,
+                                                    const float* __restrict__ comb,
+                                                    const uint2* __restrict__ sublayer,
+                                                    const uint2* __restrict__ streams_in,
+                                                    uint2* __restrict__ streams_out) {
+  dgpp_pdl_wait();
+  constexpr int columns = 5120 / 4;
+  const int column = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t t = blockIdx.y;
+  const auto h = sublayer[t * columns + column];
+  const size_t base = t * kN * columns + column;
+  uint2 residual[kN];
+#pragma unroll
+  for (int j = 0; j < kN; ++j) residual[j] = streams_in[base + j * columns];
+#pragma unroll
+  for (int i = 0; i < kN; ++i) {
+    uint2 result;
+    const float p = post[t * kN + i];
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+      float lo = 0.f, hi = 0.f;
+#pragma unroll
+      for (int j = 0; j < kN; ++j) {
+        const uint32_t bits = pair == 0 ? residual[j].x : residual[j].y;
+        const float c = comb[t * kN * kN + j * kN + i];
+        lo = __fmaf_rn(c, bf16_bits_to_float(static_cast<uint16_t>(bits)), lo);
+        hi = __fmaf_rn(c, bf16_bits_to_float(bits >> 16), hi);
+      }
+      const uint32_t h_bits = pair == 0 ? h.x : h.y;
+      lo = __fmaf_rn(p, bf16_bits_to_float(static_cast<uint16_t>(h_bits)), lo);
+      hi = __fmaf_rn(p, bf16_bits_to_float(h_bits >> 16), hi);
+      const uint32_t packed = uint32_t(float_to_bf16_bits(lo)) | (uint32_t(float_to_bf16_bits(hi)) << 16);
+      if (pair == 0) result.x = packed;
+      else result.y = packed;
+    }
+    streams_out[base + i * columns] = result;
+  }
+}
+
 // The weighted collapse with the sublayer's RMSNorm (the single-pass
 // form's head input: hc_pre(x, pre) then the norm), the finish's phase C
 // and norm code over runs of eight — bitwise the finish's normed row at
 // the same pre (glm_mhc_test pins it). One block per token.
-template <int kPerThread>
+template <int kPerThread, bool kOneRoundNorm = false>
 __global__ void mhc_collapse_normed_kernel(const uint16_t* __restrict__ streams,
                                            const float* __restrict__ pre_in,
                                            const uint16_t* __restrict__ ln,
@@ -702,8 +755,9 @@ __global__ void mhc_collapse_normed_kernel(const uint16_t* __restrict__ streams,
     uint32_t packed[4];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      const uint16_t u = float_to_bf16_bits(kept[8 * i + j] * rstd);
-      const uint16_t y = float_to_bf16_bits(lw[j] * bf16_bits_to_float(u));
+      const float xn = kept[8 * i + j] * rstd;
+      const uint16_t y = kOneRoundNorm ? float_to_bf16_bits(__fmul_rn(lw[j], xn)) :
+          float_to_bf16_bits(lw[j] * bf16_bits_to_float(float_to_bf16_bits(xn)));
       if (j % 2 == 0) packed[j / 2] = y;
       else packed[j / 2] |= static_cast<uint32_t>(y) << 16;
     }
@@ -943,12 +997,12 @@ void launch_finish(const uint16_t* streams, const GlmMhcConfig& cfg,
 
 namespace {
 
-template <bool kVec, int kPerThread>
+template <bool kVec, int kPerThread, int kFixedHidden = 0, bool kCoefficientsOnly = false>
 void launch_dots(const uint16_t* streams, const GlmMhcWeights& w,
                  const GlmMhcConfig& cfg, float* logits_scratch,
                  const MhcFinishArgs& fin, int tokens, cudaStream_t stream) {
   const dim3 dots_grid(kCoeffs, static_cast<unsigned>(tokens));
-  mhc_dots_kernel<kVec, kPerThread><<<dots_grid, kThreads, 0, stream>>>(
+  mhc_dots_kernel<kVec, kPerThread, kFixedHidden, kCoefficientsOnly><<<dots_grid, kThreads, 0, stream>>>(
       streams, w.fn, logits_scratch, tokens, cfg.hidden, cfg.norm_eps, fin);
   DGPP_CUDA_OK(cudaGetLastError());
 }
@@ -1030,6 +1084,26 @@ void launch_dots_by_width(const uint16_t* streams, const GlmMhcWeights& w,
 
 }  // namespace
 
+void launch_mhc_split_decode(const uint16_t* streams, const GlmMhcWeights& w, const GlmMhcConfig& cfg,
+                             const MhcSinglePass& sp, const uint16_t* ln, float ln_eps, uint16_t* normed,
+                             uint16_t* post, uint16_t* comb, float* logits, int* counters, int tokens,
+                             cudaStream_t main_stream, cudaStream_t coefficient_stream) {
+  if (cfg.hidden != 5120 || cfg.hc_mult != 4 || tokens < 1 || tokens > 16 ||
+      !sp.pre_in || !sp.pre_out || !sp.post_f32 || !sp.comb_f32)
+    throw std::invalid_argument("mhc split decode: invalid shape or missing single-pass coefficients");
+  // The sublayer uses the previous site's pre. Its input can become ready
+  // independently of this site's coefficients for the residual update.
+  mhc_collapse_normed_kernel<24, true><<<tokens, kThreads, 0, main_stream>>>(
+      streams, sp.pre_in, ln, nullptr, normed, tokens, 5120, ln_eps);
+  DGPP_CUDA_OK(cudaGetLastError());
+  MhcFinishArgs fin{w.base, w.scale, nullptr, post, comb, nullptr, nullptr, counters,
+                    cfg.hc_eps, cfg.sinkhorn_iters, ln_eps, 0};
+  fin.pre_out = sp.pre_out;
+  fin.post_f32 = sp.post_f32;
+  fin.comb_f32 = sp.comb_f32;
+  launch_dots<true, 24, 5120, true>(streams, w, cfg, logits, fin, tokens, coefficient_stream);
+}
+
 bool launch_mhc_compute_normed(const uint16_t* streams, const GlmMhcWeights& w,
                                const GlmMhcConfig& cfg, uint16_t* collapsed,
                                uint16_t* post, uint16_t* comb,
@@ -1084,6 +1158,14 @@ bool launch_mhc_compute_normed(const uint16_t* streams, const GlmMhcWeights& w,
   // the coefficient matrix per token — 80 us a site at forty rows against
   // the tile's ~15; bitwise, the tile keeps the per-coefficient chain) and
   // keeps its deferred comb; fewer decode rows stay on the fused form.
+  static const bool fixed_decode = [] {
+    const char* setting = std::getenv("DGPP_MHC_FIXED_DECODE");
+    return setting && setting[0] == '1';
+  }();
+  if (fixed_decode && vec && fused && decode_rows && cfg.hidden == 5120 && tokens <= 16) {
+    launch_dots<true, 24, 5120>(streams, w, cfg, logits_scratch, fin, tokens, stream);
+    return defer_comb;
+  }
   const bool decode_tiled = decode_rows && tokens >= kMhcDecodeTileMinTokens;
   const bool tiled = vec && (!decode_rows || decode_tiled) && tokens >= g_mhc_tile_min_tokens && g_mhc_tiled_enabled;
   if (tiled && !decode_rows) fin.defer_comb = 0;
@@ -1128,13 +1210,31 @@ void launch_mhc_comb(const float* logits_scratch, const GlmMhcWeights& w,
 void launch_mhc_stream_update_f32(const float* post, const float* comb,
                                   const uint16_t* sublayer_out, const uint16_t* streams_in,
                                   uint16_t* streams_out, const GlmMhcConfig& cfg, int tokens,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, bool vectorize) {
   GlmMhcConfig::validate_config(cfg);
   if (tokens <= 0) return;
   if (streams_in == streams_out)
     throw std::invalid_argument("mhc_stream_update_f32: in/out must not alias");
   if (!post || !comb || !sublayer_out || !streams_in || !streams_out)
     throw std::invalid_argument("mhc_stream_update_f32: null pointer");
+  const auto addresses = reinterpret_cast<uintptr_t>(sublayer_out) |
+                         reinterpret_cast<uintptr_t>(streams_in) |
+                         reinterpret_cast<uintptr_t>(streams_out);
+  if (vectorize && cfg.hidden == 5120 && tokens >= 256 && tokens <= 65535 &&
+      addresses % alignof(uint2) == 0) {
+    static const bool announced = [] {
+      DGPP_LOG_INFO("DSV4.1 prefill: vector mHC stream update");
+      return true;
+    }();
+    (void)announced;
+    constexpr int columns = 5120 / 4;
+    static_assert(columns % kThreads == 0);
+    mhc_stream_update_f32_vector_kernel<<<dim3(columns / kThreads, tokens), kThreads, 0, stream>>>(
+        post, comb, reinterpret_cast<const uint2*>(sublayer_out),
+        reinterpret_cast<const uint2*>(streams_in), reinterpret_cast<uint2*>(streams_out));
+    DGPP_CUDA_OK(cudaGetLastError());
+    return;
+  }
   const size_t total = static_cast<size_t>(tokens) * cfg.hidden;
   const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
   mhc_stream_update_f32_kernel<<<blocks, kThreads, 0, stream>>>(

@@ -1,4 +1,5 @@
 #include "loaders/expert_read_queue.hpp"
+#include "common/arm_event_wait.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -12,46 +13,12 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
-#if defined(__aarch64__) && defined(__linux__)
-#include <sys/auxv.h>
-#endif
 
 namespace dgpp::expert {
 namespace {
 bool timed_reader_wait_available() {
-#if defined(__aarch64__) && defined(__linux__)
-  constexpr unsigned long wfxt = 1UL << 31;
   const char* mode = std::getenv("DGPP_EXPERT_READY_WORKER");
-  return mode && std::atoi(mode) == 2 && (getauxval(AT_HWCAP2) & wfxt);
-#else
-  return false;
-#endif
-}
-
-// CPU publication invalidates the waiter's exclusive monitor. A bounded wait
-// also guarantees progress if an event is missed; callers always recheck state.
-void reader_wait_change(uint32_t* sequence, uint32_t previous) {
-#if defined(__aarch64__) && defined(__linux__)
-  uint64_t now, frequency;
-  __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(now) :: "memory");
-  __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(frequency));
-  const uint64_t deadline = now + std::max<uint64_t>(1, frequency / 1000);
-  uint32_t changed;
-  __asm__ __volatile__("mov x9, %[deadline]\n\t"
-                       "sevl\n\twfe\n\t"
-                       "ldxr %w[changed], %[sequence]\n\t"
-                       "eor %w[changed], %w[changed], %w[previous]\n\t"
-                       "cbnz %w[changed], 1f\n\t"
-                       ".inst 0xd5031009\n\t"  // wfet x9; runtime HWCAP gated
-                       "1:\n\tclrex"
-                       : [changed] "=&r"(changed), [sequence] "+Q"(*sequence)
-                       : [previous] "r"(previous), [deadline] "r"(deadline)
-                       : "x9", "memory");
-  (void)changed;
-#else
-  (void)sequence;
-  (void)previous;
-#endif
+  return mode && std::atoi(mode) == 2 && arm_timed_event_wait_available();
 }
 
 void reader_pause() {
@@ -352,7 +319,7 @@ struct ReadQueueImpl {
     if (active) work.notify_all();
   }
   void check_scales(size_t record, std::span<uint8_t> buffer, ExpertProjection part, ReadLease& lease) {
-    if (config.require_mx_nibbles &&
+    if (config.require_mx_nibbles && !store->identity().native_mx &&
         !compactible_scales<0xf0, 0x70>(buffer, store->records()[record].layout, part))
       throw std::runtime_error("MX scale outside 112..127; disable DGPP_MX_PACKED_SCALES for this checkpoint");
     if (config.scan_nvfp4_scales && store->identity().format == Format::kNvfp4)
@@ -433,7 +400,7 @@ struct ReadQueueImpl {
           if (timed_reader_wait) {
             const uint32_t previous = __atomic_load_n(&wake_sequence, __ATOMIC_ACQUIRE);
             if (demand_window_active.load() && !stopping.load() && queued.load() == 0)
-              reader_wait_change(&wake_sequence, previous);
+              arm_wait_while_equal(&wake_sequence, previous, 1000);
           } else {
             reader_pause();
           }

@@ -2765,6 +2765,11 @@ Unix timestamp. The analyzer reports each target width separately and rejects
 partial-expert reads rather than silently rounding them into whole-expert bins.
 With tracing disabled there are no marker kernels or timing-file writes.
 
+For prepared EXL3, use `--exl3` in place of `--expert-bytes`. These traces
+record the count of complete expert loads directly, including loads of
+different sizes in the same layer. The option assumes the trace came from
+the EXL3 reader. Other stores can record multiple file records per expert.
+
 The subsequent [expert-cache what-if replay](expert-cache-whatif.md) uses the
 recorded demand/read/device traces to compare independent retention and
 prefetch choices without changing serving. Its initial deadline-weighted score

@@ -772,9 +772,16 @@ struct Dsv41Family final : ServeFamily {
   std::optional<dgpp::Dsv41ExpertPaging> paging;
   std::vector<int64_t> eos;
   std::unique_ptr<dgpp::Dsv41Model> model;
-  Dsv41Family(const std::string& checkpoint, int index_topk, int candidate_topk_blocks, int candidate_block_size)
+  Dsv41Family(const std::string& checkpoint, int index_topk, int candidate_topk_blocks, int candidate_block_size,
+              int verify_rows)
       : cfg(dgpp::Dsv41TextConfig::from_json_file((fs::path(checkpoint) / "config.json").string())),
         ckpt(checkpoint), eos{cfg.eos_token_id} {
+    if (cfg.weights_exl3 && !dgpp::Dsv41LayerStream::engram_source_dir().empty()) {
+      const auto source = dgpp::Dsv41TextConfig::from_json_file(
+          (fs::path(dgpp::Dsv41LayerStream::engram_source_dir()) / "config.json").string());
+      cfg.engram_mxfp4 = source.engram_mxfp4;
+    }
+    cfg.runtime_eager_verify_rows = std::max(cfg.runtime_eager_verify_rows, verify_rows);
     // The deployment's index budget (engine.index_topk / candidate_topk_blocks /
     // candidate_block_size, 2026-10-18) replaces the checkpoint's before the
     // memory plan, the layer shapes and the model read the config. Every
@@ -800,10 +807,14 @@ struct Dsv41Family final : ServeFamily {
   int64_t block_tokens() const override { return dgpp::Dsv41Model::kv_block_tokens_static(); }
   int prefill_chunk_tokens() const override { return dgpp::Dsv41Model::prefill_chunk_tokens(); }
   std::string pool_check(int64_t pool_tokens) const override {
-    // The ratio-1 kv source's entries are token slots, 21 bits in the select keys.
-    if (pool_tokens >= (int64_t(1) << 21)) return "exceeds the CSA2 entry-id space (2^21 entries)";
+    // Selection keys encode the entry within one sequence. The block table
+    // translates that entry into a physical slot after selection.
+    if (std::min(pool_tokens, position_limit()) >= (int64_t(1) << 21))
+      return "exceeds the CSA2 per-request entry-id space (2^21 entries)";
+    if (pool_tokens > INT32_MAX) return "exceeds the CSA2 physical token slot range";
     return "";
   }
+  int64_t position_limit() const override { return cfg.max_position_embeddings; }
   const char* kv_format_name() const override { return "fp4_block main + fp8_block window"; }
   int decode_rows_cap() const override { return dgpp::Dsv41Model::decode_rows_cap(); }
   int default_mtp_depth() const override { return cfg.dspark_block_size; }
@@ -822,12 +833,16 @@ struct Dsv41Family final : ServeFamily {
     return static_cast<size_t>(decode_rows) * static_cast<size_t>(cfg.hc_mult + 1) *
            static_cast<size_t>(cfg.hidden_size) * 2;
   }
+  bool collect_prefill_routes() const {
+    const char* skip = std::getenv("DGPP_EXL3_SKIP_PREFILL_ROUTE_OUTPUT");
+    return !cfg.weights_exl3 || !skip || std::string_view(skip) != "1";
+  }
   dgpp::MemoryPlan plan(int forward_rows, int64_t context, int rank, int world_, bool fabric, int slots,
                         bool mtp, int decode_rows) const override {
     return dgpp::Dsv41Model::plan_memory(
         cfg, forward_rows, context, fabric ? rank : 0, fabric ? world_ : 1,
         (fabric || paging) ? dgpp::Dsv41Residency::Resident : dgpp::Dsv41Residency::Streaming, slots,
-        fabric && mtp, decode_rows, /*serving_logits=*/true, paging ? &*paging : nullptr);
+        fabric && mtp, decode_rows, /*serving_logits=*/true, paging ? &*paging : nullptr, collect_prefill_routes());
   }
   size_t snapshot_bytes(int world_, bool mtp) const override {
     return dgpp::Dsv41Model::session_snapshot_bytes(cfg, world_, mtp);
@@ -846,7 +861,7 @@ struct Dsv41Family final : ServeFamily {
         cfg, ckpt, forward_rows, pool_tokens,
         (fabric || paging) ? dgpp::Dsv41Residency::Resident : dgpp::Dsv41Residency::Streaming, reducer,
         fabric ? rank : 0, fabric ? world_ : 1, slots, fabric && mtp, decode_rows,
-        /*serving_logits=*/true, paging ? &*paging : nullptr);
+        /*serving_logits=*/true, paging ? &*paging : nullptr, collect_prefill_routes());
   }
   void destroy_model() override { model.reset(); }
   size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
@@ -1382,7 +1397,7 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
                                          dgpp::LatentFormat kv_format,
                                          const std::optional<dgpp::RopeScaling>& rope_scaling,
                                          bool fp8_head_mma, int index_topk, int candidate_topk_blocks,
-                                         int candidate_block_size, const std::string& activations) {
+                                         int candidate_block_size, const std::string& activations, int verify_rows) {
   const dgpp::ModelArchitecture arch =
       dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string());
   if (activations != "bf16" && activations != "native")
@@ -1390,7 +1405,7 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
   if (activations == "native" && arch != dgpp::ModelArchitecture::MinimaxM3)
     throw std::invalid_argument("engine.activations native is currently supported only for MiniMax");
   if (arch == dgpp::ModelArchitecture::DeepseekV41)
-    return std::make_unique<Dsv41Family>(ckpt, index_topk, candidate_topk_blocks, candidate_block_size);
+    return std::make_unique<Dsv41Family>(ckpt, index_topk, candidate_topk_blocks, candidate_block_size, verify_rows);
   // The index budget is the DeepSeek-V4.1 indexer's: no other family has a
   // configurable selection, so a key that names one is a misconfiguration.
   if (index_topk > 0 || candidate_topk_blocks > 0 || candidate_block_size > 0)
@@ -1694,7 +1709,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
       try {
         const bool worked = pass();
         observe();
-        if (!worked) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (!worked) service.wait_for_admission(std::chrono::milliseconds(5));
       } catch (const std::exception& e) {
         fail_service(e.what());
         drained.store(true);
@@ -1906,7 +1921,7 @@ int main(int argc, char** argv) {
       "    snapshot arena per rank (slots = X GiB / one session's state);\n"
       "    [--no-prefix-cache] turns it off; every rank takes rank 0's slot\n"
       "    count from the warm record\n"
-      "  admission (M6 6d): [--admission full|grow (default full)]\n"
+      "  admission (M6 6d): [--admission full|grow|park (default full)]\n"
       "    [--admission-window N (default 256)]: grow reserves prompt + N\n"
       "    tokens, grows at tick top, and sheds the youngest request\n"
       "    (finish_reason length) when the pool runs out; every rank takes\n"
@@ -3259,15 +3274,6 @@ int main(int argc, char** argv) {
                    "runtime_adapters=false and no dflash_model");
     return 2;
   }
-  if (mtp && !decode_graph && !expert_streaming) {
-    DGPP_LOG_ERROR("--mtp currently requires --decode-graph");
-    return 1;
-  }
-  if (expert_streaming && mtp && lookup_tail &&
-      (!lookup_draft || mtp_schedule || lookup_tail > dgpp::kSpecRows - 1 - mtp_depth)) {
-    DGPP_LOG_ERROR("eager MTP lookup tail requires lookup drafting, fixed depth and a verification block within kSpecRows");
-    return 2;
-  }
   // The graph world: the fabric, or a world of one with the
   // decode graph — the resident model, the graph engine and MTP on a single
   // Spark over a bus whose collectives are the identity. Without the graph
@@ -3288,8 +3294,8 @@ int main(int argc, char** argv) {
                    dgpp::kSampleMaxCandidates, sampling_candidates);
     return 2;
   }
-  if (admission_mode != "full" && admission_mode != "grow") {
-    DGPP_LOG_ERROR("--admission must be full or grow, got '{}'", admission_mode);
+  if (admission_mode != "full" && admission_mode != "grow" && admission_mode != "park") {
+    DGPP_LOG_ERROR("--admission must be full, grow or park, got '{}'", admission_mode);
     return 2;
   }
   try {
@@ -3308,6 +3314,10 @@ int main(int argc, char** argv) {
   }
   if (prefix_cache_gib < 0.0) {
     DGPP_LOG_ERROR("--prefix-cache-gib must be >= 0, got {}", prefix_cache_gib);
+    return 2;
+  }
+  if (admission_mode == "park" && (!nvme_cache || decode_graph)) {
+    DGPP_LOG_ERROR("park admission requires an enabled disk tier and eager decode");
     return 2;
   }
   if (nvme_cache && !(nvme_cache_gib > 0.0)) {
@@ -3449,7 +3459,19 @@ int main(int argc, char** argv) {
     // everything below the engine interface comes from it.
     std::unique_ptr<ServeFamily> family =
         make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
-                    candidate_block_size, activations);
+                    candidate_block_size, activations, 1 + mtp_depth + lookup_tail);
+    auto* dsv41 = dynamic_cast<Dsv41Family*>(family.get());
+    const bool prepared_exl3 = dsv41 && world == 2 && dsv41->cfg.exl3_image_rank == rank;
+    if (dsv41 && dsv41->cfg.exl3_stage_demands && decode_graph)
+      throw std::invalid_argument("disk-backed EXL3 experts require engine.decode_graph=false for demand staging");
+    const bool eager_experts = expert_streaming.has_value() || prepared_exl3;
+    if (mtp && !decode_graph && !eager_experts)
+      throw std::invalid_argument("--mtp requires decode graphs or DeepSeek expert streaming");
+    const char* grammar_proposals = std::getenv("DGPP_DSV41_GRAMMAR_PROPOSALS");
+    const bool grammar_tail = grammar_proposals && std::string_view(grammar_proposals) == "1";
+    if (eager_experts && !decode_graph && mtp && lookup_tail &&
+        ((!lookup_draft && !grammar_tail) || mtp_schedule || lookup_tail > dgpp::kMaxEagerVerifyRows - 1 - mtp_depth))
+      throw std::invalid_argument("eager MTP tail requires history or grammar proposals, fixed depth and a supported row count");
     if (expert_streaming) family->set_expert_streaming(*expert_streaming);
     if (runtime_adapters) {
       const auto* glm = dynamic_cast<GlmDsaFamily*>(family.get());
@@ -3496,6 +3518,11 @@ int main(int argc, char** argv) {
     }
     const std::string family_name = std::string(family->name());
     if (mtp) family->check_mtp_depth(mtp_depth);
+    if (expert_streaming && mtp && lookup_tail > dgpp::kSpecRows - 1 - mtp_depth &&
+        family_name != "deepseek_v41") {
+      DGPP_LOG_ERROR("verification blocks above eight rows require the DeepSeek V4.1 eager engine");
+      return 2;
+    }
     // The Dory family's two keys (docs/dory_plan.md D1, D2) and its two
     // refusals (plan D4): no draft layer, so speculation is refused by name,
     // and the loop keys belong to no other family.
@@ -3758,13 +3785,16 @@ int main(int argc, char** argv) {
           "serve: request context limit {} tokens (the {}-token K/V pool from engine.kv_capacity {}; "
           "this family states no positional ceiling of its own)",
           context_limit, pool_tokens, kv_capacity);
-    // The forward rows: the family's chunk, raised to a configured prefill
-    // budget above it (2026-09-29: the AutoRound hybrid's expert GEMM tiles
-    // pad 38 % of 4096-token chunks' segments and 17 % of 8192's; the
-    // memory plan below sizes the workspaces for whatever is chosen).
-    const int64_t chunk_pref = std::max<int64_t>(
+    // Explicit busy and idle budgets bound every prefill call in the
+    // prepared EXL3 eager path. Size its workspace for that bound while
+    // retaining space for a full sliding-window tail.
+    int64_t chunk_pref = std::max<int64_t>(
         {static_cast<int64_t>(family->prefill_chunk_tokens()), static_cast<int64_t>(prefill_budget_tokens),
          static_cast<int64_t>(prefill_idle_budget_tokens)});
+    if (prepared_exl3 && prefill_budget_tokens > 0 && prefill_idle_budget_tokens > 0) {
+      chunk_pref = std::max<int64_t>({prefill_idle_budget_tokens, dsv41->cfg.sliding_window,
+                                     family->block_tokens()});
+    }
     const int forward_rows = static_cast<int>(std::min<int64_t>(pool_tokens, chunk_pref));
     // The pre-flight memory check's inputs (see check_memory_plan): the
     // prefix arena at this shape, and the engine's own buffers (the sampler
@@ -3991,7 +4021,8 @@ int main(int argc, char** argv) {
     knobs.max_connections = max_connections;
     knobs.queue_limit = queue_limit;
     knobs.admission_gather_ms = admission_gather_ms;
-    knobs.admission.mode = admission_mode == "grow"
+    knobs.admission.mode = admission_mode == "park" ? dgpp::sched::AdmissionPolicy::Mode::kParkOnPressure
+                               : admission_mode == "grow"
                                ? dgpp::sched::AdmissionPolicy::Mode::kGrowOnDemand
                                : dgpp::sched::AdmissionPolicy::Mode::kFullReserve;
     knobs.admission.window_tokens = admission_window;
@@ -4055,8 +4086,9 @@ int main(int argc, char** argv) {
         // its own stream (plan D9, the stream-ordered reducer; 2026-09-14),
         // DGPP_DSV41_EAGER_FOLD=1 restores the host-driven one for an A/B;
         // the other families keep the host-driven reducer.
+        const char* eager_fold = std::getenv("DGPP_DSV41_EAGER_FOLD");
         const bool stream_folds = (std::string(family->name()) == "deepseek_v41" &&
-                                   std::getenv("DGPP_DSV41_EAGER_FOLD") == nullptr) ||
+                                   (!eager_fold || std::string_view(eager_fold) == "0")) ||
                                   std::string(family->name()) == "deepseek_v4";
         std::unique_ptr<dgpp::BoundaryReducer> reducer_owner;
         if (stream_folds)
@@ -4134,11 +4166,20 @@ int main(int argc, char** argv) {
           // previous run's index digest): rank 0 adopts only when every
           // rank holds the same one, and says so on the warm record.
           const bool persisted = nvme_cache && nvme_cache_persist;
+          const std::string graph_recipe = prepared_exl3 ? dsv41->model->exl3_graph_recipe() : std::string{};
           if (rank == 0) {
             if (journal) {
               std::vector<std::pair<int, std::string>> notes;
               if (!journal->wait_peers_ready(rendezvous_timeout_ms,
                                              [rank] { return peer_should_stop(rank); }, &notes)) return false;
+              for (auto& [peer, note] : notes) {
+                const size_t split = note.find('|');
+                const auto peer_recipe = split == std::string::npos ? std::string_view{} : std::string_view(note).substr(0, split);
+                if (peer_recipe != graph_recipe)
+                  throw std::runtime_error(std::format("rank {} EXL3 graph settings '{}' differ from rank 0 '{}'",
+                                                       peer, peer_recipe, graph_recipe));
+                if (split != std::string::npos) note.erase(0, split + 1);
+              }
               bool adopt = false;
               if (persisted) {
                 const std::string own = eng->disk_candidate_digest();
@@ -4162,7 +4203,8 @@ int main(int argc, char** argv) {
             }
             return true;
           }
-          reader->send_ready(persisted ? eng->disk_candidate_digest() : std::string());
+          const std::string cache_note = persisted ? eng->disk_candidate_digest() : std::string{};
+          reader->send_ready(graph_recipe.empty() ? cache_note : graph_recipe + "|" + cache_note);
           bool adopt = false;
           const bool ok = dgpp::serve::wait_journal_warm(
               &*reader, [rank] { return peer_should_stop(rank); },
@@ -4281,7 +4323,7 @@ int main(int argc, char** argv) {
               dgpp::make_fabric_sample(bus.get(), rank, world, sample_prefix.data, sample_gather.data,
                                        family->vocab_size()),
               &grammar_vocab, prefix_slots);
-          engine->set_prefill_group(expert_streaming.has_value() && prefill_group);
+          engine->set_prefill_group(eager_experts && prefill_group);
           if (mtp) {
             const char* setting = std::getenv("DGPP_EAGER_PICK_TRANSPORT");
             const std::string_view mode = setting ? setting : "host";
@@ -4297,7 +4339,11 @@ int main(int argc, char** argv) {
                 }, mtp_schedule, static_cast<float>(mtp_schedule_row_ms), static_cast<float>(mtp_schedule_base_ms),
                 static_cast<float>(mtp_schedule_lambda), mtp_schedule_min_depth, mtp_schedule_adapt);
           }
-          if (mtp && lookup_draft) engine->configure_eager_lookup(lookup_nmin, lookup_nstrong, lookup_agree, lookup_tail);
+          if (mtp && (lookup_draft || lookup_tail)) {
+            engine->configure_eager_lookup(lookup_draft ? lookup_nmin : 0, lookup_nstrong, lookup_agree, lookup_tail);
+            DGPP_LOG_INFO("rank {}: eager history lookup {}, extra proposal rows {}, grammar proposals {}",
+                          rank, lookup_draft ? "on" : "off", lookup_tail, grammar_tail ? "on" : "off");
+          }
           knobs.admission = dgpp::serve::resolve_prefill_policy(
               knobs.admission, *engine, prefill_early_admission_override);
           peer_policy = knobs.admission;

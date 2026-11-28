@@ -19,6 +19,7 @@
 // models/glm/trace.hpp.
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -28,6 +29,8 @@
 
 #include "kernels/glm_moe_launch.hpp"
 #include "models/glm/moe.hpp"
+
+namespace dgpp::expert { class Exl3RequestResidency; class Exl3PrefillReader; class Exl3RetainedSlots; }
 
 namespace dgpp {
 class Sm12xMoe;
@@ -78,6 +81,7 @@ class GlmMoeLayer {
               int max_tokens, int decode_slots = 0,
               int graph_table_slots = 0);
   ~GlmMoeLayer();
+  void set_dspark_expert_mma(bool enabled) { dspark_expert_mma_ = enabled; }
   GlmMoeLayer(const GlmMoeLayer&) = delete;
   GlmMoeLayer& operator=(const GlmMoeLayer&) = delete;
 
@@ -138,6 +142,23 @@ class GlmMoeLayer {
   void enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens,
                             const uint64_t* table, ExpertDemand* demand, cudaStream_t stream,
                             cudaEvent_t before_demand = nullptr, cudaEvent_t after_routed = nullptr, bool resident_wave = false);
+  // Publish the current logical-to-physical views and residency before graph
+  // execution. The caller orders consumption and reuse of this layer's sources.
+  static void seed_global_exl3(const GlmMoeWeights& w, int experts, expert::Exl3PrefillReader& reader);
+  void publish_exl3_mask(int layer, uint8_t* device_resident, cudaStream_t stream);
+  void publish_exl3_layer(int layer, uint8_t* device_resident, cudaStream_t stream);
+  void enqueue_exl3_paged_device(const uint16_t* hidden, uint16_t* out, int tokens, int layer,
+                                 const uint8_t* resident, ExpertDemand* demand, cudaStream_t stream);
+  // An early release runs after the cold outputs are enqueued and before
+  // residency copies. If it released with copies pending, the caller must
+  // wait before the next use of their shared scratch or expert bindings.
+  struct Exl3MissStats { uint64_t reads = 0, bytes = 0; bool promotions_pending = false; };
+  Exl3MissStats service_exl3_misses(const uint16_t* hidden, int tokens, int layer,
+                                   ExpertDemand* demand, cudaStream_t service,
+                                   const std::function<void()>& release = {});
+  void wait_exl3_service();
+  void enable_exl3_retention(uint8_t* host, const uint8_t* device, size_t slot_bytes);
+  void account_exl3_hits(std::span<const int32_t> ids);
   // The host path with the fp32 chain handed back UNROUNDED (out
   // [tokens, hidden] f32) — the Qwen MoE continues it with its BF16 shared
   // expert and rounds once after (models/qwen/moe_layer.hpp).
@@ -253,7 +274,21 @@ class GlmMoeLayer {
   // Streaming-weight interface (M4 diagnostic forward): swap the device weight
   // views (router gate/bias, expert and shared matrices). Device scratch
   // and segmentation buffers are shape-keyed and unaffected.
-  void rebind(const GlmMoeWeights& w) { w_ = w; }
+  void bind_exl3_residency(expert::Exl3RequestResidency* cache, std::span<const uint8_t* const> sources,
+                           std::span<const uint64_t> requests) {
+    exl3_cache_ = cache;
+    exl3_sources_ = sources;
+    exl3_requests_ = requests;
+  }
+  void rebind(const GlmMoeWeights& w) {
+    w_ = w;
+    exl3_cache_ = nullptr;
+    exl3_sources_ = {};
+    exl3_requests_ = {};
+    exl3_prefill_table_slot_ = -1;
+  }
+  // The prepared resident EXL3 backbone uses one graph-table slot per layer.
+  void set_exl3_prefill_table_slot(int slot) { exl3_prefill_table_slot_ = slot; }
 
   struct SharedPrefillRow {
     const uint16_t* input = nullptr;
@@ -294,6 +329,7 @@ class GlmMoeLayer {
   // stream, for that entry's previous upload to have executed.
   void upload_expert_views(MoeExpertView* d_dst, bool with_shared,
                            cudaStream_t stream, const MoeExpertView* routed = nullptr);
+  bool prepare_exl3_graph_views(int slot, cudaStream_t stream);
   // The grouped chain shared by enqueue() and enqueue_prefill(): gather,
   // gate/up over the routed segments and the shared segment, swiglu, the
   // down projection — on the chosen kernel. accumulate_grouped consumes the
@@ -306,7 +342,8 @@ class GlmMoeLayer {
                             size_t rows_total, cudaStream_t stream, const MoeTile* tiles = nullptr,
                             const int32_t* tile_count = nullptr, int tile_cap = 0,
                             bool execute_shared = true, int activation_row = 0,
-                            int activation_rows = -1, bool all_prepared = false);
+                            int activation_rows = -1, bool all_prepared = false, bool input_gathered = false,
+                            const MoeExpertView* view_override = nullptr);
   // Whether the routed chain's tensor-core launches take the tile list: the
   // wide packed int4 kernel (engine.expert_tile_list = false keeps the max_rows grid).
   bool packq_tile_list() const;
@@ -321,13 +358,62 @@ class GlmMoeLayer {
   // The router, then (hash routing) the routes replaced from the table.
   void route(const uint16_t* hidden, int tokens, cudaStream_t stream, int* counters = nullptr,
              int token_row = 0);
-  void prefill_chain(const uint16_t* hidden, int tokens, cudaStream_t stream, int route_row = 0);
+  void prefill_chain(const uint16_t* hidden, int tokens, cudaStream_t stream, int route_row = 0, int request_offset = 0);
   bool shared_aside_takes(bool with_shared, int tokens) const;
   bool shared_lane_takes(bool with_shared, int tokens) const;
   const int32_t* hash_tid2eid_ = nullptr;
   const int64_t* hash_tokens_ = nullptr;
   int hash_vocab_ = 0;
 
+  expert::Exl3RequestResidency* exl3_cache_ = nullptr;
+  std::span<const uint8_t* const> exl3_sources_;
+  std::span<const uint64_t> exl3_requests_;
+  std::unique_ptr<expert::Exl3PrefillReader> exl3_reader_;
+  std::unique_ptr<expert::Exl3RetainedSlots> exl3_retained_;
+  uint8_t* exl3_retained_host_ = nullptr;
+  const uint8_t* exl3_retained_device_ = nullptr;
+  size_t exl3_retained_slot_bytes_ = 0;
+  MoeExpertView* h_exl3_retained_views_ = nullptr;
+  MoeExpertView* d_exl3_retained_views_ = nullptr;
+  uint64_t exl3_retained_hits_ = 0;
+  uint64_t exl3_retained_fills_ = 0;
+  uint64_t exl3_retained_view_uploads_ = 0;
+  uint64_t exl3_retained_view_bytes_ = 0;
+  void direct_exl3_prefill_chain(const uint16_t* hidden, int tokens, int route_row, int owner_row,
+                                 bool shared, MoeExpertKernel kernel, cudaStream_t stream);
+  expert::Exl3PrefillReader& exl3_reader();
+  void enqueue_exl3_slots(const uint16_t* hidden, const MoeExpertView* table, const int32_t* order,
+                          const int32_t* runs, int slots, int inter, int shared_inter, cudaStream_t stream,
+                          bool allow_two_blocks = true);
+  void enqueue_exl3_wave(const uint16_t* hidden, const MoeExpertView* table, const uint8_t* included,
+                         int slots, bool include_shared, cudaStream_t stream);
+  std::span<const uint64_t> exl3_decode_owners(std::span<const int32_t> ids) const;
+  std::span<const int32_t> distinct_exl3_routes(std::span<const int32_t> ids);
+  std::vector<int32_t> exl3_distinct_;
+  // Pinned [graph layers][experts], followed by one mask per possible ready
+  // group in a single miss service. Only the service stream uses the latter.
+  uint8_t* h_exl3_masks_ = nullptr;
+  uint8_t* d_exl3_ready_ = nullptr;
+  int32_t* d_exl3_logical_slots_ = nullptr;  // immutable logical slot indices for singleton cold waves
+  std::vector<int32_t> exl3_single_slots_;  // logical slot, or negative for absent / repeated experts
+  int32_t* h_exl3_ready_routes_ = nullptr;
+  int32_t* d_exl3_ready_routes_ = nullptr;
+  uint64_t exl3_ready_compact_waves_ = 0;
+  cudaEvent_t exl3_service_done_ = nullptr;
+  bool exl3_gpu_copy_ = false;
+  struct Exl3StageStats { uint64_t calls = 0, requested = 0, cold = 0, bytes = 0, gpu_bytes = 0, promotions = 0; };
+  Exl3StageStats exl3_stage_stats_[2];
+  uint64_t exl3_batched_promotions_ = 0;
+  struct Exl3PrefillTiles {
+    uint64_t issued = 0, used = 0;
+    uint64_t waves = 0, short_waves = 0, short_wave_issued = 0;
+  };
+  Exl3PrefillTiles exl3_prefill_tiles_[2];  // by resident or cold expert
+  void stage_exl3_demands(const int32_t* ids, size_t selections, bool decode, cudaStream_t stream, int request_row = 0);
+  bool exl3_resident(int expert) const;
+  void begin_global_exl3(std::span<const int32_t> ids, int row, bool decode, bool hits_only = false);
+  void stage_exl3_host_demands(std::span<const int32_t> ids, bool decode, cudaStream_t stream, int request_row);
+  std::vector<uint8_t> exl3_needed_;
   GlmMoeWeights w_;
   GlmMoeConfig cfg_;
   int max_tokens_;
@@ -351,6 +437,7 @@ class GlmMoeLayer {
   uint8_t* d_q_scales_ = nullptr;
   float* d_q_gs_ = nullptr;
   size_t q_rows_cap_ = 0, q_k_cap_ = 0;
+  bool dspark_expert_mma_ = false;
   bool down_bf16_ = false;  // the last chain wrote bf16 down rows into d_down_ (W4A4, no shared segment)
   void ensure_w4a4(size_t rows, int k);
   float* d_acc_ = nullptr;   // [max_tokens, hidden] the fp32 chain
@@ -505,14 +592,23 @@ class GlmMoeLayer {
   cudaEvent_t view_ring_event_[kViewRing] = {};
   bool view_ring_armed_[kViewRing] = {};
   int view_ring_next_ = 0;
-  // Per-graph-slot tables (capture mode): [graph_table_slots_] rows of
-  // [n_experts * 3] each. The pinned rows are the upload sources, the
+  // Per-layer graph tables: [graph_table_slots_] rows of [(n_experts+1)*3].
+  // The pinned rows are the upload sources, the
   // device rows are what the recorded kernels read — each slot its own,
-  // uploaded once by prepare_graph_table() (a replay copies nothing; the
-  // former per-replay upload node cost 42 H2D nodes per token).
+  // prepared before use. EXL3 can share the current binding with prefill.
   MoeExpertView* h_expert_views_graph_ = nullptr;
   MoeExpertView* d_expert_views_graph_ = nullptr;
   std::vector<bool> graph_table_ready_;
+  struct Exl3GraphViews {
+    const Exl3Matrix* weights = nullptr;
+    const expert::Exl3RequestResidency* residency = nullptr;
+    uint64_t revision = 0;
+    bool operator==(const Exl3GraphViews&) const = default;
+  };
+  std::vector<Exl3GraphViews> exl3_graph_views_;
+  int exl3_prefill_table_slot_ = -1;
+  uint64_t exl3_prefill_view_uploads_ = 0;
+  uint64_t exl3_prefill_view_reuses_ = 0;
   int graph_table_slots_ = 0;
 };
 

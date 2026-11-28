@@ -227,7 +227,7 @@ void PrefixCache::give_back_slot(int slot) {
   free_.insert(it, slot);
 }
 
-int PrefixCache::evict_lru(int* disk) {
+int PrefixCache::evict_lru(int* disk, const PrefixRetention* incoming, int64_t position) {
   // The least recently used unpinned entry; a pinned one only when every
   // candidate is pinned — or when the pinned entries hold more slots than
   // the cap allows, where a pin protects nothing.
@@ -235,19 +235,8 @@ int PrefixCache::evict_lru(int* disk) {
   for (const Entry& e : entries_) pinned_slots += e.live && !e.key.empty() ? 1 : 0;
   const bool protect = cfg_.pin_max_pct >= 100 ||
                        (cfg_.pin_max_pct > 0 && pinned_slots * 100 <= cfg_.pin_max_pct * cfg_.slots);
-  int victim = -1;
-  for (size_t i = 0; i < entries_.size(); ++i) {
-    const Entry& e = entries_[i];
-    if (!e.live || e.attached > 0 || e.busy) continue;
-    if (victim < 0) {
-      victim = static_cast<int>(i);
-      continue;
-    }
-    const Entry& v = entries_[static_cast<size_t>(victim)];
-    const bool pinned = protect && !e.key.empty(), victim_pinned = protect && !v.key.empty();
-    if ((victim_pinned && !pinned) || (pinned == victim_pinned && e.last_use < v.last_use))
-      victim = static_cast<int>(i);
-  }
+  const int victim = prefix_victim(entries_, [](const Entry& e) { return !e.attached && !e.busy; },
+                                   protect, incoming, position);
   if (disk != nullptr) *disk = -1;
   if (victim < 0) return -1;
   Entry& e = entries_[static_cast<size_t>(victim)];
@@ -283,12 +272,14 @@ int PrefixCache::acquire_slot() {
 }
 
 int PrefixCache::insert(const int64_t* ids, int64_t position, int slot, uint64_t now,
-                        const Images& images, int64_t next_token, const std::string& key) {
+                        const Images& images, int64_t next_token, const std::string& key,
+                        const PrefixRetention& retention) {
   if (position <= 0) throw std::invalid_argument("PrefixCache: empty entry");
   if (slot < 0 || slot >= cfg_.slots)
     throw std::out_of_range("PrefixCache: slot out of range");
   const uint64_t h = with_images(hash_prefix(ids, position), position, images);
-  if (find_exact(ids, position, h, images, next_token) >= 0) {
+  if (const int other = find_exact(ids, position, h, images, next_token); other >= 0) {
+    promote(other, retention);
     ++stats_.duplicates;
     return -1;
   }
@@ -319,6 +310,7 @@ int PrefixCache::insert(const int64_t* ids, int64_t position, int slot, uint64_t
   e.last_use = now;
   e.live = true;
   e.key = key;
+  e.retention = retention;
   // Reuse a dead record's index when one exists (bounded memory), else
   // append; either way the choice is deterministic.
   int index = -1;

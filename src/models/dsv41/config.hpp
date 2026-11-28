@@ -101,6 +101,8 @@ struct Dsv41TextConfig {
   // the model's explicit expert-paging constructor option.
   bool runtime_page_experts = false;
   bool runtime_resident_draft_experts = false;
+  // Long single-slot copies require extra ring entries until their verdict.
+  int runtime_eager_verify_rows = 32;
   int n_routed_experts = 384;
   int n_shared_experts = 1;
   int num_experts_per_tok = 6;
@@ -148,6 +150,27 @@ struct Dsv41TextConfig {
   // exl3_k_map.json beside config.json (the serving kit's schema), which
   // the binding table needs to state every trellis shape.
   bool weights_exl3 = false;
+  bool exl3_stage_demands = false;
+  bool exl3_global_lru = false;
+  bool exl3_protect_decode = false;
+  size_t exl3_target_expert_bytes(int layer) const {
+    return 3 * size_t(hidden_size) * (moe_intermediate_size / 2) * exl3_bits_routed(layer) / 8;
+  }
+  int exl3_request_window_seconds = 0;
+  size_t exl3_stage_bytes() const {
+    if (!exl3_stage_demands) return 0;
+    size_t maximum = 0;
+    for (int layer = 0; layer < num_hidden_layers; ++layer) {
+      size_t cold = 0;
+      for (int e = 0; e < n_routed_experts; ++e)
+        cold += exl3_mapped.at(static_cast<size_t>(layer) * n_routed_experts + e);
+      const size_t bytes = cold * exl3_target_expert_bytes(layer);
+      maximum = std::max(maximum, bytes);
+    }
+    return maximum;
+  }
+  int exl3_image_rank = -1;  // rank-local, n-major target trellises (pack_exl3_tp2.py)
+  std::vector<uint8_t> exl3_mapped;  // flattened layer/expert ids backed by SSD
   struct Exl3Bits {
     std::vector<int> routed;  // [num_hidden_layers]
     std::vector<int> shared;  // [num_hidden_layers], shared_overrides applied

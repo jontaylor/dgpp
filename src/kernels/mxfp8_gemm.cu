@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
@@ -6,6 +7,7 @@
 #include <cuda_fp8.h>
 
 #include "common/cuda_check.hpp"
+#include "common/spec_limits.hpp"
 #include "kernels/mxfp8_gemm.hpp"
 #include "kernels/mxfp8_quant.cuh"
 #include "kernels/pdl.cuh"
@@ -110,7 +112,7 @@ __device__ __forceinline__ uint2 woa_token_pair(const uint8_t* token) {
 
 // Up to four rows can use the unused half of an eight-row MMA tile for the
 // quantization residual. Wider calls reuse each weight fragment in a second MMA.
-enum class ActivationParts { Single, PairedRows, SecondMma };
+enum class ActivationParts { Single, PairedRows, SecondMma, TokenPanels };
 
 template <bool AlignedScales, int FixedRows, bool StreamWeights, ActivationParts Parts>
 __global__ __launch_bounds__(woa_warps * 32) void woa_decode_kernel(
@@ -129,7 +131,8 @@ __global__ __launch_bounds__(woa_warps * 32) void woa_decode_kernel(
   // 16-byte padding separates the row banks for the fragment reads.
   constexpr int pitch = woa_step + 16;
   __shared__ __align__(16) uint8_t stage[woa_warps][2][16][pitch];
-  __shared__ float partial[woa_warps][16][8];
+  constexpr bool two_panels = Parts == ActivationParts::TokenPanels;
+  __shared__ float partial[woa_warps][16][two_panels ? 16 : 8];
   __shared__ uint64_t ready[woa_warps][2];
   auto barrier_address = [&](int slot) {
     return static_cast<unsigned>(__cvta_generic_to_shared(&ready[warp][slot]));
@@ -179,8 +182,11 @@ __global__ __launch_bounds__(woa_warps * 32) void woa_decode_kernel(
   };
   const bool live = row8 < rows;
   const size_t token_row = (size_t(live ? row8 : 0) * groups + group) * k;
-  float acc[4]{}, correction[4]{};
-  const size_t plane = size_t(rows) * groups * k;
+  float acc[4]{}, second[4]{};
+  // The residual plane follows all rows. In a wide verification the same
+  // weight fragment instead multiplies rows 8..15 of the activation tensor.
+  const size_t plane = size_t(two_panels ? 8 : rows) * groups * k;
+  const bool second_live = two_panels ? row8 + 8 < rows : live;
   issue(k0, 0);
   // The first compulsory copy reads only the resident projection. Finish must
   // publish every activation code and scale before this grid consumes them.
@@ -190,7 +196,7 @@ __global__ __launch_bounds__(woa_warps * 32) void woa_decode_kernel(
     if (step + 1 < span / woa_step) issue(base + woa_step, slot ^ 1);
     const size_t token_base = token_row + base;
     WoaActivationWindow activation;
-    if constexpr (FixedRows == 8) {
+    if constexpr (FixedRows == 8 || two_panels) {
 #pragma unroll
       for (int q = 0; q < woa_step / 32; ++q) {
         const size_t off = token_base + q * 32;
@@ -209,11 +215,11 @@ __global__ __launch_bounds__(woa_warps * 32) void woa_decode_kernel(
 #pragma unroll
     for (int chunk = 0; chunk < woa_step; chunk += 128) {
       uint32_t token_scales = 0;
-      if constexpr (FixedRows == 8) token_scales = activation.scales[chunk / 128];
+      if constexpr (FixedRows == 8 || two_panels) token_scales = activation.scales[chunk / 128];
       else if (live) token_scales = *reinterpret_cast<const uint32_t*>(scales + (token_base + chunk) / 32);
-      uint32_t low_scales = 0;
-      if constexpr (Parts == ActivationParts::SecondMma)
-        if (live) low_scales = *reinterpret_cast<const uint32_t*>(scales + (plane + token_base + chunk) / 32);
+      uint32_t second_scales = 0;
+      if constexpr (Parts == ActivationParts::SecondMma || two_panels)
+        if (second_live) second_scales = *reinterpret_cast<const uint32_t*>(scales + (plane + token_base + chunk) / 32);
       const float* ws = weight_scale + size_t(column / 32) * (k / 32) + (base + chunk) / 32;
       float4 four;
       if constexpr (AlignedScales) four = *reinterpret_cast<const float4*>(ws);
@@ -228,13 +234,13 @@ __global__ __launch_bounds__(woa_warps * 32) void woa_decode_kernel(
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                      : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(address));
         uint2 token{};
-        if constexpr (FixedRows == 8) token = activation.codes[kk / 32];
+        if constexpr (FixedRows == 8 || two_panels) token = activation.codes[kk / 32];
         else if (live) token = woa_token_pair(codes + token_base + kk + part * 4);
         mma(acc, a, token.x, token.y, (__float_as_uint(weight_scales[j]) >> 23) & 255, (token_scales >> (8 * j)) & 255);
-        if constexpr (Parts == ActivationParts::SecondMma) {
-          const uint2 low = live ? woa_token_pair(codes + plane + token_base + kk + part * 4) : make_uint2(0, 0);
-          mma(correction, a, low.x, low.y, (__float_as_uint(weight_scales[j]) >> 23) & 255,
-              (low_scales >> (8 * j)) & 255);
+        if constexpr (Parts == ActivationParts::SecondMma || two_panels) {
+          const uint2 next = second_live ? woa_token_pair(codes + plane + token_base + kk + part * 4) : make_uint2(0, 0);
+          mma(second, a, next.x, next.y, (__float_as_uint(weight_scales[j]) >> 23) & 255,
+              (second_scales >> (8 * j)) & 255);
         }
       }
     }
@@ -242,7 +248,8 @@ __global__ __launch_bounds__(woa_warps * 32) void woa_decode_kernel(
   }
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    if constexpr (Parts == ActivationParts::SecondMma) acc[i] += correction[i];
+    if constexpr (Parts == ActivationParts::SecondMma) acc[i] += second[i];
+    if constexpr (two_panels) partial[warp][row8 + (i / 2) * 8][8 + part * 2 + i % 2] = second[i];
     partial[warp][row8 + (i / 2) * 8][part * 2 + i % 2] = acc[i];
   }
   __syncthreads();
@@ -431,12 +438,17 @@ static void launch_decode_parts(const uint8_t* codes, const uint8_t* scales, con
       kernel<<<groups * n / 16, woa_warps * 32, 0, stream>>>(
           codes, scales, w, ws, out, rows, groups, n, early_weight_copy);
     };
-    switch (rows) {
-      case 1: return emit.template operator()<1>();
-      case 4: return emit.template operator()<4>();
-      case 6: return emit.template operator()<6>();
-      case 8: return emit.template operator()<8>();
-      default: return emit.template operator()<0>();
+    if constexpr (Parts == ActivationParts::TokenPanels) {
+      if (rows == 16) return emit.template operator()<16>();
+      return emit.template operator()<0>();
+    } else {
+      switch (rows) {
+        case 1: return emit.template operator()<1>();
+        case 4: return emit.template operator()<4>();
+        case 6: return emit.template operator()<6>();
+        case 8: return emit.template operator()<8>();
+        default: return emit.template operator()<0>();
+      }
     }
   };
   if (reinterpret_cast<uintptr_t>(ws) % alignof(float4) == 0) launch.template operator()<true>();
@@ -446,10 +458,24 @@ static void launch_decode_parts(const uint8_t* codes, const uint8_t* scales, con
 
 void launch_mxfp8_woa_decode(const uint8_t* packed, const uint8_t* w, const float* ws,
                              uint16_t* out, int rows, int groups, int n, int k, cudaStream_t stream, bool early_weight_copy) {
-  if (rows < 1 || rows > 8 || groups < 1 || n <= 0 || n % 32 || k != 4096)
+  if (rows < 1 || rows > kMaxEagerVerifyRows || groups < 1 || n <= 0 || n % 32 || k != 4096)
     throw std::invalid_argument("wo_a MXFP8 decode: unsupported projection");
-  launch_decode_parts<ActivationParts::Single>(packed, packed + size_t(rows) * groups * k, w, ws, out,
-                                               rows, groups, n, stream, early_weight_copy);
+  const size_t stride = size_t(groups) * k;
+  const auto* scales = packed + size_t(rows) * stride;
+  // Each warp holds up to two eight-row panels. Codes and scales are two
+  // planes for the entire input, so advance each from its original base.
+  for (int first = 0; first < rows; first += 16) {
+    const int count = std::min(16, rows - first);
+    const auto* codes = packed + size_t(first) * stride;
+    const auto* tile_scales = scales + size_t(first) * (stride / 32);
+    auto* output = out + size_t(first) * groups * n;
+    if (count > 8)
+      launch_decode_parts<ActivationParts::TokenPanels>(codes, tile_scales, w, ws, output, count, groups,
+                                                      n, stream, early_weight_copy);
+    else
+      launch_decode_parts<ActivationParts::Single>(codes, tile_scales, w, ws, output, count, groups,
+                                                  n, stream, early_weight_copy);
+  }
 }
 
 void launch_mxfp8_wob_decode(const uint16_t* x, const uint8_t* w, const float* ws, uint16_t* out,

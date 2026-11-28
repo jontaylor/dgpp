@@ -19,6 +19,13 @@ constexpr int dsv41_verify_tiles(int vocab_count) { return 1 + (vocab_count - 1)
 void dsv41_verify_tile_max(const float* logits, int rows, int vocab_count, int vocab_begin,
                            sample::Candidate* maxima, cudaStream_t stream);
 
+// Rescore the shortlist from an MXFP8 vocabulary projection using the BF16
+// head. The margin is heuristic. Only greedy verification consumes these maxima.
+void dsv41_rescore_verify_tiles(const float* approximate, const uint16_t* hidden_rows,
+                                const uint16_t* head, int hidden, int rows, int count, int begin,
+                                sample::Candidate* scratch, sample::Candidate* maxima,
+                                cudaStream_t stream);
+
 struct Dsv41SparseLogits {
   static constexpr int capacity = 32;
   int count = 0;
@@ -73,11 +80,18 @@ void dsv41_pack_markov_head(const uint16_t* local_head, uint16_t* packed, int co
 // tok_g = tok[g * tok_stride]. block_max (optional, fp32
 // [groups][ceil(count / 256)]): the maximum of each 256 consecutive
 // biased entries, for dsv41_dspark_rescore.
+struct DsparkMarkovScoreGate {
+  static constexpr int capacity = 16;
+  const float* confidence = nullptr;  // the current position, strided by group
+  int stride = 0;
+  float rejected_logit[capacity]{};   // NaN leaves a group unchanged
+};
 void dsv41_dspark_markov_bias(const float* base, int64_t base_group_stride, int block_row, const uint16_t* markov_embed,
                               const uint16_t* markov_head, int rank, int vocab_begin, int count, const int64_t* tok,
                               int tok_stride, int groups, float* out, int64_t out_group_stride, int rows_out,
                               cudaStream_t stream, float* block_max = nullptr,
-                              DsparkMarkovOrder order = DsparkMarkovOrder::RowMajor, DsparkMarkovCache cache = {});
+                              DsparkMarkovOrder order = DsparkMarkovOrder::RowMajor, DsparkMarkovCache cache = {},
+                              DsparkMarkovScoreGate gate = {});
 
 // The screened draft head's exact pass (2026-10-02, DeepSeek-V4-Flash). The
 // draft rows' base logits come from a block-FP8 copy of the lm head (half
@@ -106,8 +120,10 @@ void dsv41_dspark_rescore(float* biased, int64_t out_group_stride, int rows_out,
 // [x_k | embed(tok_{k-1})], x the hc_pre'd hidden BEFORE the norm):
 //   conf[g * conf_stride] = sum_d w[d] * x[g * x_group_stride + block_row * hidden + d]
 //                         + sum_r w[hidden + r] * embed[tok_g][r]
+// In a scalar graph, scalar_request selects the confidence output row on device.
 void dsv41_dspark_confidence(const uint16_t* x, int64_t x_group_stride, int block_row, int hidden,
                              const uint16_t* markov_embed, int rank, const int64_t* tok, int tok_stride,
-                             const float* w, int groups, float* conf_out, int conf_stride, cudaStream_t stream);
+                             const float* w, int groups, float* conf_out, int conf_stride, cudaStream_t stream,
+                             const int32_t* scalar_request = nullptr);
 
 }  // namespace dgpp

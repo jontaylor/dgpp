@@ -131,6 +131,17 @@ class ResidencyPlanner {
   void commit(const ResidencyPlan& plan);
 
  private:
+  friend class ExpertCache;
+  struct AdmissionWave {
+    struct Change { size_t input; size_t expert; std::optional<size_t> victim; };
+    uint64_t observations, generation;
+    std::vector<Change> changes;
+  };
+  std::optional<AdmissionWave> propose_record_wave(std::span<const size_t> selected) const;
+  void commit_record_wave(const AdmissionWave& wave);
+  double admission_value(size_t expert) const;
+  bool eviction_ready(size_t expert) const;
+  uint64_t uniform_record_bytes_ = 0;
   struct History {
     double accesses = 0;
     double updated = 0;
@@ -151,6 +162,7 @@ class ResidencyPlanner {
   std::vector<std::vector<uint64_t>> prefix_;
   std::vector<History> history_;
   std::vector<DecodeHistory> decode_history_;
+  std::vector<double> recent_decay_;
   std::vector<size_t> history_groups_;
   std::vector<double> group_epochs_;
   double history_epoch_ = 0;

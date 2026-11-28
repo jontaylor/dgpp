@@ -227,11 +227,15 @@ class BusStreamReducer final : public BoundaryReducer {
 
   bool stream_ordered() const override { return stream_ != nullptr; }
   bool supports_graph_segments() const override { return stream_ != nullptr; }
+  bool supports_graph_replacement() const override { return stream_ != nullptr; }
   void graph_segment_begin(int variant) override {
     settle();
-    std::string err;
-    if (!bus_.graph_record_begin(&err, variant)) throw std::runtime_error("segment record: " + err);
-    recording_segment_ = true;
+    begin_segment(variant, /*replace=*/false);
+  }
+  void graph_segment_replace(int variant) override {
+    if (!stream_ || bulk_pending_ || async_id_)
+      throw std::logic_error("segment replacement requires a bound stream and retired eager folds");
+    begin_segment(variant, /*replace=*/true);
   }
   void graph_segment_end() override {
     recording_segment_ = false;
@@ -384,6 +388,12 @@ class BusStreamReducer final : public BoundaryReducer {
   }
 
  private:
+  void begin_segment(int variant, bool replace) {
+    std::string err;
+    if (!bus_.graph_record_begin(&err, variant, replace)) throw std::runtime_error("segment record: " + err);
+    recording_segment_ = true;
+  }
+
   void wait_bulk_value(uint32_t value) {
     DGPP_CUDA_OK(net::launch_bus_completion_wait(
         reinterpret_cast<const uint32_t*>(bulk_completion_device_), value, stream_));
@@ -1033,6 +1043,9 @@ struct SamplingFold {
   std::vector<sample::Candidate> prefix;
   double normalizer = 0.0;
   std::vector<float> adjusted;
+  const float* logits_for_gather(const float* original) const {
+    return adjusted.empty() ? original : adjusted.data();
+  }
   int vocab = 0;  // the decision's vocabulary: the mask's allowed count
                   // when constrained (M6 6g), else vocab_size
 };
@@ -1073,17 +1086,20 @@ inline SamplingFold bus_sampling_fold(
     throw std::invalid_argument(
         "sampling prefix: candidate table exceeds one latency slot");
 
-  std::vector<float> adjusted(logits, logits + vocab_count);
-  sample::apply_context_penalties(adjusted.data(), vocab_count, vocab_begin, params, context_ids);
-  sample::apply_bias(adjusted.data(), vocab_count, vocab_begin, bias);
+  std::vector<float> adjusted;
   const bool constrained = mask != nullptr && mask->constrained();
-  if (constrained)
-    sample::apply_mask(adjusted.data(), vocab_count, vocab_begin,
-                           mask->words.data(), vocab_size);
+  if (constrained || bias || sample::needs_context_penalties(params)) {
+    adjusted.assign(logits, logits + vocab_count);
+    sample::apply_context_penalties(adjusted.data(), vocab_count, vocab_begin, params, context_ids);
+    sample::apply_bias(adjusted.data(), vocab_count, vocab_begin, bias);
+    if (constrained)
+      sample::apply_mask(adjusted.data(), vocab_count, vocab_begin, mask->words.data(), vocab_size);
+    logits = adjusted.data();
+  }
   const std::vector<sample::Candidate> local = sample::local_topk(
-      adjusted.data(), vocab_count, vocab_begin, candidate_k);
+      logits, vocab_count, vocab_begin, candidate_k);
   const double local_lse = sample::slice_logsumexp(
-      adjusted.data(), vocab_count, params.temperature);
+      logits, vocab_count, params.temperature);
 
   std::memset(scratch, 0, elems * sizeof(uint16_t));
   uint16_t* mine = scratch + static_cast<size_t>(rank) * rank_elems;
@@ -1217,7 +1233,7 @@ inline sample::Result bus_sample_row(
                               prefix_scratch, timeout_ms, "bus_sample_row");
     return d.result;
   }
-  bus_gather_logits(bus, rank, world, fold.adjusted.data(), vocab_count,
+  bus_gather_logits(bus, rank, world, fold.logits_for_gather(logits), vocab_count,
                     vocab_begin, vocab_size, gather_scratch, timeout_ms,
                     gather_buffer);
   const sample::Result r = sample::sample_complete_logits(
@@ -1251,7 +1267,7 @@ inline sample::SpecPrefixDecision bus_spec_accept(
       fold.prefix, fold.vocab, fold.normalizer, draft, params, rng,
       draft_excluded);
   if (!d.resolved) {
-    bus_gather_logits(bus, rank, world, fold.adjusted.data(), vocab_count,
+    bus_gather_logits(bus, rank, world, fold.logits_for_gather(logits), vocab_count,
                       vocab_begin, vocab_size, gather_scratch, timeout_ms,
                       gather_buffer);
     d = sample::spec_accept_complete(gather_buffer->data(), vocab_size,

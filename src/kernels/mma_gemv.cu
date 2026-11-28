@@ -650,20 +650,20 @@ __global__ void mma_gemv_split_reduce_kernel(const float* __restrict__ part, int
 }
 
 // TP2 wo_b uses two 2048-column partial sums. Two warps own the same
-// eight output columns, one warp per partial, so they can finish the
+// sixteen output columns, one warp per partial, so they can finish the
 // ordinary split-K reduction in shared memory in this launch.
 __global__ void wo_b_split_bf16_kernel(const uint16_t* act, const uint8_t* weights, const float* scales,
                                       uint16_t* out, int rows) {
   dgpp_pdl_wait();
-  constexpr int k = 4096, n = 5120, half_k = k / 2, step = 1024;
-  static_assert(half_k == 2 * step);
+  constexpr int k = 4096, n = 5120, half_k = k / 2, step = 512;
+  static_assert(half_k == 4 * step);
   const int half = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int row = lane / 4, quarter = lane % 4;
-  const int column = blockIdx.x * 8;
+  const int column = blockIdx.x * 16;
   // Offset adjacent row starts by 64 bytes to spread fragment loads across banks.
-  __shared__ __align__(16) uint8_t tile[2][2][8][step + 64];
+  __shared__ __align__(16) uint8_t tile[2][2][16][step + 64];
   __shared__ uint64_t ready[2][2];
-  __shared__ float upper[32][2];
+  __shared__ float upper[32][4];
   auto barrier = [&](int slot) { return unsigned(__cvta_generic_to_shared(&ready[half][slot])); };
   if (lane < 2)
     asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(barrier(lane)) : "memory");
@@ -673,15 +673,15 @@ __global__ void wo_b_split_bf16_kernel(const uint16_t* act, const uint8_t* weigh
   auto issue = [&](int window) {
     if (lane == 0)
       asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                   :: "r"(barrier(window)), "r"(8 * step) : "memory");
+                   :: "r"(barrier(window % 2)), "r"(16 * step) : "memory");
     __syncwarp();
-    if (lane < 8) {
-      const unsigned dst = unsigned(__cvta_generic_to_shared(&tile[half][window][lane][0]));
+    if (lane < 16) {
+      const unsigned dst = unsigned(__cvta_generic_to_shared(&tile[half][window % 2][lane][0]));
       const uint8_t* src = weights + (column + lane) * k + half * half_k + window * step;
       asm volatile("{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0; "
                    "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
                    "[%0], [%1], %2, [%3], policy; }"
-                   :: "r"(dst), "l"(src), "r"(step), "r"(barrier(window)) : "memory");
+                   :: "r"(dst), "l"(src), "r"(step), "r"(barrier(window % 2)) : "memory");
     }
   };
 
@@ -693,37 +693,46 @@ __global__ void wo_b_split_bf16_kernel(const uint16_t* act, const uint8_t* weigh
     const int base = half * half_k + window * step;
     unsigned done;
     do {
-      asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p,[%1],0; selp.u32 %0,1,0,p; }"
-                   : "=r"(done) : "r"(barrier(window)) : "memory");
+      asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p,[%1],%2; selp.u32 %0,1,0,p; }"
+                   : "=r"(done) : "r"(barrier(window % 2)), "r"(window / 2) : "memory");
     } while (!done);
     __syncwarp();
 #pragma unroll 4
     for (int offset = 0; offset < step; offset += 64) {
       const int pos = offset + quarter * 16;
-      const auto codes = *reinterpret_cast<const uint4*>(&tile[half][window][row][pos]);
+      const auto* slab = tile[half][window % 2];
+      const auto lo = *reinterpret_cast<const uint4*>(&slab[row][pos]);
+      const auto hi = *reinterpret_cast<const uint4*>(&slab[row + 8][pos]);
       const float scale = scales[(column / 32) * (k / 32) + (base + pos) / 32];
-      uint32_t weight[8];
-      chunk_to_bf16x8(codes, scale, weight);
+      uint32_t w_lo[8], w_hi[8];
+      chunk_to_bf16x8(lo, scale, w_lo);
+      chunk_to_bf16x8(hi, scale, w_hi);
       const auto* activation = reinterpret_cast<const uint4*>(input + base + pos);
+      // Put 16 output channels in A and up to eight tokens in B.
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         const uint4 a = activation[j];
-        // Rows 8..15 are discarded. Reuse the lower activation fragments.
-        mma_bf16(accum, a.x, a.x, a.y, a.y, weight[4 * j], weight[4 * j + 1]);
-        mma_bf16(accum, a.z, a.z, a.w, a.w, weight[4 * j + 2], weight[4 * j + 3]);
+        const int f = 4 * j;
+        mma_bf16(accum, w_lo[f], w_hi[f], w_lo[f + 1], w_hi[f + 1], a.x, a.y);
+        mma_bf16(accum, w_lo[f + 2], w_hi[f + 2], w_lo[f + 3], w_hi[f + 3], a.z, a.w);
       }
     }
     __syncwarp();
+    if (window + 2 < half_k / step) issue(window + 2);
   }
   if (half == 1) {
-    upper[lane][0] = accum[0];
-    upper[lane][1] = accum[1];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) upper[lane][j] = accum[j];
   }
   __syncthreads();
-  if (half == 0 && row < rows) {
-    uint16_t* dest = out + row * n + column + quarter * 2;
-    fp8_gemv::store_dot(dest, (0.f + accum[0]) + upper[lane][0]);
-    fp8_gemv::store_dot(dest + 1, (0.f + accum[1]) + upper[lane][1]);
+  if (half == 0) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int token = quarter * 2 + j % 2;
+      if (token < rows)
+        fp8_gemv::store_dot(out + token * n + column + row + (j / 2) * 8,
+                            (0.f + accum[j]) + upper[lane][j]);
+    }
   }
 }
 
@@ -1074,8 +1083,29 @@ bool try_launch_wo_b_split_bf16(const uint16_t* input, const uint8_t* weights, c
                                 uint16_t* out, int rows, int n, int k, void* ws, size_t ws_bytes,
                                 cudaStream_t stream) {
   if (rows < 1 || rows > 8 || n != 5120 || k != 4096 || split_k_for(n, k, ws, ws_bytes) != 2) return false;
-  wo_b_split_bf16_kernel<<<n / 8, 64, 0, stream>>>(input, weights, scales, out, rows);
+  wo_b_split_bf16_kernel<<<n / 16, 64, 0, stream>>>(input, weights, scales, out, rows);
   DGPP_CUDA_OK(cudaGetLastError());
+  return true;
+}
+
+bool try_mma_gemv_bf16_columns(const uint16_t* act, const uint16_t* weights, float* out,
+                               int n, int k, const int32_t* columns, int count,
+                               void* full_workspace, size_t full_workspace_bytes, cudaStream_t stream) {
+  if (!act || !weights || !out || !columns || n <= 0 || count <= 0 ||
+      columns[0] < 0 || columns[count - 1] >= n || !std::is_sorted(columns, columns + count) ||
+      !mma_gemv_shape_ok(weights, act, k, 1, k) ||
+      split_k_for(n, k, full_workspace, full_workspace_bytes) != 1)
+    return false;
+  // Keep each vocabulary row in the same MMA lane. The width of a block
+  // changes the number of independent output tiles, preserving the K chain.
+  constexpr int tile = 64;
+  for (int i = 0; i < count;) {
+    const int first = columns[i] / tile * tile;
+    const int end = first + std::min(tile, n - first);
+    launch_mma_gemv_bf16_f32(act, k, weights + size_t(first) * k, out + first,
+                             1, end - first, k, end - first, stream);
+    do { ++i; } while (i < count && columns[i] < end);
+  }
   return true;
 }
 

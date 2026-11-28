@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -1549,7 +1551,7 @@ DGPP_TEST(dsa_listed_attention_matches_split_kernel_and_reference) {
 // 16/512 and 64/512; counts from 3 to 283, so most groups hold empty splits.
 DGPP_TEST(dsa_listed_attention_split_groups_merge_like_the_combine) {
   for (const int merge_group : {4, kAttnSplitGroup})
-    for (const DenseCase gc : {DenseCase{16, 512}, DenseCase{64, 512}}) {
+    for (const DenseCase gc : {DenseCase{16, 512}, DenseCase{32, 512}, DenseCase{64, 512}}) {
       DsaConfig cfg{};
       cfg.num_heads = gc.num_heads;
       cfg.kv_lora_rank = gc.kv_lora;
@@ -1557,11 +1559,18 @@ DGPP_TEST(dsa_listed_attention_split_groups_merge_like_the_combine) {
       const int local_heads = g.local_heads, nope = cfg.qk_nope_head_dim;
       const int v = cfg.v_head_dim, kv_lora = cfg.kv_lora_rank;
       const int block_tokens = cfg.block_tokens;
-      const int rows = 41, max_selected = 300, few = 7;
-      const int n_blocks = 2, total_tokens = n_blocks * block_tokens;
+      const bool spark_fp4 = local_heads == 32;
+      const auto fmt = spark_fp4 ? LatentFormat::kFp4Block : LatentFormat::kBf16;
+      const char* full_lists = std::getenv("DGPP_TEST_FP4_FULL_SPLIT_LISTS");
+      const bool full = spark_fp4 && full_lists && full_lists[0] == '1' && full_lists[1] == '\0';
+      const int rows = full ? 48 : 41, max_selected = spark_fp4 ? 512 : 300, few = 7;
+      const int n_blocks = spark_fp4 ? (512 + block_tokens - 1) / block_tokens : 2;
+      const int total_tokens = n_blocks * block_tokens;
       std::vector<int32_t> tokens(size_t(rows) * max_selected, -1), counts(rows), req_ids(rows, 0);
       for (int r = 0; r < rows; ++r) {
-        counts[r] = (r % 2 == 0) ? 3 + r : 283 - 5 * r;
+        if (full) counts[r] = max_selected;
+        else if (r % 2 == 0) counts[r] = 3 + r;
+        else counts[r] = spark_fp4 ? max_selected : 283 - 5 * r;
         for (int i = 0; i < counts[r]; ++i)
           tokens[size_t(r) * max_selected + i] = int32_t((r * 131 + i * 17) % total_tokens);
       }
@@ -1569,14 +1578,25 @@ DGPP_TEST(dsa_listed_attention_split_groups_merge_like_the_combine) {
       auto kv_b =
           random_bf16_bits(212 + gc.kv_lora, int64_t(local_heads) * (nope + v) * kv_lora, -2, 1);
       auto latent = random_bf16_bits(213, int64_t(total_tokens) * kv_lora, -2, 1);
-      std::vector<int32_t> bt = {1, 0};
+      std::vector<int32_t> bt(n_blocks);
+      for (int i = 0; i < n_blocks; ++i) bt[i] = n_blocks - 1 - i;
       const float scale = 1.0f / std::sqrt(float(nope));
       DevBuf dq(q.size() * 2), dkb(kv_b.size() * 2), dlat(latent.size() * 2),
-          dtopk(tokens.size() * 4), dcnt(rows * 4), dri(rows * 4), dbt(8),
+          dtopk(tokens.size() * 4), dcnt(rows * 4), dri(rows * 4), dbt(bt.size() * sizeof(int32_t)),
           dqt(size_t(rows) * local_heads * kv_lora * 2);
       dq.upload(q.data(), q.size() * 2);
       dkb.upload(kv_b.data(), kv_b.size() * 2);
-      dlat.upload(latent.data(), latent.size() * 2);
+      if (spark_fp4) {
+        const size_t bytes = latent_row_bytes(fmt, kv_lora);
+        std::vector<uint8_t> cache(total_tokens * bytes);
+        float unused_scale;
+        for (int t = 0; t < total_tokens; ++t)
+          latent_quantize_row_host(fmt, latent.data() + t * kv_lora, kv_lora,
+                                   cache.data() + t * bytes, &unused_scale);
+        dlat.upload(cache.data(), cache.size());
+      } else {
+        dlat.upload(latent.data(), latent.size() * 2);
+      }
       dtopk.upload(tokens.data(), tokens.size() * 4);
       dcnt.upload(counts.data(), counts.size() * 4);
       dri.upload(req_ids.data(), req_ids.size() * 4);
@@ -1593,22 +1613,22 @@ DGPP_TEST(dsa_listed_attention_split_groups_merge_like_the_combine) {
           dcg(size_t(rows) * n_groups * local_heads * kv_lora * 4),
           dtick(size_t(rows) * local_heads / 32 * n_groups * 4 + 4096);
       DGPP_CUDA_OK(cudaMemset(dtick.p, 0, size_t(rows) * local_heads / 32 * n_groups * 4 + 4096));
-      auto run = [&](int group, int nrows, std::vector<float>& out) {
+      auto run = [&](int group, int nrows, std::vector<float>& out, int splits = 32) {
         DGPP_CUDA_OK(cudaMemset(dm.p, 0xFF, size_t(rows) * n_split * local_heads * 4));
         DGPP_CUDA_OK(cudaMemset(dmg.p, 0xFF, size_t(rows) * n_groups * local_heads * 4));
         DGPP_CUDA_OK(cudaMemset(dout.p, 0, n * 4));
         const bool ok = dsa_attn_listed(
             dqt.p, dlat.p, static_cast<const int32_t*>(dri.p), static_cast<const int32_t*>(dtopk.p),
-            max_selected, static_cast<const int32_t*>(dcnt.p), nrows, n_split, local_heads, kv_lora,
+            max_selected, static_cast<const int32_t*>(dcnt.p), nrows, splits, local_heads, kv_lora,
             block_tokens, static_cast<const int32_t*>(dbt.p), n_blocks, scale,
             static_cast<float*>(dm.p), static_cast<float*>(dl.p), static_cast<float*>(dc.p), 0,
-            LatentFormat::kBf16, nullptr, 0, -1, group, static_cast<int32_t*>(dtick.p),
+            fmt, nullptr, 0, -1, group, static_cast<int32_t*>(dtick.p),
             static_cast<float*>(dmg.p), static_cast<float*>(dlg.p), static_cast<float*>(dcg.p));
         if (!ok) throw std::runtime_error("listed kernel refused the geometry");
         const bool grouped = group > 1;
         dsa_attn_combine(static_cast<const float*>(grouped ? dmg.p : dm.p),
                          static_cast<const float*>(grouped ? dlg.p : dl.p),
-                         static_cast<const float*>(grouped ? dcg.p : dc.p), nrows, n_split / group,
+                         static_cast<const float*>(grouped ? dcg.p : dc.p), nrows, splits / group,
                          local_heads, kv_lora, static_cast<float*>(dout.p), 0);
         DGPP_CUDA_OK(cudaDeviceSynchronize());
         out.assign(n, 0.f);
@@ -1635,6 +1655,24 @@ DGPP_TEST(dsa_listed_attention_split_groups_merge_like_the_combine) {
           gc.num_heads, gc.kv_lora, l2);
       if (l2 > 1e-5)
         throw std::runtime_error("the split groups' merge diverges from the per-split combine");
+      if (spark_fp4 && merge_group == kAttnSplitGroup) {
+        if (const char* path = std::getenv("DGPP_TEST_FP4_SPLIT_OUTPUT")) {
+          std::ofstream file(path, std::ios::binary);
+          file.write(reinterpret_cast<const char*>(grouped.data()), n * sizeof(float));
+          if (!file) throw std::runtime_error("could not write the grouped FP4 fixture output");
+        }
+        std::vector<float> wide;
+        run(merge_group, rows, wide, 8);
+        std::vector<uint16_t> original(n), candidate(n);
+        for (size_t i = 0; i < n; ++i) {
+          if (!std::isfinite(wide[i]) || !std::isfinite(grouped[i]))
+            throw std::runtime_error("nonfinite attention split comparison");
+          original[i] = float_to_bf16_bits(grouped[i]);
+          candidate[i] = float_to_bf16_bits(wide[i]);
+        }
+        require_bf16("TP2 FP4 listed attention: eight vs 32 splits",
+                     compare_bf16(candidate, original, 8), 0.01, 0.006);
+      }
     }
 }
 

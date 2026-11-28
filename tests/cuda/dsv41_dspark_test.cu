@@ -24,7 +24,8 @@ namespace {
 
 void require(bool c, const std::string& w) { if (!c) throw std::runtime_error(w); }
 
-void check(int rank, int count, int vocab_begin, int vocab, int groups, int rows_out, dgpp::DsparkMarkovOrder order = dgpp::DsparkMarkovOrder::RowMajor) {
+void check(int rank, int count, int vocab_begin, int vocab, int groups, int rows_out, dgpp::DsparkMarkovOrder order = dgpp::DsparkMarkovOrder::RowMajor,
+           bool gate_groups = false) {
   std::mt19937 rng(static_cast<unsigned>(rank * 7 + count));
   std::normal_distribution<float> nd(0.f, 0.05f);
   std::vector<uint16_t> embed(static_cast<size_t>(vocab) * rank), head(static_cast<size_t>(vocab) * rank);
@@ -50,14 +51,31 @@ void check(int rank, int count, int vocab_begin, int vocab, int groups, int rows
     DGPP_CUDA_OK(cudaMalloc(&packed, dgpp::dsv41_markov_packed_bytes(count, rank)));
     dgpp::dsv41_pack_markov_head(dh + size_t(vocab_begin) * rank, packed, count, rank, nullptr);
   }
+  dgpp::DsparkMarkovScoreGate gate;
+  float* confidence = nullptr;
+  if (gate_groups) {
+    require(groups == 4, "confidence fixture needs four groups");
+    std::vector<float> logits(groups * block, 99.f);
+    logits[block_row] = 1.f;              // exceeds its bound
+    logits[block + block_row] = -1.f;     // equals its bound, so rejection is safe
+    logits[2 * block + block_row] = -9.f; // ungated grammar-equivalent group
+    DGPP_CUDA_OK(cudaMalloc(&confidence, logits.size() * sizeof(float)));
+    DGPP_CUDA_OK(cudaMemcpy(confidence, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    gate.confidence = confidence + block_row;
+    gate.stride = block;
+    gate.rejected_logit[0] = 0.f;
+    gate.rejected_logit[1] = -1.f;
+    gate.rejected_logit[2] = NAN;
+    gate.rejected_logit[3] = NAN;  // the existing -1 padding path
+  }
   dgpp::dsv41_dspark_markov_bias(dbase, static_cast<int64_t>(block) * count, block_row, de, packed ? packed : dh, rank, vocab_begin, count, dtok, 1,
-                                 groups, dout, static_cast<int64_t>(rows_out) * count, rows_out, nullptr, dmax, order);
+                                 groups, dout, static_cast<int64_t>(rows_out) * count, rows_out, nullptr, dmax, order, {}, gate);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
   std::vector<float> got(out_n), gmax(static_cast<size_t>(groups) * blocks);
   DGPP_CUDA_OK(cudaMemcpy(got.data(), dout, out_n * 4, cudaMemcpyDeviceToHost));
   DGPP_CUDA_OK(cudaMemcpy(gmax.data(), dmax, gmax.size() * 4, cudaMemcpyDeviceToHost));
   for (int g = 0; g < groups; ++g) {
-    const int64_t t = tok[static_cast<size_t>(g)];
+    const int64_t t = gate_groups && g == 1 ? -1 : tok[static_cast<size_t>(g)];
     std::vector<float> bmax(static_cast<size_t>(blocks), -INFINITY);
     for (int v = 0; v < count; ++v) {
       float acc = 0.f;
@@ -76,13 +94,14 @@ void check(int rank, int count, int vocab_begin, int vocab, int groups, int rows
     for (int x = 0; x < blocks; ++x)
       require(gmax[static_cast<size_t>(g) * blocks + x] == bmax[static_cast<size_t>(x)], "block maximum differs at block " + std::to_string(x));
   }
+  cudaFree(confidence);
   cudaFree(packed);
   cudaFree(de); cudaFree(dh); cudaFree(dbase); cudaFree(dtok); cudaFree(dout); cudaFree(dmax);
 }
 
 DGPP_TEST(markov_bias_rank_256_coalesced_is_the_host_chain) { check(256, 32320, 32320, 64640, 2, 3); }
 DGPP_TEST(markov_bias_rank_64_short_slice) { check(64, 1000, 8, 2000, 3, 1); }
-DGPP_TEST(markov_bias_rank_512_two_units_a_lane) { check(512, 700, 0, 700, 1, 2); }
+DGPP_TEST(markov_bias_rank_512_two_units_a_lane) { check(512, 700, 0, 700, 2, 2); }
 DGPP_TEST(markov_bias_alternate_traversal_and_packing_preserve_logits_and_maxima) {
   for (auto order : {dgpp::DsparkMarkovOrder::ReverseOdd, dgpp::DsparkMarkovOrder::Packed,
                      dgpp::DsparkMarkovOrder::PackedReverseOdd}) {
@@ -90,6 +109,10 @@ DGPP_TEST(markov_bias_alternate_traversal_and_packing_preserve_logits_and_maxima
     check(128, 513, 0, 521, 1, 1, order);
     check(72, 71, 7, 80, 3, 2, order);
   }
+}
+DGPP_TEST(markov_confidence_gate_preserves_active_logits_and_maxima) {
+  check(256, 997, 16, 1100, 4, 1, dgpp::DsparkMarkovOrder::ReverseOdd, true);
+  check(512, 513, 0, 600, 4, 1, dgpp::DsparkMarkovOrder::RowMajor, true);
 }
 DGPP_TEST(markov_bias_cache_preserves_hits_replacements_and_partial_tiles) {
   constexpr int count = 531, begin = 13, vocab = begin + count, rank = 128, tiles = (count + 255) / 256;
@@ -129,6 +152,40 @@ DGPP_TEST(markov_bias_cache_preserves_hits_replacements_and_partial_tiles) {
 }
 
 DGPP_TEST(markov_bias_rank_252_per_thread_form) { check(252, 600, 100, 800, 2, 1); }
+
+DGPP_TEST(verify_head_rescores_close_tokens_across_tiles) {
+  constexpr int rows = 2, hidden = 264, count = 1031, begin = 64640;
+  constexpr int tiles = dgpp::dsv41_verify_tiles(count);
+  std::vector<float> approx(rows * count, -10.f);
+  std::vector<uint16_t> h(rows * hidden, 0), w(count * hidden, 0);
+  h[hidden - 1] = h[hidden] = dgpp::float_to_bf16_bits(1.f);
+  // The approximate winner is in the first tile. Two other candidates tie
+  // above it in BF16, including one in the short last tile.
+  approx[7] = 10.f; approx[37] = approx[1028] = 9.f;
+  w[7 * hidden + hidden - 1] = dgpp::float_to_bf16_bits(8.f);
+  w[37 * hidden + hidden - 1] = w[1028 * hidden + hidden - 1] = dgpp::float_to_bf16_bits(11.f);
+  approx[count + 1030] = 20.f;
+  w[1030 * hidden] = dgpp::float_to_bf16_bits(21.f);
+  auto upload = []<class T>(const std::vector<T>& values) {
+    T* d = nullptr;
+    DGPP_CUDA_OK(cudaMalloc(&d, values.size() * sizeof(T)));
+    DGPP_CUDA_OK(cudaMemcpy(d, values.data(), values.size() * sizeof(T), cudaMemcpyHostToDevice));
+    return d;
+  };
+  auto* scores = upload(approx);
+  auto* x = upload(h);
+  auto* head = upload(w);
+  dgpp::sample::Candidate result[rows * tiles], *scratch = nullptr, *out = nullptr;
+  DGPP_CUDA_OK(cudaMalloc(&scratch, sizeof(result)));
+  DGPP_CUDA_OK(cudaMalloc(&out, sizeof(result)));
+  dgpp::dsv41_rescore_verify_tiles(scores, x, head, hidden, rows, count, begin, scratch, out, nullptr);
+  DGPP_CUDA_OK(cudaMemcpy(result, out, sizeof(result), cudaMemcpyDeviceToHost));
+  require(result[0].id == begin + 37 && result[0].logit == 11.f, "BF16 reverses approximate ranking");
+  require(result[1].id == begin + 1028 && result[1].logit == 11.f, "partial tile and rank offset");
+  require(result[2].logit == -INFINITY && result[3].id == begin + 1030 && result[3].logit == 21.f,
+          "independent row hidden and shortlist");
+  cudaFree(out); cudaFree(scratch); cudaFree(head); cudaFree(x); cudaFree(scores);
+}
 
 DGPP_TEST(verify_tile_max_preserves_ties_offsets_and_partial_tiles) {
   constexpr int count = 2 * dgpp::kVerifyLogitTile + 3, begin = 64640;

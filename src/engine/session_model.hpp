@@ -837,7 +837,7 @@ typename SessionModel<D>::RowInputs SessionModel<D>::begin_run(const RowRun& run
         run.decode_spans < 0 || run.decode_spans >= run.num_spans)
       throw std::invalid_argument("mixed walk: expected decode spans followed by prefill spans");
     for (int s = 0; s < run.decode_spans; ++s)
-      if (run.span_lens[s] < 1 || run.span_lens[s] > kSpecRows)
+      if (run.span_lens[s] < 1 || run.span_lens[s] > eager_verify_rows(derived()))
         throw std::invalid_argument("mixed walk: invalid speculative span");
     if (run.decode_rows() > max_decode_rows_ ||
         run.decode_rows() + run.num_spans - run.decode_spans > logits_capacity_rows_)
@@ -1324,8 +1324,9 @@ template <class D>
 void SessionModel<D>::decode_host_prep(int req, const std::vector<int64_t>& ids, bool upload, bool device_positions) {
   check_req(req, "session_decode");
   const int T = static_cast<int>(ids.size());
-  if (T < 1 || T > kSpecRows)
-    throw std::invalid_argument("session_decode: row count must be in [1, " + std::to_string(kSpecRows) + "]");
+  const int limit = std::min(max_decode_rows_, eager_verify_rows(derived()));
+  if (T < 1 || T > limit)
+    throw std::invalid_argument("session_decode: row count must be in [1, " + std::to_string(limit) + "]");
   const int64_t pos = session_pos_[static_cast<size_t>(req)];
   if (pos <= 0) throw std::invalid_argument("session_decode: no open session on slot " + std::to_string(req));
   for (int64_t id : ids)
@@ -1384,9 +1385,9 @@ std::vector<typename SessionModel<D>::Outputs> SessionModel<D>::session_verify_b
     check_req(req, "session_verify_batch");
     const auto& ids = feds[s];
     const int T = static_cast<int>(ids.size());
-    if (T < 1 || T > kSpecRows)
+    if (T < 1 || T > eager_verify_rows(derived()))
       throw std::invalid_argument("session_verify_batch: row count must be in [1, " +
-                                  std::to_string(kSpecRows) + "]");
+                                  std::to_string(eager_verify_rows(derived())) + "]");
     const int64_t pos = session_pos_[static_cast<size_t>(req)];
     if (pos <= 0) throw std::invalid_argument("session_verify_batch: no open session");
     for (int64_t id : ids)
@@ -1434,18 +1435,22 @@ std::vector<typename SessionModel<D>::Outputs> SessionModel<D>::session_verify_b
   run.batch_requests = static_cast<int>(reqs.size());
   Outputs out = derived().run_rows(run);
   if (offsets) *offsets = offs;
-  // Slice the materialized rows per slot (finish_run returns all T rows host-side on decode).
+  // The greedy verifier can publish tile winners for the slot-major batch.
+  // Full-output consumers also receive the corresponding hidden rows.
   std::vector<Outputs> outs(reqs.size());
   for (size_t s = 0; s < reqs.size(); ++s) {
     const int T = static_cast<int>(feds[s].size());
     Outputs& o = outs[s];
-    o.logits.assign(out.logits.begin() + static_cast<size_t>(offs[s]) * lm_vocab_count_,
-                    out.logits.begin() + static_cast<size_t>(offs[s] + T) * lm_vocab_count_);
     o.lm_vocab_begin = out.lm_vocab_begin;
     o.lm_vocab_count = out.lm_vocab_count;
-    o.final_hidden_bits.assign(
-        out.final_hidden_bits.begin() + static_cast<size_t>(offs[s]) * hidden_,
-        out.final_hidden_bits.begin() + static_cast<size_t>(offs[s] + T) * hidden_);
+    if (out.local_candidates.empty()) {
+      o.logits.assign(out.logits.begin() + static_cast<size_t>(offs[s]) * lm_vocab_count_,
+                      out.logits.begin() + static_cast<size_t>(offs[s] + T) * lm_vocab_count_);
+      o.final_hidden_bits.assign(out.final_hidden_bits.begin() + static_cast<size_t>(offs[s]) * hidden_,
+                                 out.final_hidden_bits.begin() + static_cast<size_t>(offs[s] + T) * hidden_);
+    } else {
+      o.local_candidates.assign(out.local_candidates.begin() + offs[s], out.local_candidates.begin() + offs[s] + T);
+    }
     session_pos_[static_cast<size_t>(reqs[s])] += T;
     push_position(reqs[s]);
   }
@@ -1589,7 +1594,7 @@ typename SessionModel<D>::SessionSnapshotMeta SessionModel<D>::session_snapshot_
                                                                                           int spec_row,
                                                                                           int rows_after) {
   check_req(req, "session_snapshot_post_row0");
-  if (rows_after < 1 || rows_after >= kSpecRows)
+  if (rows_after < 1 || rows_after >= eager_verify_rows(derived()))
     throw std::invalid_argument("session_snapshot_post_row0: rows after the position");
   const int64_t pos = session_pos_[static_cast<size_t>(req)] - rows_after;
   if (pos <= 0) throw std::invalid_argument("session_snapshot_post_row0: no verified rows");
@@ -1953,8 +1958,9 @@ void SessionModel<D>::check_draft_rows(int req, const std::vector<int64_t>& toke
   if (!mtp_) refuse_mtp("session_draft");
   check_req(req, "session_draft");
   const int T = static_cast<int>(tokens.size());
-  if (T < 1 || T > kSpecRows)
-    throw std::invalid_argument("session_draft: row count must be in [1, " + std::to_string(kSpecRows) + "]");
+  const int limit = std::min(max_decode_rows_, eager_verify_rows(derived()));
+  if (T < 1 || T > limit)
+    throw std::invalid_argument("session_draft: row count must be in [1, " + std::to_string(limit) + "]");
   const int64_t pos = session_pos_[static_cast<size_t>(req)];
   const int64_t q = mtp_pos_[static_cast<size_t>(req)];
   if (pos <= 0) throw std::invalid_argument("session_draft: no open session on slot " + std::to_string(req));

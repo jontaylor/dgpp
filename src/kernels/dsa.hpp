@@ -264,7 +264,7 @@ void dsa_prepare_kernel_smem();
 //     256-byte aligned; ws_max_pools is the pool capacity it was sized for
 //     (every row's visible count must fit);
 //   counter_ws: int32 [2] (the scoring ticket and the rows-done count).
-// rows <= 16 (the decode batch's cap), launched in groups of at most eight
+// rows <= 96, launched in stream order using the same eight rows of scratch
 // (the fused kernel's shared-memory bound; a group is the same work at any
 // grouping); grid_blocks <= 0 picks the default (at least a group's rows
 // either way: the last `rows` to finish scoring each select one row). `relu` clamps each head's fp8 dot at zero before
@@ -414,7 +414,10 @@ bool dsa_attn_listed(const void* q_tilde, const void* latent_cache,
                      LatentFormat format = LatentFormat::kBf16,
                      const float* latent_scale = nullptr, int rope = 0,
                      int blocks_total = -1, int group = 1, int32_t* tickets = nullptr,
-                     float* mg_ws = nullptr, float* lg_ws = nullptr, float* cg_ws = nullptr);
+                     float* mg_ws = nullptr, float* lg_ws = nullptr, float* cg_ws = nullptr,
+                     bool omit_empty_values = false);
+// omit_empty_values permits stale C in empty trimmed groups. The consumer
+// must skip C when the published group max is -INFINITY.
 // blocks_total (2026-10-19): the pool's physical block count, the bound a
 // table entry must lie under; -1 = blocks_per_request (a table whose row
 // width is the pool: the paged main caches). The decode window's ring is

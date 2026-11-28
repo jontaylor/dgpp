@@ -28,6 +28,7 @@ struct CacheConfig {
   // Internal execution layout, selected before memory preflight. The second
   // half of each execution slot is charged conversion space for miss waves.
   bool packed_fp4 = false;
+  bool mapped_native_decode = false;
 };
 struct PagingOptions {
   bool operator==(const PagingOptions&) const = default;
@@ -36,13 +37,15 @@ struct PagingOptions {
   uint64_t chunk_intermediate = 64;
   uint64_t adapt_every_routes = 1024;
   IoMode io_mode = IoMode::kDirect;
+  bool native_mx_image = false;
 };
 struct CacheMemory {
   uint64_t budget_bytes = 0, cache_slot_bytes = 0, cache_slots = 0;
   uint64_t execution_slot_bytes = 0, execution_slots = 0;
   uint64_t staging_bytes = 0, unallocated_bytes = 0;
   uint64_t chunk_scratch_bytes = 0;  // one raw MX chunk for partial-residency migrations
-  bool mx_packed_scales() const { return chunk_scratch_bytes != 0; }
+  bool native_mx_image = false;
+  bool mx_packed_scales() const { return native_mx_image || chunk_scratch_bytes != 0; }
   uint64_t allocated_bytes() const;
   bool operator==(const CacheMemory&) const = default;
 };
@@ -95,6 +98,10 @@ class ExpertCacheStorage {
   // use a caller-owned execution slot as bounded packing/unpacking scratch.
   // Returning null disables native reuse for reference backends.
   virtual const uint8_t* cache_data(size_t) const { return nullptr; }
+  // Metadata only. A layer-ordered graph can publish this address before
+  // retention finishes when its next payload read is in the following pass.
+  virtual const uint8_t* cache_binding(size_t slot) const { return cache_data(slot); }
+  virtual void join_cache_transfers() { finish(); }
   virtual void move_cache_slot(size_t, size_t) { throw std::logic_error("native cache unsupported"); }
   virtual void native_to_execution(size_t, size_t) { throw std::logic_error("native cache unsupported"); }
   virtual void execution_to_native(size_t, size_t) { throw std::logic_error("native cache unsupported"); }
@@ -125,6 +132,7 @@ class ExpertCacheStorage {
     finish();
     return true;
   }
+  virtual bool supports_mapped_native() const { return false; }
   virtual bool supports_chunk_direct() const { return false; }
   virtual const uint8_t* staging_data(std::span<const uint8_t>) const { throw std::logic_error("chunk-direct unsupported"); }
   virtual void bind_chunk_sources(size_t, std::span<const uint8_t* const>) { throw std::logic_error("chunk-direct unsupported"); }
@@ -161,12 +169,15 @@ class ExpertExecutionLease {
   std::shared_ptr<ExpertCacheState> state_;
   size_t slot_ = 0;
   const uint8_t* native_data_ = nullptr;
-  const uint8_t* packed_override_ = nullptr;  // admitted extent, fenced after the ready callback
+  std::optional<size_t> mapped_record_;  // complete native image owned by direct_reads[slot_]
+  std::optional<size_t> prepared_extent_;  // admitted extent, fenced after the ready callback
   bool chunked_ = false;
 };
 struct CacheStats {
   uint64_t requests = 0, full_hits = 0, partial_hits = 0, chunk_lookups = 0, chunk_hits = 0;
   uint64_t demand_bytes = 0, retained_bytes = 0;
+  uint64_t mapped_native_first_uses = 0;
+  uint64_t native_admission_waves = 0;
   uint64_t chunk_direct_executions = 0, chunk_direct_bytes = 0;
   uint64_t read_wait_ns = 0;  // engine wait on file tickets; not device I/O time
   // Successful reconstruction only. Wall time excludes the file-ticket waits
@@ -242,7 +253,8 @@ class ExpertCache {
   // Admission follows execution submission and uses the reconstructed payload.
   void execute_ready(std::span<const size_t> selected,
       const std::function<void(std::span<const size_t>, std::span<const ExpertExecutionLease>)>& execute,
-      ProjectionReads* projections = nullptr, const ExecuteProjection& execute_projection = {}, bool prefill = false);
+      ProjectionReads* projections = nullptr, const ExecuteProjection& execute_projection = {}, bool prefill = false,
+      bool graph_layer = false);
   ProjectionReads prime_projections(std::span<const int32_t> ids, std::span<const size_t> mapping);
   bool packed_fp4() const;
   // Borrowed metadata, not a lease. Only usable by a quiescent engine-owned
@@ -252,7 +264,7 @@ class ExpertCache {
   // Same borrowed-pointer lifetime, with one ownership check for a whole
   // table walk. Validates all indices before writing any output addresses.
   void prepared_addresses(std::span<const size_t> experts,
-                          std::span<const uint8_t*> addresses) const;
+                          std::span<const uint8_t*> addresses, bool servicing_graph_layer = false) const;
   uint64_t prepared_revision() const;
   // Last change of a native address in this image layer (target or draft).
   uint64_t prepared_layer_revision(uint32_t layer) const;

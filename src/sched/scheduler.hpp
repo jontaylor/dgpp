@@ -35,6 +35,7 @@
 #include "sched/prefill_latency.hpp"
 #include "common/prefill_progress.hpp"
 #include "common/image_input.hpp"
+#include "common/spec_limits.hpp"
 #include "loaders/expert_cache.hpp"
 #include "sample/sampler.hpp"
 #include "text/tool_grammar.hpp"
@@ -165,8 +166,8 @@ class SchedulerEngine {
   // slot since it opened (reset at close). A plain engine reports depth 0.
   struct MtpAcceptance {
     int depth = 0;
-    uint64_t attempts[8] = {};
-    uint64_t accepts[8] = {};
+    uint64_t attempts[kMaxEagerVerifyRows - 1] = {};
+    uint64_t accepts[kMaxEagerVerifyRows - 1] = {};
     // A block drafter's first rejected draft, ranked among the candidates
     // its walk scored at that position (2026-10-05, the tree-verify
     // sizing): miss_rank[r] counts corrections that were the drafter's
@@ -276,6 +277,7 @@ class SchedulerEngine {
     // takes an attach position inside the attach slot's own.
     bool attach_within = false;
   };
+  virtual bool mixed_step_can_hop() const { return true; }
   virtual PrefixInfo prefix_info() const { return {}; }
   // Save the aligned state if the next step commits past the requested
   // position. The arm holds until the slot steps or closes. A graph engine
@@ -503,6 +505,14 @@ class SchedulerEngine {
     int64_t ids_page = -1;
     int ids_pages = 0;
   };
+  // A parked slot retains all non-paged state, including pending tokens, RNG,
+  // grammar and speculative state. Journaled completion owns the KV handoff.
+  virtual bool supports_parking() const { return false; }
+  virtual void transfer_live_blocks(uint64_t, int, const std::vector<int64_t>&, bool) {
+    throw std::logic_error("live KV parking unsupported");
+  }
+  virtual void release_live_blocks(int) { throw std::logic_error("live KV parking unsupported"); }
+
   virtual void disk_spill_begin(const DiskSpill& spill) {
     (void)spill;
     throw std::logic_error("SchedulerEngine: this engine has no cold tier");
@@ -626,6 +636,8 @@ struct SchedulerRequest {
   // engine on every rank; rides the journal.
   std::vector<LogitBias> logit_bias;
   std::vector<ImageInput> images;
+  int64_t first_user = -1;  // exact role-marker position in a rendered chat
+  std::string thread_key;   // retention only, rides the TP journal
 };
 
 // The bounded admission queue at capacity (submit() only). A load-shed
@@ -654,7 +666,7 @@ class SchedulerObserver;
 // everyone runs long (preemption by recompute — vLLM's answer — waits on a
 // prefill fast enough to re-read a partial answer).
 struct AdmissionPolicy {
-  enum class Mode : int { kFullReserve = 0, kGrowOnDemand = 1 };
+  enum class Mode : int { kFullReserve = 0, kGrowOnDemand = 1, kParkOnPressure = 2 };
   Mode mode = Mode::kFullReserve;
   int window_tokens = 256;  // grow: the initial headroom and the growth step
   int prefill_budget_tokens = 0;  // 0: monolithic; otherwise total prefill tokens per tick
@@ -701,6 +713,7 @@ struct AdmissionPolicy {
   }
   bool operator!=(const AdmissionPolicy& o) const { return !(*this == o); }
   static const char* name(Mode m) {
+    if (m == Mode::kParkOnPressure) return "park";
     return m == Mode::kGrowOnDemand ? "grow" : "full";
   }
 };
@@ -711,7 +724,7 @@ class Scheduler {
     enum class Status : int { kQueued, kActive, kDone, kCancelled };
     // kStop: the service's stop string matched — a natural end
     // for the client (finish_reason "stop"), journaled like a cancel.
-    enum class Reason : int { kNone, kEos, kSteps, kCancelled, kPoolExhausted, kStop };
+    enum class Reason : int { kNone, kEos, kSteps, kCancelled, kPoolExhausted, kStop, kStorageError };
     Status status = Status::kQueued;
     Reason reason = Reason::kNone;
     int slot = -1;          // engine slot used; -1 while queued
@@ -722,6 +735,8 @@ class Scheduler {
   // The /v1/metrics snapshot.
   struct Meters {
     std::optional<expert::CacheTelemetry> expert_streaming;
+    int parked = 0;
+    int64_t parks_completed = 0, resumes_completed = 0;
     int active = 0;        // requests with an open engine slot
     int prefilling = 0;    // subset of active, not yet eligible for decode
     int queued = 0;        // admitted-not, waiting on slots/budget
@@ -936,15 +951,19 @@ class Scheduler {
   Meters meters() const;
 
  private:
-  enum class State : int { kQueued, kActive, kTerminal, kPrefilling };
+  enum class State : int { kQueued, kActive, kTerminal, kPrefilling, kWaitingGrowth, kParking, kParked, kRestoring };
 
   struct Request {
+    uint64_t thread = 0, turn = 0;
     SchedulerRequest spec;
     State state = State::kQueued;
     uint64_t prefill_epoch = 0;
     uint64_t prefill_tick = 0;  // readers begun together may finish as one group
     uint64_t decode_epoch = 0;
     int slot = -1;
+    std::vector<int64_t> park_pages;
+    uint64_t park_order = 0;
+    bool park_write_failed = false;
     int steps_done = 0;
     // Tokens of the current step's batch still unapplied when a token is
     // applied: a retire with step_tail > 0 dropped the rest of a multi-
@@ -1034,16 +1053,20 @@ class Scheduler {
   bool snapshot_needs_block(int64_t position, int64_t previous) const;
   // Frees pool blocks for growth or a snapshot by evicting LRU unattached entries
   // until `need` blocks are free; false when nothing evictable remains.
-  bool ensure_free_blocks(int64_t need, const std::string& id);
+  bool ensure_snapshot_blocks(int64_t need, const Request& r, int64_t position, bool eos = false);
+  bool ensure_free_blocks(int64_t need, const std::string& id, const PrefixRetention* incoming = nullptr, int64_t position = 0);
   // The blocks an admission must find FREE: the reservation less the full
   // blocks an attach shares.
   int64_t new_blocks(const Request& r, const PrefixPlan& plan) const;
   // Rolling snapshots (tick, before the step): every active cached request
   // at an aligned committed position it has not snapshotted yet.
-  void rolling_snapshots();
+  void rolling_snapshots(const std::vector<int>* mixed_decoders = nullptr);
   // A free arena slot, or the LRU unattached entry's (released on the
   // engine, an "evict" event under `id`); -1 when neither exists.
-  int acquire_arena_slot(const std::string& id);
+  PrefixRetention retention_at(const Request& r, int64_t position, bool eos = false) const;
+  void promote_existing(const Request& r, int64_t position, int64_t next_token, const PrefixRetention& retention);
+  int snapshot_slot(const Request& r, int64_t position, bool eos = false);
+  int acquire_arena_slot(const std::string& id, const PrefixRetention* incoming = nullptr, int64_t position = 0);
   // Releases a slot on the engine and returns it to the ledger.
   void free_arena_slot(int slot);
   void emit_prefix(const std::string& id, const char* op, int64_t position,
@@ -1051,6 +1074,7 @@ class Scheduler {
   // A miss explained at INFO: the cuts probed, the entries held, and where
   // the prompt parts from the entry it shares the most with.
   void log_prefix_miss(const Request& r) const;
+  void note_attach(const Request& r, const PrefixPlan& plan);
   void log_prefix_within(const Request& r, const PrefixPlan& plan) const;
   // The NVMe cold tier (issue #26). A memory entry worth keeping cold
   // spills as soon as it is inserted (up to the op bound; the tick's top
@@ -1070,7 +1094,7 @@ class Scheduler {
   bool start_restore(int disk_entry, Request& r);
   // Evicts one memory entry (LRU, unattached, not busy) and tells the
   // cold tier when it held the entry's state too. The victim's slot, or -1.
-  int evict_memory_entry();
+  int evict_memory_entry(const PrefixRetention* incoming = nullptr, int64_t position = 0);
   // The committed disk index to the tier's keeping (nvme_cache.persist),
   // after every change to it.
   void persist_disk_index();
@@ -1087,6 +1111,11 @@ class Scheduler {
   // past its reservation grows it, evicting LRU unattached cache entries
   // before shedding the youngest if the pool cannot cover even the minimum.
   void grow_reservations();
+  void schedule_parking();
+  void begin_live_transfer(Request& r, bool restore);
+  bool parking_pending() const;
+  uint64_t next_park_order_ = 1;
+  int64_t parks_completed_ = 0, resumes_completed_ = 0;
   int youngest_active_after(int arrival) const;
   int free_slot() const;
   // The LRU unattached cache entries give way to a request that needs their
@@ -1133,6 +1162,7 @@ class Scheduler {
   // retains one monolithic admission event per tick.
   bool admit_fitting(int64_t& tick_cap, int64_t budget, bool first_prefill);
   void step_batch(const std::vector<int>& arrivals);
+  bool step_ready_decoders();
   void apply_step_batch(const std::vector<int>& arrivals, const std::vector<std::vector<int32_t>>& batches);
   // Appends one token and applies terminal conditions in their canonical
   // order. Returns true when the request retired. `logprobs` (optional)
@@ -1165,6 +1195,8 @@ class Scheduler {
   std::vector<Request> requests_;  // arrival order — the FCFS order
   std::vector<int> slots_;         // engine slot -> arrival index, or -1
   std::vector<Result> results_;     // parallel to requests_
+  int deferred_decode_quanta_ = 0;
+  int decode_burst_remaining_ = 0;
   int cursor_ = -1;                // last-stepped arrival (round-robin)
   int prefill_cursor_ = -1;        // last-advanced prefill (round-robin when the budget shrinks)
   std::vector<int> mixed_stepped_; // arrivals already decoded in this quantum's shared walk
@@ -1200,6 +1232,7 @@ class Scheduler {
   size_t previous_prompt_size_ = 0;
   PrefixCache cache_;              // the prefix cache's index (M7)
   SchedulerEngine::PrefixInfo prefix_info_;
+  uint64_t retention_turn_ = 0;
   uint64_t ticks_ = 0;             // the LRU clock
   uint64_t execution_epoch_ = 0;   // replicated ordering of prefill/decode starts
   // The NVMe cold tier (issue #26): the disk index, the engine's slab
@@ -1208,12 +1241,16 @@ class Scheduler {
   // queued for a spill (their index and hash, so a reused index is not
   // mistaken for the entry that asked).
   DiskCache disk_;
+  bool trim_prefix_heap_ = false;
+  uint64_t last_trim_released_bytes_ = 0;
+  std::chrono::steady_clock::time_point next_prefix_trim_{};
   SchedulerEngine::DiskInfo disk_info_;
   uint64_t next_disk_op_ = 1;
   struct DiskOp {
     uint64_t op = 0;
     bool restore = false;
     int disk_entry = -1;
+    bool live_transfer = false;
     int memory_entry = -1;   // spill: the memory entry copied
     int slot = -1;           // the arena slot involved
     int64_t position = 0;

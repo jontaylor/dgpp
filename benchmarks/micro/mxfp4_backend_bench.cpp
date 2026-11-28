@@ -10,11 +10,14 @@
 #include <memory>
 #include <random>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
 
 #include "common/cuda_check.hpp"
+#include "kernels/expert_demand.hpp"
+#include "kernels/glm_moe_launch.hpp"
 #include "kernels/moe_fp4_pack.hpp"
 #include "kernels/sm12x_moe.hpp"
 using namespace dgpp;
@@ -226,7 +229,153 @@ static int replay(const char* path, bool weight_scan = false) {
   DGPP_CUDA_OK(cudaStreamDestroy(stream));
   return 0;
 }
+// Variable-width, actual target routes, one forward's six IDs per token on each line.
+static int compare_route_tiles(const char* path) {
+  constexpr int H = 5120, I = 1152, E = 384, K = 6;
+  std::ifstream file(path);
+  if (!file) throw std::runtime_error("cannot open route file");
+  cudaStream_t stream;
+  DGPP_CUDA_OK(cudaStreamCreate(&stream));
+  const size_t bytes = moe_fp4_packed_bytes(H, I, 32, true);
+  auto* storage = alloc<uint8_t>(E * bytes);
+  auto* input = alloc<uint16_t>(64 * H);
+  auto* ids = alloc<int32_t>(64 * K);
+  auto* weights = alloc<float>(64 * K);
+  auto* output = alloc<float>(64 * (K+1) * H);
+  std::mt19937 rng(17);
+  std::vector<uint8_t> data(bytes);
+  for (auto& x : data) x = rng();
+  std::array<const uint8_t*, E> bindings;
+  std::array<uint64_t, E * 6> host_table{};
+  for (int e = 0; e < E; ++e) {
+    auto packed = moe_fp4_packed_view(storage + e * bytes, H, I, 32, true);
+    bindings[e] = storage + e * bytes;
+    host_table[3*e] = reinterpret_cast<uintptr_t>(packed.w13);
+    host_table[3*e+1] = reinterpret_cast<uintptr_t>(packed.s13);
+    host_table[3*(E+e)] = reinterpret_cast<uintptr_t>(packed.w2);
+    host_table[3*(E+e)+1] = reinterpret_cast<uintptr_t>(packed.s2);
+    std::rotate(data.begin(), data.begin()+128, data.end());
+    DGPP_CUDA_OK(cudaMemcpy(storage + e*bytes, data.data(), bytes, cudaMemcpyHostToDevice));
+  }
+  auto* table = alloc<uint64_t>(host_table.size());
+  DGPP_CUDA_OK(cudaMemcpy(table, host_table.data(), sizeof(host_table), cudaMemcpyHostToDevice));
+  auto* demand = alloc<ExpertDemand>(1);
+  DGPP_CUDA_OK(cudaMemset(demand, 0, sizeof(ExpertDemand)));
+  auto* sum = alloc<uint16_t>(64*H);
+  std::vector<uint16_t> x(64*H);
+  for (auto& v : x) v = ((rng() & 1) << 15) | (0x3b80 + rng() % 1280);
+  DGPP_CUDA_OK(cudaMemcpy(input, x.data(), x.size()*2, cudaMemcpyHostToDevice));
+  std::vector<float> w(64*K, 1.f/K);
+  DGPP_CUDA_OK(cudaMemcpy(weights, w.data(), w.size()*4, cudaMemcpyHostToDevice));
+  setenv("DGPP_MX_ROUTE_TILES", "grouped", 1);
+  Sm12xMoe baseline(32, true);
+  setenv("DGPP_MX_ROUTE_TILES", "adaptive", 1);
+  Sm12xMoe candidate(32, true);
+  cudaEvent_t start, stop;
+  DGPP_CUDA_OK(cudaEventCreate(&start));
+  DGPP_CUDA_OK(cudaEventCreate(&stop));
+  std::puts("record,rows,unique,baseline_us,candidate_us,nrmse,bitwise_equal");
+  std::string line;
+  int record = 0;
+  while (std::getline(file, line)) {
+    std::istringstream in(line);
+    std::vector<int> route;
+    for (int e; in >> e;) route.push_back(e);
+    if (route.empty() || route.size()%K || route.size()>64*K)
+      throw std::runtime_error("invalid route width");
+    const int rows = route.size()/K;
+    DGPP_CUDA_OK(cudaMemcpy(ids, route.data(), route.size()*sizeof(int), cudaMemcpyHostToDevice));
+    std::vector<int> unique(route);
+    std::sort(unique.begin(), unique.end());
+    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+    std::vector<float> ref(rows*(K+1)*H), actual(ref.size()), masked(ref.size());
+    auto reset_output = [&] {
+      DGPP_CUDA_OK(cudaMemsetAsync(output, 0xff, ref.size()*sizeof(float), stream));
+      // The shared expert contributes zero to the timed final reduction.
+      DGPP_CUDA_OK(cudaMemset2DAsync(output + K*H, (K+1)*H*sizeof(float), 0,
+                                     H*sizeof(float), rows, stream));
+    };
+    auto measure = [&](Sm12xMoe& moe, std::vector<float>& host) {
+      reset_output();
+      cudaGraph_t graph;
+      cudaGraphExec_t exec;
+      DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+      moe.prepare_device(table, ids, demand, rows, stream, true);
+      moe.run(input, ids, weights, output, rows, stream, table);
+      launch_expert_resident_gate(demand, stream);
+      launch_moe_slot_accum(sum, output, weights, rows, H, K, stream);
+      DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+      DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, 0, 0, 0));
+      DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+      DGPP_CUDA_OK(cudaEventRecord(start, stream));
+      for (int i = 0; i < 8; ++i) DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+      DGPP_CUDA_OK(cudaEventRecord(stop, stream));
+      DGPP_CUDA_OK(cudaMemcpyAsync(host.data(), output, host.size()*4, cudaMemcpyDeviceToHost, stream));
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      float ms;
+      DGPP_CUDA_OK(cudaEventElapsedTime(&ms, start, stop));
+      DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+      DGPP_CUDA_OK(cudaGraphDestroy(graph));
+      return ms * 125;
+    };
+    float control_us, candidate_us;
+    if (record % 2) {
+      candidate_us = measure(candidate, actual);
+      control_us = measure(baseline, ref);
+    } else {
+      control_us = measure(baseline, ref);
+      candidate_us = measure(candidate, actual);
+    }
+    reset_output();
+    std::vector<int> waves[2];
+    for (size_t i = 0; i < unique.size(); ++i) waves[i%2].push_back(unique[i]);
+    // Mirror the graph miss handoff: the GPU executes ready bindings, then
+    // the service stream fills the remaining slots from its host packet.
+    auto partial_table = host_table;
+    for (const int e : waves[1]) partial_table[e*3] = 0;
+    DGPP_CUDA_OK(cudaMemcpyAsync(table, partial_table.data(), sizeof(partial_table),
+                                 cudaMemcpyHostToDevice, stream));
+    candidate.prepare_device(table, ids, demand, rows, stream, true);
+    candidate.run(input, ids, weights, output, rows, stream, table);
+    if (!waves[1].empty()) {
+      candidate.prepare(route, bindings, rows, stream, waves[1]);
+      candidate.run(input, ids, weights, output, rows, stream);
+    }
+    DGPP_CUDA_OK(cudaMemcpyAsync(table, host_table.data(), sizeof(host_table),
+                                 cudaMemcpyHostToDevice, stream));
+    DGPP_CUDA_OK(cudaMemsetAsync(demand, 0, sizeof(ExpertDemand), stream));
+    DGPP_CUDA_OK(cudaMemcpyAsync(masked.data(), output, masked.size()*4, cudaMemcpyDeviceToHost, stream));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    if (std::memcmp(masked.data(), actual.data(), actual.size()*4))
+      throw std::runtime_error("wave partition changed results");
+    double err = 0, norm = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      if (i / H % (K+1) == K) {
+        if (actual[i] != 0.f) throw std::runtime_error("shared slot overwritten");
+      } else {
+        if (!std::isfinite(actual[i]) || !std::isfinite(ref[i]))
+          throw std::runtime_error("missing or nonfinite routed output");
+        const double d = double(actual[i]) - ref[i];
+        err += d*d;
+        norm += double(ref[i])*ref[i];
+      }
+    }
+    const double rms = std::sqrt(err / std::max(norm, 1.e-30));
+    std::printf("%d,%d,%zu,%.2f,%.2f,%.8f,%d\n", record++, rows, unique.size(), control_us, candidate_us, rms,
+                std::memcmp(actual.data(), ref.data(), actual.size()*sizeof(float)) == 0);
+    std::fflush(stdout);
+    if (rms > .002) throw std::runtime_error("routed output mismatch");
+  }
+  DGPP_CUDA_OK(cudaEventDestroy(start));
+  DGPP_CUDA_OK(cudaEventDestroy(stop));
+  for (void* ptr : {static_cast<void*>(storage), static_cast<void*>(input), static_cast<void*>(ids),
+                    static_cast<void*>(weights), static_cast<void*>(output), static_cast<void*>(table),
+                    static_cast<void*>(demand), static_cast<void*>(sum)}) DGPP_CUDA_OK(cudaFree(ptr));
+  DGPP_CUDA_OK(cudaStreamDestroy(stream));
+  return record ? 0 : 1;
+}
 int main(int argc, char** argv) {
+  if (argc == 3 && std::string_view(argv[1]) == "--route-tiles") return compare_route_tiles(argv[2]);
   if (argc == 3 && std::string_view(argv[1]) == "--weight-scan") return replay(argv[2], true);
   if (argc == 2) return replay(argv[1]);
   if (argc != 1) throw std::invalid_argument("usage: mxfp4_backend_bench [--weight-scan] [four-row-route-file]");

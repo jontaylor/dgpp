@@ -57,6 +57,16 @@
 
 namespace dgpp {
 
+// Kernel arguments are passed by value so the host can reuse the descriptor
+// storage immediately after launch. The file-backed source uses host page tables.
+struct Exl3CopyBatch {
+  struct Range { const uint8_t* source; uint8_t* destination; size_t bytes; };
+  static constexpr int capacity = 48;
+  Range ranges[capacity];
+  int count;
+};
+void launch_exl3_copy(const Exl3CopyBatch& batch, cudaStream_t stream);
+
 // The decode batch bound the split decision is sized for (the workspace
 // check uses it, so the split never depends on the rows in the launch).
 constexpr int kExl3GemvSplitRows = 128;
@@ -65,6 +75,14 @@ void launch_exl3_gemm_bf16(const uint16_t* act, size_t act_stride, const Exl3Mat
                            int k, size_t out_stride, cudaStream_t stream, void* ws = nullptr, size_t ws_bytes = 0);
 void launch_exl3_gemm_f32(const uint16_t* act, size_t act_stride, const Exl3Matrix& w, float* out, int m, int n, int k,
                           size_t out_stride, cudaStream_t stream, void* ws = nullptr, size_t ws_bytes = 0);
+
+// Project the same activation through two six-bit matrices in one launch
+// per stage. Separate rotations and split sums retain their standalone
+// arithmetic. Returns false without launching on unsupported shapes.
+bool try_launch_exl3_gemm_bf16_pair(const uint16_t* act, size_t act_stride, int rows,
+                                    const Exl3Matrix& first, uint16_t* out0,
+                                    const Exl3Matrix& second, uint16_t* out1,
+                                    cudaStream_t stream, void* ws, size_t ws_bytes);
 
 // The shape the kernels take (the contract above); false names nothing.
 bool exl3_gemm_shape_ok(const Exl3Matrix& w, const void* act, size_t act_stride, int m, int n, int k);
@@ -87,6 +105,13 @@ size_t exl3_gemm_ws_bytes_for(int n, int k);
 // decode chain's: slot t * (top_k + 1) + j, j == top_k the shared slot;
 // `order` (nullable) the expert-sorted block order.
 //
+// After launch_moe_slot_order, mask whole experts in place. included[e] is
+// nonzero for a routed expert in this wave. include_shared selects all shared
+// slots. Excluded entries store ~slot, preserving positions and run groups.
+// The same order can be filtered again while the router IDs stay fixed.
+void launch_exl3_filter_order(int32_t* order, const int32_t* ids, const uint8_t* included,
+                              int slots, int top_k, int n_experts, bool include_shared, cudaStream_t stream);
+
 // The rotated inputs are produced once per slot (per segment row) ahead of
 // the kernels, one row per matrix: which == 0 rotates the token rows by
 // the slot's gate suh into xh0 and up suh into xh1 (k_max = hidden); which
@@ -107,21 +132,22 @@ void launch_exl3_moe_rotate_slots(const uint16_t* x, size_t x_stride, const int3
 // slot kernels round it. THE EXPERT-RUN FORM (2026-10-23): `runs`
 // (nullable; from launch_moe_slot_order with `order`, required beside it)
 // gives at each position the length of the equal-expert run starting
-// there (0 inside a run), and the run's leader computes all its rows as
-// one A tile — up to 16 rows on the deep-ring tile, up to 64 (the decode
-// batch's bound: at most 64 token rows) on the 64-row tile, a second
-// launch that exists only above 16 token rows — so an expert several rows
-// share is streamed and trellis-decoded once. Per row the chain is the
+// there (0 inside a run). Runs of up to 16 rows use one deep-ring A tile.
+// Longer runs use groups of up to 64 rows in a second launch, so a 96-row
+// run streams and trellis-decodes its expert once per group. Per row the chain is the
 // one-row form's: bitwise the per-slot form (null runs) at any
 // duplication. n_max: the widest gate width among the views (routed or
 // shared); a run's blocks past its own width return. routed_bits /
 // shared_bits: the compiled (routed, shared) pairs 3/6, 4/6, 6/6, 3/3,
 // 4/4, 8/8, 4/8.
+// Fused modes write the FP16 rotated down input directly.
+enum class Exl3DownRotation { Separate, Fused, FusedParallel };
 void launch_exl3_moe_slot_gate_up_swiglu(const uint16_t* xh_g, const uint16_t* xh_u, size_t xh_stride,
                                          const int32_t* ids, const int32_t* order, const int32_t* runs,
                                          const MoeExpertView* views, int n_max, int k, int routed_bits,
                                          int shared_bits, uint16_t* act, int act_stride, int slots, int top_k,
-                                         float limit, int shared_view_base, int n_shared, cudaStream_t stream);
+                                         float limit, int shared_view_base, int n_shared, cudaStream_t stream,
+                                         Exl3DownRotation rotation = Exl3DownRotation::Separate);
 // The down projection into out [slots, out_stride] fp32 (unrounded), the
 // rows at their LOGICAL slots (the accumulation's layout): the rotated
 // SwiGLU rows (by position) against the run's expert's w2 over that
@@ -129,7 +155,8 @@ void launch_exl3_moe_slot_gate_up_swiglu(const uint16_t* xh_g, const uint16_t* x
 void launch_exl3_moe_slot_down(const uint16_t* xh_d, size_t xh_stride, const int32_t* ids, const int32_t* order,
                                const int32_t* runs, const MoeExpertView* views, int n, int routed_bits,
                                int shared_bits, float* out, int out_stride, int slots, int top_k,
-                               int shared_view_base, int n_shared, cudaStream_t stream);
+                               int shared_view_base, int n_shared, cudaStream_t stream,
+                               bool allow_two_blocks = true);
 // The grouped (prefill) forms over the device segment table: the rotated
 // rows of every segment (segment y's rows [row0, row0 + rows) of `act`
 // against its expert's matrix `which` — which 0 writes the gate rotation
@@ -137,14 +164,28 @@ void launch_exl3_moe_slot_down(const uint16_t* xh_d, size_t xh_stride, const int
 // xh0), then the GEMM per segment at one width per launch into out rows
 // [row0, ...) (bf16 for gate / up, f32 for down). n, k: the launch's
 // matrices' N and K.
+struct MoeTile;
+inline constexpr int kExl3GroupedRows = 64;
+struct Exl3GroupedTiles {
+  const MoeTile* tiles = nullptr;
+  const int32_t* count = nullptr;
+  int capacity = 0;
+};
 void launch_exl3_moe_rotate_segments(const uint16_t* act, size_t act_stride, const MoeSegment* segs, int n_segs,
                                      int max_rows, const MoeExpertView* views, int which, int k, uint16_t* xh0,
-                                     uint16_t* xh1, size_t xh_stride, cudaStream_t stream);
+                                     uint16_t* xh1, size_t xh_stride, cudaStream_t stream,
+                                     const int32_t* input_rows = nullptr, Exl3GroupedTiles tile_list = {});
+// SwiGLU with both BF16 roundings, followed by the EXL3 down-input rotation.
+void launch_exl3_moe_swiglu_rotate(const uint16_t* gate, const uint16_t* up, size_t stride,
+                                  const MoeSegment* segs, const MoeExpertView* views, int k,
+                                  uint16_t* rotated, float limit, cudaStream_t stream, Exl3GroupedTiles tile_list);
 void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, int bits, uint16_t* out,
-                                  size_t out_stride, int n, int k, cudaStream_t stream);
+                                  size_t out_stride, int n, int k, cudaStream_t stream,
+                                  Exl3GroupedTiles tile_list = {});
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,
-                                 size_t out_stride, int n, int k, cudaStream_t stream);
+                                 size_t out_stride, int n, int k, cudaStream_t stream,
+                                 Exl3GroupedTiles tile_list = {});
 
 }  // namespace dgpp

@@ -225,6 +225,11 @@ ResidencyPlanner::ResidencyPlanner(PlannerConfig cfg, std::vector<ExpertSpec> ex
     throw std::invalid_argument("expert residency: invalid budget, fraction or adaptation setting");
   if (cfg.decode_admission_boost > 0)
     decode_decay_ = std::exp2(-1.0 / (cfg.decay_routes * cfg.decode_history_multiplier));
+  if (!cfg.layer_local_history && cfg.prefill_route_weight == 1.0 && experts_.size() >= 1024) {
+    recent_decay_.resize(65536);
+    for (size_t age = 0; age < recent_decay_.size(); ++age)
+      recent_decay_[age] = std::exp2(-static_cast<double>(age) / cfg.decay_routes);
+  }
   std::map<uint64_t, size_t> groups;
   for (const auto& e : experts_) {
     const auto [it, inserted] = groups.emplace(e.history_group, groups.size());
@@ -245,6 +250,9 @@ ResidencyPlanner::ResidencyPlanner(PlannerConfig cfg, std::vector<ExpertSpec> ex
     prefix_.push_back(std::move(p));
   }
   const uint64_t capacity = cfg.budget_bytes - cfg.reserved_bytes;
+  if (std::all_of(experts_.begin(), experts_.end(), [largest](const auto& e) {
+        return e.chunk_bytes.size() == 1 && e.chunk_bytes.front() == largest;
+      })) uniform_record_bytes_ = largest;
   // Whole policy must fit at least one complete expert even when cold.
   if (cfg.policy == Policy::kWholeExpert && largest > capacity)
     throw std::invalid_argument("expert residency: cache cannot hold the largest complete expert");
@@ -295,6 +303,12 @@ size_t ResidencyPlanner::minimum_chunks(size_t expert) const {
 }
 double ResidencyPlanner::frequency(size_t expert) const {
   const History& h = history_[expert];
+  if (h.accesses == 0) return 0;
+  if (!recent_decay_.empty()) {
+    const double age = history_epoch_ - h.updated;
+    if (age < static_cast<double>(recent_decay_.size()))
+      return h.accesses * recent_decay_[static_cast<size_t>(age)];
+  }
   const auto clock = config_.layer_local_history ? group_epochs_[history_groups_[expert]] : history_epoch_;
   const double scale = config_.layer_local_history ? static_cast<double>(group_epochs_.size()) : 1.0;
   return h.accesses * std::exp2(-static_cast<double>(clock - h.updated) * scale / config_.decay_routes);
@@ -350,12 +364,13 @@ ResidencyPlan ResidencyPlanner::summarize(std::vector<size_t> counts) const {
   p.generation = generation_;
   p.reserved_bytes = config_.reserved_bytes;
   for (size_t e = 0; e < experts_.size(); ++e) {
+    if (p.chunks[e] == current_.chunks[e]) continue;
     const uint64_t bytes = prefix_bytes(e, p.chunks[e]);
     const uint64_t previous = prefix_bytes(e, current_.chunks[e]);
-    p.cache_bytes = add(p.cache_bytes, bytes);
     if (bytes > previous) p.load_bytes = add(p.load_bytes, bytes - previous);
     else p.release_bytes = add(p.release_bytes, previous - bytes);
   }
+  p.cache_bytes = add(current_.cache_bytes - p.release_bytes, p.load_bytes);
   return p;
 }
 
@@ -431,6 +446,89 @@ void ResidencyPlanner::validate(const ResidencyPlan& p) const {
       checked.release_bytes != p.release_bytes || p.cache_bytes > config_.budget_bytes - config_.reserved_bytes)
     throw std::invalid_argument("expert residency: inconsistent or over-budget plan");
 }
+double ResidencyPlanner::admission_value(size_t e) const {
+  return admission_frequency(e) * experts_[e].estimated_load_ms;
+}
+bool ResidencyPlanner::eviction_ready(size_t e) const {
+  const auto& h = history_[e];
+  return !h.has_changed || epoch_ - h.changed >= config_.cooldown_routes;
+}
+
+std::optional<ResidencyPlanner::AdmissionWave>
+ResidencyPlanner::propose_record_wave(std::span<const size_t> selected) const {
+  // At fixed cost and a single observation epoch, existing residents keep
+  // their scores. Positive cooldown protects every new admission for the
+  // rest of the wave. One ranked list therefore gives the same victims as
+  // repeated one-expert proposals, including rejected demands and ties.
+  if (!uniform_record_bytes_ || !config_.cooldown_routes || config_.learn_load_cost ||
+      config_.policy != Policy::kWholeExpert) return std::nullopt;
+  for (size_t i = 0; i < selected.size(); ++i)
+    if (current_.chunks.at(selected[i]) ||
+        std::find(selected.begin(), selected.begin()+i, selected[i]) != selected.begin()+i)
+      return std::nullopt;
+  size_t free = (config_.budget_bytes - config_.reserved_bytes - current_.cache_bytes) / uniform_record_bytes_;
+  struct Victim { double density, value; size_t expert; };
+  const auto cheaper = [](const Victim& a, const Victim& b) {
+    return a.density == b.density ? a.expert < b.expert : a.density < b.density;
+  };
+  std::vector<Victim> victims;
+  if (free < selected.size()) {
+    const size_t needed = selected.size() - free;
+    victims.reserve(needed);
+    for (size_t e = 0; e < experts_.size(); ++e) {
+      if (!current_.chunks[e] || !eviction_ready(e)) continue;
+      const double value = admission_value(e);
+      const Victim v{value / static_cast<double>(uniform_record_bytes_), value, e};
+      if (victims.size() == needed) {
+        if (!cheaper(v, victims.front())) continue;
+        std::pop_heap(victims.begin(), victims.end(), cheaper);
+        victims.pop_back();
+      }
+      victims.push_back(v);
+      std::push_heap(victims.begin(), victims.end(), cheaper);
+    }
+    std::sort_heap(victims.begin(), victims.end(), cheaper);
+  }
+  AdmissionWave wave{epoch_, generation_, {}};
+  size_t next = 0;
+  for (size_t i = 0; i < selected.size(); ++i) {
+    std::optional<size_t> victim;
+    if (free) --free;
+    else {
+      if (next == victims.size()) break;
+      const double benefit = admission_value(selected[i]), lost = victims[next].value;
+      if (!std::isfinite(benefit) || !std::isfinite(lost) ||
+          benefit <= lost * (1 + config_.promotion_margin)) continue;
+      victim = victims[next++].expert;
+    }
+    wave.changes.push_back({i, selected[i], victim});
+  }
+  return wave;
+}
+
+void ResidencyPlanner::commit_record_wave(const AdmissionWave& wave) {
+  if (wave.observations != epoch_ || wave.generation != generation_ ||
+      wave.changes.size() > UINT64_MAX - generation_)
+    throw std::logic_error("expert residency: stale admission wave");
+  // The private proposal contains only disjoint, equal-sized substitutions.
+  // Preserve the per-admission generation and the last transition's totals.
+  for (const auto& change : wave.changes) {
+    if (change.victim) {
+      const auto e = *change.victim;
+      current_.chunks[e] = 0;
+      history_[e].changed = epoch_;
+      history_[e].has_changed = true;
+    } else current_.cache_bytes += uniform_record_bytes_;
+    current_.chunks[change.expert] = 1;
+    history_[change.expert].changed = epoch_;
+    history_[change.expert].has_changed = true;
+    current_.observations = epoch_;
+    current_.generation = generation_++;
+    current_.load_bytes = uniform_record_bytes_;
+    current_.release_bytes = change.victim ? uniform_record_bytes_ : 0;
+  }
+}
+
 ResidencyPlan ResidencyPlanner::propose_admission(size_t expert) const {
   if (expert >= experts_.size())
     throw std::invalid_argument("expert residency: demand admission requires a valid expert");
@@ -493,34 +591,43 @@ ResidencyPlan ResidencyPlanner::propose_admission(size_t expert) const {
   uint64_t available = capacity - current_.cache_bytes;
   if (available < required) {
     struct Victim { size_t expert; double value, density; };
-    std::vector<Victim> victims;
-    // Expected avoided load cost over the common horizon, per byte. Demand
-    // admission incurs no extra storage read: its staging bytes are already
-    // needed for execution. Replacement still sacrifices resident reuse.
-    const auto value = [&](size_t e) {
-      return admission_frequency(e) * experts_[e].estimated_load_ms;
+    const auto eligible = [&](size_t e) {
+      return counts[e] && eviction_ready(e);
     };
-    for (size_t e = 0; e < counts.size(); ++e) {
-      const auto& h = history_[e];
-      if (counts[e] && !(h.has_changed && epoch_ - h.changed < config_.cooldown_routes)) {
-        const auto cost = value(e);
-        victims.push_back({e, cost, cost / static_cast<double>(prefix_[e].back())});
-      }
-    }
+    const auto candidate = [&](size_t e) {
+      const double cost = admission_value(e);
+      return Victim{e, cost, cost / static_cast<double>(prefix_[e].back())};
+    };
     const auto more_valuable = [](const Victim& a, const Victim& b) {
       return a.density == b.density ? a.expert > b.expert : a.density > b.density;
     };
-    std::make_heap(victims.begin(), victims.end(), more_valuable);
-    double lost = 0;
-    while (available < required && !victims.empty()) {
-      const auto victim = victims.front();
-      std::pop_heap(victims.begin(), victims.end(), more_valuable);
-      victims.pop_back();
-      counts[victim.expert] = 0;
-      available = add(available, prefix_[victim.expert].back());
-      lost += victim.value;
+    // Most demand admissions need one donor. Hold its exact density and
+    // ID as we scan; only mixed sizes can require a heap for further donors.
+    Victim cheapest{counts.size(), 0.0, std::numeric_limits<double>::infinity()};
+    for (size_t e = 0; e < counts.size(); ++e) {
+      if (!eligible(e)) continue;
+      const auto v = candidate(e);
+      if (more_valuable(cheapest, v)) cheapest = v;
     }
-    const double benefit = value(expert);
+    if (cheapest.expert == counts.size()) return unchanged();
+    counts[cheapest.expert] = 0;
+    available = add(available, prefix_[cheapest.expert].back());
+    double lost = cheapest.value;
+    if (available < required) {
+      std::vector<Victim> victims;
+      for (size_t e = 0; e < counts.size(); ++e)
+        if (eligible(e)) victims.push_back(candidate(e));
+      std::make_heap(victims.begin(), victims.end(), more_valuable);
+      while (available < required && !victims.empty()) {
+        const auto victim = victims.front();
+        std::pop_heap(victims.begin(), victims.end(), more_valuable);
+        victims.pop_back();
+        counts[victim.expert] = 0;
+        available = add(available, prefix_[victim.expert].back());
+        lost += victim.value;
+      }
+    }
+    const double benefit = admission_value(expert);
     if (available < required || !std::isfinite(benefit) || !std::isfinite(lost) ||
         benefit <= lost * (1 + config_.promotion_margin)) return unchanged();
   }

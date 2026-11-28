@@ -11,6 +11,10 @@
 // adds the scale-gemm mma-order gap on top (same class as scale_gemm_test's
 // strict oracle, budgeted there at 0 mismatches — here slightly loosened
 // for the extra chained roundings).
+#include "loaders/exl3_global_arena.hpp"
+#include "loaders/exl3_request_residency.hpp"
+#include "loaders/exl3_prefill_reader.hpp"
+#include "loaders/exl3_ready_routes.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -21,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -32,8 +37,10 @@
 #include <cuda_runtime.h>
 
 #include "common/cuda_check.hpp"
+#include "common/arm_event_wait.hpp"
 #include "common/dtypes.hpp"
 #include "common/test.hpp"
+#include "kernels/exl3_gemv.hpp"
 #include "kernels/fp4_gemv.hpp"
 #include "kernels/glm_moe_launch.hpp"
 #include "kernels/latent_format.hpp"
@@ -2746,6 +2753,91 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_mxfp4) {
   }
 }
 
+DGPP_TEST(dspark_mxfp4_draft_experts_replay_changed_routes) {
+  constexpr int tokens = 5, hidden = 5120;
+  auto c = make_small_case(8, hidden, 1152, 3, tokens, 0x4141, true, false, 0, 32);
+  // E8M0 scale 254 is finite. Its product with a zero code must stay zero
+  // even when the remaining groups in the same dot product are nonzero.
+  constexpr size_t matrix_weights = size_t(hidden) * 1152;
+  for (int expert = 0; expert < c.cfg.n_experts; ++expert) {
+    const size_t down_offset = (3 * expert + 2) * matrix_weights;
+    std::fill_n(c.host_w.fp4_payloads.begin() + down_offset / 2, 16, 0);
+  }
+  c.alloc();
+  GlmMoeLayer layer(c.dev_w, c.cfg, tokens, tokens, 1);
+  cudaStream_t stream;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  layer.prepare_graph_table(0, stream);
+  layer.set_dspark_expert_mma(true);
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  layer.enqueue_decode(c.d_hidden, c.d_out, tokens, nullptr, stream, 0);
+  DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+  size_t count = 0;
+  DGPP_CUDA_OK(cudaGraphGetNodes(graph, nullptr, &count));
+  std::vector<cudaGraphNode_t> nodes(count);
+  DGPP_CUDA_OK(cudaGraphGetNodes(graph, nodes.data(), &count));
+  int projections = 0;
+  for (auto node : nodes) {
+    cudaGraphNodeType type;
+    DGPP_CUDA_OK(cudaGraphNodeGetType(node, &type));
+    if (type != cudaGraphNodeTypeKernel) continue;
+    cudaKernelNodeParams params{};
+    const char* name = nullptr;
+    DGPP_CUDA_OK(cudaGraphKernelNodeGetParams(node, &params));
+    DGPP_CUDA_OK(cudaFuncGetName(&name, params.func));
+    if (name && std::strstr(name, "draft_expert_projection")) ++projections;
+  }
+  require(projections == 2, "graph contains both routed DSpark projections");
+  DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+  layer.set_dspark_expert_mma(false);
+  auto set_zero_group_scale = [&](uint8_t scale) {
+    for (int expert = 0; expert < c.cfg.n_experts; ++expert) {
+      auto* scales = const_cast<uint8_t*>(c.expert_mats_fp4[3 * expert + 2].scales);
+      DGPP_CUDA_OK(cudaMemsetAsync(scales, scale, 1, stream));
+    }
+  };
+  for (const bool identical : {true, false}) {
+    for (int t = 0; t < tokens; ++t)
+      std::copy_n(c.hidden.data() + (identical ? 0 : t * hidden), hidden, c.d_hidden + t * hidden);
+    // Zero codes give the same mathematical reference at unit scale.
+    set_zero_group_scale(127);
+    layer.enqueue_decode(c.d_hidden, c.d_out, tokens, nullptr, stream, 0);
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    const std::vector<uint16_t> reference(c.d_out, c.d_out + tokens * hidden);
+    std::vector<float> slots(tokens * 4 * hidden);
+    DGPP_CUDA_OK(cudaMemcpy(slots.data(), layer.decode_slot_down(), slots.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost));
+    // Poison every slot so replay must publish even the last expert of a ragged group.
+    DGPP_CUDA_OK(cudaMemsetAsync(const_cast<float*>(layer.decode_slot_down()), 0xff,
+                                 slots.size() * sizeof(float), stream));
+    DGPP_CUDA_OK(cudaMemsetAsync(c.d_out, 0, tokens * hidden * sizeof(uint16_t), stream));
+    set_zero_group_scale(254);
+    DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    const std::vector<uint16_t> result(c.d_out, c.d_out + tokens * hidden);
+    std::vector<float> replay(slots.size());
+    DGPP_CUDA_OK(cudaMemcpy(replay.data(), layer.decode_slot_down(), replay.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost));
+    for (int slot = 0; slot < tokens * 4; ++slot) {
+      double error = 0, norm = 0;
+      for (int col = 0; col < hidden; ++col) {
+        const size_t at = size_t(slot) * hidden + col;
+        error += std::pow(double(replay[at]) - slots[at], 2);
+        norm += std::pow(double(slots[at]), 2);
+      }
+      require(norm > 0 && error < 4e-3 * 4e-3 * norm, "draft slot exceeds expert error budget");
+    }
+    require_within_expert_budget(result, reference, "DSpark routed and shared experts vs slot GEMV");
+  }
+  DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+  DGPP_CUDA_OK(cudaGraphDestroy(graph));
+  DGPP_CUDA_OK(cudaStreamDestroy(stream));
+  c.free_all();
+}
+
 DGPP_TEST(moe_sliced_ranks_fold_matches_unsliced_oracle_mxfp4) {
   struct Case {
     int E, H, I, K, M, world;
@@ -3278,6 +3370,416 @@ DGPP_TEST(moe_exl3_decode_slot_path_is_bitwise_host_path) {
   }
 }
 
+DGPP_TEST(moe_exl3_resident_order_matches_sort_and_filter) {
+  constexpr int K = 6, E = 384, capacity = 72 * (K + 1);
+  struct Buffers {
+    int32_t ids[72 * K];
+    uint8_t mask[E];
+    int32_t reference[capacity], candidate[capacity];
+    int32_t ref_runs[capacity + 32], candidate_runs[capacity + 32];
+  };
+  Buffers* raw = nullptr;
+  DGPP_CUDA_OK(cudaMallocManaged(&raw, sizeof(Buffers)));
+  auto free = [](Buffers* p) { cudaFree(p); };
+  std::unique_ptr<Buffers, decltype(free)> b(raw, free);
+  for (int rows : {4, 18, 24, 36, 37, 48, 72}) {
+    const int slots = rows * (K + 1);
+    for (int row = 0; row < rows; ++row) {
+      for (int i = 0; i < K; ++i) {
+        // Some always-hot experts, alternating near the row-tile boundary,
+        // and dispersed experts including high keys near the sentinel.
+        b->ids[row * K + i] = i < 2 ? i : i == 2 ? 2 + ((row / 17) % 2)
+                                                    : 4 + (row * 19 + i * 137) % (E - 4);
+      }
+    }
+    for (int expert = 0; expert < E; ++expert) b->mask[expert] = expert % 3 ? 0xff : 0;
+    const int entries = slots + dgpp::moe_run_groups_max(slots);
+    const auto compare = [&] {
+      require(std::equal(b->reference, b->reference + slots, b->candidate), "masked slot order differs");
+      require(std::equal(b->ref_runs, b->ref_runs + entries, b->candidate_runs), "run table differs");
+    };
+    dgpp::launch_moe_slot_order(b->ids, b->reference, slots, K, E, nullptr, false, b->ref_runs);
+    dgpp::launch_exl3_filter_order(b->reference, b->ids, b->mask, slots, K, E, true, nullptr);
+    require(dgpp::try_launch_exl3_resident_order(b->ids, b->mask, b->candidate, b->candidate_runs,
+                                                 slots, K, E, nullptr), "candidate failed to launch");
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    compare();
+
+    for (int expert = 0; expert < E; ++expert) b->mask[expert] = expert % 3 ? 0 : 0xff;
+    dgpp::launch_exl3_filter_order(b->reference, b->ids, b->mask, slots, K, E, false, nullptr);
+    dgpp::launch_exl3_filter_order(b->candidate, b->ids, b->mask, slots, K, E, false, nullptr);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    compare();
+  }
+}
+
+DGPP_TEST(moe_exl3_graph_resident_and_ready_waves) {
+  constexpr int M = 96, K = 6, E = 10, H = 128, slots = M * (K + 1);
+  constexpr unsigned all = (1u << E) - 1;
+  auto c = make_small_case(E, H, H, K, M, 0xE713, false, false, 0, 16, 0, 0, nullptr, -1, 4, 6);
+  c.alloc();
+  struct Buffers {
+    struct alignas(16) {
+      uint16_t gate[slots * H], up[slots * H], act[slots * H], down_in[slots * H];
+      float down[slots * H];
+    } result;
+    int32_t ids[M * K], order[slots], runs[2 * slots];
+    uint8_t included[E];
+    dgpp::MoeExpertView views[(E + 1) * 3];
+  };
+  Buffers* b = nullptr;
+  DGPP_CUDA_OK(cudaMallocManaged(&b, sizeof(*b)));
+  struct Mailbox { dgpp::ExpertDemand demand; uint32_t pending; };
+  Mailbox *host = nullptr, *mapped = nullptr;
+  DGPP_CUDA_OK(cudaHostAlloc(&host, sizeof(*host), cudaHostAllocMapped));
+  DGPP_CUDA_OK(cudaHostGetDevicePointer(&mapped, host, 0));
+  cudaStream_t stream;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+  // The 96-row runs split into groups of 64 and 32. The remaining experts
+  // have 17, 33, 29, 16 and 1 rows, including a singleton at packet entry 575.
+  for (int t = 0; t < M; ++t) {
+    for (int j = 0; j < K - 1; ++j) b->ids[t * K + j] = (j + t) % (K - 1);
+    const int tail_expert = 5 + (t >= 17) + (t >= 50) + (t >= 79) + (t >= 95);
+    b->ids[t * K + K - 1] = tail_expert;
+  }
+  auto bind_wave = [&](unsigned mask, bool shared) {
+    for (int e = 0; e <= E; ++e) {
+      const bool keep = e == E ? shared : (mask & (1u << e)) != 0;
+      if (e < E) b->included[e] = keep ? 0xff : 0;
+      for (int m = 3 * e; m < 3 * e + 3; ++m) {
+        auto view = dgpp::MoeExpertView::of(c.expert_mats_exl3[m]);
+        if (!keep) {  // Keep the shape live so a stray weight access faults.
+          view.payload = nullptr;
+          view.exl3_suh = view.exl3_svh = nullptr;
+        }
+        b->views[m] = view;
+      }
+    }
+  };
+  auto sort = [&] { dgpp::launch_moe_slot_order(b->ids, b->order, slots, K, E, stream, false, b->runs); };
+  auto& r = b->result;
+  using Rotation = dgpp::Exl3DownRotation;
+  auto project = [&](const int32_t* order, const int32_t* run_table, int count, Rotation mode = Rotation::Separate) {
+    const bool fused = mode != Rotation::Separate;
+    dgpp::launch_exl3_moe_rotate_slots(c.d_hidden, H, b->ids, order, b->views, count, K, H, E * 3, H,
+                                       0, r.gate, r.up, H, stream);
+    dgpp::launch_exl3_moe_slot_gate_up_swiglu(r.gate, r.up, H, b->ids, order, run_table, b->views, H, H,
+                                              4, 6, fused ? r.down_in : r.act, H, count, K,
+                                              c.cfg.swiglu_limit, E * 3, H, stream, mode);
+    if (!fused)
+      dgpp::launch_exl3_moe_rotate_slots(r.act, H, b->ids, order, b->views, count, K, H, E * 3, H,
+                                         2, r.down_in, nullptr, H, stream);
+    dgpp::launch_exl3_moe_slot_down(r.down_in, H, b->ids, order, run_table, b->views, H, 4, 6,
+                                    r.down, H, count, K, E * 3, H, stream);
+  };
+  bind_wave(all, true);
+  std::memset(&r, 0xff, sizeof(r));
+  sort();
+  project(b->order, b->runs, slots);
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+  const std::vector<float> expected(r.down, r.down + slots * H);
+  require(std::all_of(expected.begin(), expected.end(), [](float v) { return std::isfinite(v); }),
+          "unfiltered EXL3 fills every logical down row");
+  const std::vector<int32_t> order(b->order, b->order + slots);
+  const std::vector<int32_t> runs(b->runs, b->runs + slots + dgpp::moe_run_groups_max(slots));
+
+  // Compare the candidate against independent one-row projections.
+  if (const char* trim = std::getenv("DGPP_EXL3_DECODE_TRIM_ROW_TILES"); trim && std::strcmp(trim, "1") == 0) {
+    std::memset(&r, 0xff, sizeof(r));
+    project(b->order, nullptr, slots);
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    require(std::memcmp(r.down, expected.data(), sizeof(r.down)) == 0,
+            "trimmed long runs match independent one-row projections bitwise");
+  }
+
+  const char* fused_setting = std::getenv("DGPP_EXL3_FUSED_DOWN_ROTATION");
+  auto rotation = Rotation::Separate;
+  if (fused_setting && std::strcmp(fused_setting, "2") == 0) rotation = Rotation::FusedParallel;
+  else if (fused_setting && std::strcmp(fused_setting, "1") == 0) rotation = Rotation::Fused;
+  if (rotation != Rotation::Separate) {
+    std::memset(&r, 0xff, sizeof(r));
+    project(b->order, b->runs, slots, rotation);
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    require(std::memcmp(r.down, expected.data(), sizeof(r.down)) == 0,
+            "fused down input rotation matches the separate chain bitwise");
+  }
+  // Compare the selected long-run form against the independent per-slot
+  // path. A repeated expert forces a >32-row run even in a 17-row batch.
+  const auto original_ids = std::vector<int32_t>(b->ids, b->ids + M * K);
+  for (const int rows : {16, 17, 24, 32, 33}) {
+    const int count = rows * (K + 1);
+    if (rows > 16) for (int row = 0; row < rows; ++row) b->ids[row * K + 1] = b->ids[row * K];
+    dgpp::launch_moe_slot_order(b->ids, b->order, count, K, E, stream, false, b->runs);
+    std::memset(&r, 0xff, sizeof(r));
+    project(b->order, nullptr, count);
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    const std::vector<float> reference(r.down, r.down + count * H);
+    require(std::all_of(reference.begin(), reference.end(), [](float v) { return std::isfinite(v); }),
+            "per-slot oracle writes every output");
+    std::memset(&r, 0xff, sizeof(r));
+    project(b->order, b->runs, count);
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    require(std::memcmp(r.down, reference.data(), count * H * sizeof(float)) == 0,
+            "medium expert groups preserve all logical slots bitwise");
+  }
+  std::copy(original_ids.begin(), original_ids.end(), b->ids);
+  sort();
+
+  auto capture_wave = [&](bool resident) {
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    if (resident) {
+      dgpp::launch_exl3_route_packet(b->ids, b->included, &mapped->demand, M, stream);
+      sort();
+    }
+    dgpp::launch_exl3_filter_order(b->order, b->ids, b->included, slots, K, E, resident, stream);
+    project(b->order, b->runs, slots, rotation);
+    DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+    DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+    DGPP_CUDA_OK(cudaGraphDestroy(graph));
+    return exec;
+  };
+  const cudaGraphExec_t resident_wave = capture_wave(true);
+  const cudaGraphExec_t ready_wave = capture_wave(false);
+  const auto untouched = [](const void* row, size_t bytes) {
+    const auto* p = static_cast<const uint8_t*>(row);
+    return std::all_of(p, p + bytes, [](uint8_t v) { return v == 0xff; });
+  };
+  struct Replay { unsigned mask; bool pending; int compact_ready = 0; };
+  for (Replay replay : {Replay{all ^ (1u << (E - 1)), false}, Replay{(1u << 0) | (1u << 6), true},
+                        Replay{0, true}, Replay{all, true}, Replay{all ^ (1u << (E - 1)), false, 1},
+                        Replay{all ^ (3u << (E - 2)), false, 2}}) {
+    const bool miss = replay.mask != all;
+    *host = {};
+    std::fill_n(host->demand.ids, M * K, -1);
+    host->demand.serviced = miss ? 0 : 1;
+    host->demand.resident_done = 1;
+    host->demand.layer_plus_one = 7;
+    host->demand.pending_layer = replay.pending ? &mapped->pending : nullptr;
+    bind_wave(replay.mask, true);
+    std::memset(&r, 0xff, sizeof(r));
+    DGPP_CUDA_OK(cudaGraphLaunch(resident_wave, stream));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    require(std::equal(b->ids, b->ids + M * K, host->demand.ids), "EXL3 publishes original router order");
+    require(host->demand.serviced == unsigned(miss) && host->demand.resident_done == unsigned(!miss) &&
+                host->demand.request == unsigned(miss && !replay.pending) &&
+                host->pending == (miss && replay.pending ? 7u : 0u), "EXL3 miss notification on replay");
+    require(std::equal(runs.begin(), runs.end(), b->runs), "EXL3 filtering preserves run lengths and group list");
+    for (int p = 0; p < slots; ++p) {
+      const int s = order[p], t = s / (K + 1), j = s % (K + 1);
+      const bool keep = j == K || b->included[b->ids[t * K + j]] != 0;
+      require(b->order[p] == (keep ? s : ~s), "EXL3 filtering preserves every sorted position");
+      if (keep) {
+        require(std::memcmp(r.down + s * H, expected.data() + s * H, H * sizeof(float)) == 0,
+                "resident slot matches the unfiltered projection bitwise");
+      } else {
+        for (const auto* v : {r.gate, r.up, r.act, r.down_in})
+          require(untouched(v + p * H, H * sizeof(*v)), "excluded intermediate row was written");
+        require(untouched(r.down + s * H, H * sizeof(float)), "excluded logical down row was written");
+      }
+    }
+    if (miss) {
+      bind_wave(all ^ replay.mask, false);
+      if (replay.compact_ready == 1) {
+        // Last routed slot of the last row. All other down rows have already
+        // been computed by the resident wave and must remain bitwise intact.
+        b->order[0] = slots - 2;
+        project(b->order, nullptr, 1);
+      } else if (replay.compact_ready == 2) {
+        // One short run and one singleton, packed in completion order.
+        // Down still writes both experts' original logical output slots.
+        const int ready[] = {E - 1, E - 2};
+        const int count = dgpp::expert::pack_exl3_ready_routes(
+            b->ids, K, ready, dgpp::kMoeRunTileRows, b->order, b->runs);
+        require(count == 17, "packed ready wave keeps every assignment");
+        project(b->order, b->runs, count);
+      } else {
+        DGPP_CUDA_OK(cudaGraphLaunch(ready_wave, stream));
+      }
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      require(std::memcmp(r.down, expected.data(), sizeof(r.down)) == 0,
+              "the two EXL3 waves fill all logical slots bitwise");
+    }
+  }
+  DGPP_CUDA_OK(cudaGraphExecDestroy(ready_wave));
+  DGPP_CUDA_OK(cudaGraphExecDestroy(resident_wave));
+  DGPP_CUDA_OK(cudaStreamDestroy(stream));
+  DGPP_CUDA_OK(cudaFreeHost(host));
+  DGPP_CUDA_OK(cudaFree(b));
+  c.free_all();
+}
+
+// Force alternating experts into one resident slot. A wrong binding of either
+// the tiles or the logical expert's rotation vectors changes the BF16 output.
+DGPP_TEST(moe_exl3_request_residency_eviction_preserves_outputs) {
+  constexpr int E = 4, H = 256, M = 3;
+  auto c = make_small_case(E, H, 128, 1, M, 0xCA7E, false, false, 0, 16, 0, 0,
+                           nullptr, -1, 4, 6);
+  c.alloc();
+  const auto select = [&](int e) {
+    std::fill(c.d_bias, c.d_bias + E, -10.0f);
+    c.d_bias[e] = 10.0f;
+  };
+  std::vector<std::vector<uint16_t>> expected;
+  {
+    GlmMoeLayer baseline(c.dev_w, c.cfg, M, M);
+    for (int e = 0; e < E; ++e) {
+      select(e);
+      baseline.enqueue_decode(c.d_hidden, c.d_out, M, nullptr, nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      expected.emplace_back(c.d_out, c.d_out + M * H);
+    }
+  }
+
+  const std::vector<uint8_t> cold{0, 1, 1, 1};
+  dgpp::expert::Exl3RequestResidency cache(cold, std::chrono::seconds(300));
+  std::vector<const uint8_t*> files;
+  std::vector<size_t> offsets(E * 3, SIZE_MAX);
+  size_t bytes = 0;
+  for (int i = 0; i < E * 3; ++i) {
+    files.push_back(c.host_w.exl3[i].tiles.data());
+    if (cold[i / 3]) {
+      offsets[i] = bytes;
+      bytes += c.expert_mats_exl3[i].tiles_bytes();
+    }
+  }
+  uint8_t *host = nullptr, *device = nullptr;
+  DGPP_CUDA_OK(cudaHostAlloc(&host, bytes, cudaHostAllocMapped));
+  DGPP_CUDA_OK(cudaHostGetDevicePointer(&device, host, 0));
+  c.dev_w.exl3_stage_host = host;
+  c.dev_w.exl3_stage_device = device;
+  c.dev_w.exl3_stage_offsets = offsets.data();
+  const bool paged_decode = dgpp::expert::paged_exl3_decode();
+  const bool direct_prefill = dgpp::expert::direct_exl3_prefill();
+  const bool read_extents = paged_decode || direct_prefill;
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> image(read_extents ? std::tmpfile() : nullptr, &std::fclose);
+  std::vector<dgpp::expert::Exl3Extent> extents;
+  if (read_extents) {
+    require(image != nullptr, "EXL3 fallback test image");
+    size_t offset = 0;
+    for (int i = 0; i < E * 3; ++i) {
+      const auto& tiles = c.host_w.exl3[i].tiles;
+      extents.push_back({::fileno(image.get()), offset});
+      require(std::fwrite(tiles.data(), 1, tiles.size(), image.get()) == tiles.size(), "write EXL3 extent");
+      offset += tiles.size();
+    }
+    require(std::fflush(image.get()) == 0, "flush EXL3 extents");
+    c.dev_w.exl3_extents = extents.data();
+  }
+  uint8_t* device_mask = nullptr;
+  if (direct_prefill) DGPP_CUDA_OK(cudaMalloc(&device_mask, E));
+  {
+    GlmMoeLayer candidate(c.dev_w, c.cfg, M, M, direct_prefill ? 1 : 0);
+    bool publish = direct_prefill;
+    if (direct_prefill) candidate.set_exl3_prefill_table_slot(0);
+    auto run = [&](int e, std::vector<uint64_t> requests, bool prefill) {
+      select(e);
+      std::span<const uint8_t* const> sources = files;
+      if (paged_decode && !prefill) sources = {};  // eager decode must use only the prepared extents
+      candidate.bind_exl3_residency(&cache, sources, requests);
+      if (prefill && publish) {
+        candidate.publish_exl3_layer(0, device_mask, nullptr);
+        publish = false;
+      }
+      if (prefill) candidate.enqueue_prefill(c.d_hidden, c.d_out, M, nullptr, nullptr);
+      else candidate.enqueue_decode(c.d_hidden, c.d_out, M, nullptr, nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      require(std::equal(expected[e].begin(), expected[e].end(), c.d_out),
+              "EXL3 adaptive execution must preserve the resident reference output");
+    };
+    run(0, {1, 1, 1}, false);
+    run(1, {2, 2, 2}, true);
+    require(cache.resident(0), "one prefill counts once");
+    run(1, {3, 3, 3}, false);
+    require(cache.resident(1), "admit into the old expert's device storage");
+    if (paged_decode) {
+      run(0, {0, 0, 0}, false);
+      require(cache.resident(1), "read the evicted expert into its new scratch slot without promoting padding");
+    }
+    run(1, {3, 3, 3}, true);
+    if (direct_prefill) run(1, {3, 3, 3}, true);
+    run(0, {1, 4, 5}, true);
+    require(cache.resident(0), "reload the evicted seed expert from its backing file");
+    if (direct_prefill) run(0, {1, 4, 5}, true);
+    run(1, {2, 3, 3}, false);
+  }
+  if (device_mask) DGPP_CUDA_OK(cudaFree(device_mask));
+  DGPP_CUDA_OK(cudaFreeHost(host));
+  c.free_all();
+}
+
+// Exercise host-page-table reads after the same logical address is evicted
+// and refilled from its immutable extent. Both layers can claim the entire pool.
+static void check_exl3_global_reloads(bool protect_decode) {
+  int device, pageable, host_tables;
+  DGPP_CUDA_OK(cudaGetDevice(&device));
+  DGPP_CUDA_OK(cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, device));
+  DGPP_CUDA_OK(cudaDeviceGetAttribute(&host_tables, cudaDevAttrPageableMemoryAccessUsesHostPageTables, device));
+  if (!pageable || !host_tables) dgpp::test::skip("requires GPU access through host page tables");
+  constexpr int E = 4, H = 256, M = 3;
+  auto c = make_small_case(E, H, 128, 1, M, 0x6417, false, false, 0, 16, 0, 0, nullptr, -1, 4, 6);
+  c.alloc();
+  const size_t bytes = 3 * c.expert_mats_exl3[0].tiles_bytes();
+  const size_t page = sysconf(_SC_PAGESIZE);
+  const size_t stride = bytes + (page - bytes % page) % page;
+  std::vector<uint8_t> seed{0,1,1,1,1,1,1,1};
+  if (protect_decode) seed[1] = 0;
+  dgpp::expert::Exl3GlobalArena arena(seed, {bytes, bytes}, E, page, stride * E, nullptr, protect_decode);
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> image(std::tmpfile(), &std::fclose);
+  require(image != nullptr, "global LRU test image");
+  std::vector<size_t> offsets;
+  std::vector<dgpp::expert::Exl3Extent> extents;
+  for (int e = 0; e < E; ++e) {
+    size_t at = e * stride;
+    for (int p = 0; p < 3; ++p) {
+      const auto& tiles = c.host_w.exl3[3 * e + p].tiles;
+      offsets.push_back(at);
+      extents.push_back({fileno(image.get()), uint64_t(std::ftell(image.get()))});
+      require(std::fwrite(tiles.data(), 1, tiles.size(), image.get()) == tiles.size(), "write global fixture");
+      at += tiles.size();
+    }
+  }
+  require(std::fflush(image.get()) == 0, "flush global fixture");
+  auto binding = [&](int layer) {
+    auto w = c.dev_w;
+    w.exl3_stage_offsets = offsets.data();
+    w.exl3_extents = extents.data();
+    w.exl3_global = &arena;
+    w.exl3_global_layer = layer;
+    w.exl3_stage_device = w.exl3_stage_host = arena.layer_base(layer);
+    return w;
+  };
+  {
+    dgpp::expert::Exl3PrefillReader reader;
+    for (int l = 0; l < 2; ++l) GlmMoeLayer::seed_global_exl3(binding(l), E, reader);
+    GlmMoeLayer reference(c.dev_w, c.cfg, M, M);
+    GlmMoeLayer candidate(binding(0), c.cfg, M, M, 2);
+    const std::vector<uint64_t> owners(M, 1);
+    for (const auto [layer, expert] : {std::pair{0,0}, {0,0}, {1,2}, {1,2}, {0,0}, {0,3}, {1,2}}) {
+      std::fill(c.d_bias, c.d_bias + E, -10.0f);
+      c.d_bias[expert] = 10.0f;
+      reference.enqueue_decode(c.d_hidden, c.d_out, M, nullptr, nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      const std::vector<uint16_t> expected(c.d_out, c.d_out + M * H);
+      candidate.rebind(binding(layer));
+      candidate.bind_exl3_residency(nullptr, {}, owners);
+      candidate.set_exl3_prefill_table_slot(layer);
+      if (layer) candidate.enqueue_prefill(c.d_hidden, c.d_out, M, nullptr, nullptr);
+      else candidate.enqueue_decode(c.d_hidden, c.d_out, M, nullptr, nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      require(std::equal(expected.begin(), expected.end(), c.d_out), "global cache changed an expert output");
+      require(arena.policy.resident(layer, expert), "selected expert is resident after its read");
+    }
+    if (protect_decode) require(arena.policy.decode_protected_bytes() == bytes, "protect the reused decode expert");
+  }
+  c.free_all();
+}
+
+DGPP_TEST(moe_exl3_global_lru_reloads_bitwise_across_layers) { check_exl3_global_reloads(false); }
+DGPP_TEST(moe_exl3_global_lru_decode75_reloads_bitwise_across_layers) { check_exl3_global_reloads(true); }
+
 DGPP_TEST(moe_exl3_sliced_ranks_fold_matches_unsliced_oracle) {
   struct Case { int E, H, I, K, M, world, rb, sb; };
   const Case cases[] = {{8, 512, 640, 2, 3, 4, 4, 6},   // 2/1/1/1 blocks: the uneven split
@@ -3782,6 +4284,64 @@ DGPP_TEST(moe_b12x_graph_route_packet_matches_host_order) {
   DGPP_CUDA_OK(cudaFree(table));
 }
 DGPP_TEST(moe_b12x_paging_uses_identical_miss_and_native_arithmetic) { check_b12x_paging(16); }
+DGPP_TEST(moe_paged_graph_signals_demands_and_completion_to_bounded_cpu_wait) {
+  constexpr int slots = dgpp::Sm12xMoe::kCapacity * 6;
+  uint64_t* table;
+  int32_t *ids, *packet;
+  uint32_t *signal, *gpu_signal;
+  dgpp::ExpertDemand *demand, *gpu_demand;
+  DGPP_CUDA_OK(cudaMallocManaged(&table, 384 * 6 * sizeof(*table)));
+  DGPP_CUDA_OK(cudaMallocManaged(&ids, slots * sizeof(*ids)));
+  DGPP_CUDA_OK(cudaMalloc(&packet, (slots * 9 + 1) * sizeof(*packet)));
+  DGPP_CUDA_OK(cudaHostAlloc(&demand, sizeof(*demand), cudaHostAllocMapped));
+  DGPP_CUDA_OK(cudaHostAlloc(&signal, sizeof(*signal), cudaHostAllocMapped));
+  DGPP_CUDA_OK(cudaHostGetDevicePointer(&gpu_demand, demand, 0));
+  DGPP_CUDA_OK(cudaHostGetDevicePointer(&gpu_signal, signal, 0));
+  *demand = {};
+  demand->pending_layer = gpu_signal;
+  demand->layer_plus_one = 1;
+  std::fill_n(table, 384 * 6, uint64_t{1});
+  for (int i = 0; i < 24; ++i) ids[i] = i % 6;
+  cudaStream_t stream;
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  dgpp::launch_expert_route_packet(packet, table, ids, gpu_demand, 4, stream);
+  dgpp::launch_expert_hit_progress(gpu_signal, 2, stream);
+  DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+  DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  for (bool miss : {false, true, true, false}) {
+    table[0] = miss ? 0 : 1;
+    *signal = demand->request = 0;
+    DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+    int services = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (__atomic_load_n(signal, __ATOMIC_ACQUIRE) != 2 && std::chrono::steady_clock::now() < deadline) {
+      if (__atomic_load_n(signal, __ATOMIC_ACQUIRE) == 1) {
+        ++services;
+        __atomic_store_n(signal, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&demand->request, 2u, __ATOMIC_RELEASE);
+      } else if (dgpp::arm_timed_event_wait_available()) {
+        dgpp::arm_wait_while_equal(signal, 0, 64);
+      } else {
+        std::this_thread::yield();
+      }
+    }
+    const bool completed = __atomic_load_n(signal, __ATOMIC_ACQUIRE) == 2;
+    __atomic_store_n(&demand->request, 2u, __ATOMIC_RELEASE);
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    require(completed && services == static_cast<int>(miss), "each graph publishes exactly its miss and completion");
+  }
+  DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+  DGPP_CUDA_OK(cudaGraphDestroy(graph));
+  DGPP_CUDA_OK(cudaStreamDestroy(stream));
+  DGPP_CUDA_OK(cudaFreeHost(signal));
+  DGPP_CUDA_OK(cudaFreeHost(demand));
+  DGPP_CUDA_OK(cudaFree(packet));
+  DGPP_CUDA_OK(cudaFree(ids));
+  DGPP_CUDA_OK(cudaFree(table));
+}
 #ifdef DGPP_TEST_B12X_MX_NIBBLES
 DGPP_TEST(moe_b12x_projection_preserves_masked_slots) {
   using dgpp::expert::ExpertProjection;

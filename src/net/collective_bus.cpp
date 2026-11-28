@@ -260,16 +260,12 @@ struct CollectiveBus::Impl {
   std::atomic<bool> coll_poisoned{false};  // engine or waiter failure closes submissions
   // A world of one (2026-09-10, the single-Spark serve): no lanes, no
   // rendezvous, no engine thread — every collective is the identity (a
-  // copy when src and dst differ), every graph hook succeeds, the staging
-  // handout is one pinned slot. The engines above run unchanged.
+  // copy when src and dst differ). Graph sessions use the same variant ids
+  // and coll_mu, with no generation cells. The staging handout is one slot.
   bool world1 = false;
-  std::mutex w1_mu;
   uint64_t w1_next_id = 1;
   std::unordered_set<uint64_t> w1_pending;
   void* w1_stage = nullptr;
-  bool w1_stage_held = false;
-  bool w1_recording = false;
-  int w1_armed = 0;
   cudaStream_t collective_stream = nullptr;
   BusAllReduceCtl* ar_ctl = nullptr;
   BusBulkScratch* bulk_scratch = nullptr;  // the bulk grid's shared records
@@ -458,8 +454,8 @@ struct CollectiveBus::Impl {
     int recording_variant = -1;
     // The engine reads this in fail_lane (a lane failure poisons the
     // era) with no other synchronization — atomic, relaxed.
-    std::atomic<bool> recorded{false};  // at least one graph exists
-    struct GenMeta {        // per node; write-once before the era publishes
+    std::atomic<bool> recorded{false};  // the graph era has opened
+    struct GenMeta {        // per node, immutable while the variant can replay
       uint32_t elems;       // the post length (bytes = elems*2)
     };
     struct Variant {
@@ -610,10 +606,10 @@ struct CollectiveBus::Impl {
     std::shared_ptr<BusRequest> carrier;  // the posts' slot-credit carrier
     GraphState::Timeline tl;          // the pass's generations (settle logs it)
   } strm;
-  // Engine-side: stream generations issued and not yet walked.
+  // The forward and engine threads both check for issued, unwalked work.
+  // Only the engine may read strm.active while the walk is running.
   bool stream_outstanding() const {
-    return strm.active ||
-           strm.issued.load(std::memory_order_acquire) > strm.walked.load(std::memory_order_relaxed);
+    return strm.issued.load(std::memory_order_acquire) > strm.walked.load(std::memory_order_acquire);
   }
   // Per-generation cells, one configured slab per variant, pinned for
   // the bus's lifetime (baked into each recorded graph's kernel launches).
@@ -3715,12 +3711,12 @@ BusSendResult CollectiveBus::wait(uint64_t send_id, int timeout_ms) {
 void* CollectiveBus::stage_next(std::string* error) {
   if (impl_->world1) {
     Impl& w = *impl_;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
+    std::lock_guard<std::mutex> lock(w.coll_mu);
     if (w.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return nullptr; }
-    if (w.w1_stage_held) { *error = "one pre-stage handout at a time (consume it with allreduce_staged())"; return nullptr; }
-    if (w.w1_recording || w.w1_armed > 0) { *error = "stage_next() is closed while a graph records or a window is armed"; return nullptr; }
-    w.w1_stage_held = true;
-    return w.w1_stage;
+    if (w.stage_held_ptr) { *error = "one pre-stage handout at a time (consume it with allreduce_staged())"; return nullptr; }
+    if (w.graph.recording || w.graph.live_windows > 0) { *error = "stage_next() is closed while a graph records or a window is armed"; return nullptr; }
+    w.stage_held_ptr = w.w1_stage;
+    return w.stage_held_ptr;
   }
   Impl& impl = *impl_;
   if (impl.stopping.load(std::memory_order_relaxed)) {
@@ -3770,14 +3766,14 @@ uint64_t CollectiveBus::allreduce_staged(size_t bf16_elems,
                                           std::string* error) {
   if (impl_->world1) {
     Impl& w = *impl_;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
+    std::lock_guard<std::mutex> lock(w.coll_mu);
     if (w.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
-    if (!w.w1_stage_held) { *error = "allreduce_staged() without a handout"; return 0; }
+    if (!w.stage_held_ptr) { *error = "allreduce_staged() without a handout"; return 0; }
     if (bf16_elems == 0 || bf16_elems * 2 > options_.lat_slot_bytes) {
       *error = "allreduce element count must be positive and fit a latency slot";
       return 0;
     }
-    w.w1_stage_held = false;
+    w.stage_held_ptr = nullptr;
     const uint64_t id = w.w1_next_id++;
     w.w1_pending.insert(id);
     return id;
@@ -3858,10 +3854,10 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
                                   size_t bf16_elems, std::string* error) {
   if (impl_->world1) {
     Impl& w = *impl_;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
+    std::lock_guard<std::mutex> lock(w.coll_mu);
     if (w.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
     if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return 0; }
-    if (w.w1_stage_held) { *error = "a pre-stage handout is held"; return 0; }
+    if (w.stage_held_ptr) { *error = "a pre-stage handout is held"; return 0; }
     if (device_dst != device_src &&
         cudaMemcpy(device_dst, device_src, bf16_elems * 2, cudaMemcpyDeviceToDevice) != cudaSuccess) {
       *error = "a world of one: the identity copy failed";
@@ -3950,10 +3946,10 @@ uint64_t CollectiveBus::allreduce_bulk(const void* device_src, void* device_dst,
   }
   if (impl_->world1) {
     Impl& w = *impl_;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
+    std::lock_guard<std::mutex> lock(w.coll_mu);
     if (w.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
     if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return 0; }
-    if (w.w1_stage_held) { *error = "a pre-stage handout is held"; return 0; }
+    if (w.stage_held_ptr) { *error = "a pre-stage handout is held"; return 0; }
     if (device_dst != device_src &&
         cudaMemcpy(device_dst, device_src, bf16_elems * 2, cudaMemcpyDeviceToDevice) != cudaSuccess) {
       *error = "a world of one: the identity copy failed";
@@ -4054,10 +4050,10 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
                                          std::string* error) {
   if (impl_->world1) {
     Impl& w = *impl_;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
+    std::lock_guard<std::mutex> lock(w.coll_mu);
     if (w.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
     if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return 0; }
-    if (w.w1_stage_held) { *error = "a pre-stage handout is held"; return 0; }
+    if (w.stage_held_ptr) { *error = "a pre-stage handout is held"; return 0; }
     if (device_dst != device_src &&
         cudaMemcpyAsync(device_dst, device_src, bf16_elems * 2, cudaMemcpyDeviceToDevice, stream) !=
             cudaSuccess) {
@@ -4243,7 +4239,7 @@ BusAllReduceResult CollectiveBus::wait_allreduce(uint64_t id,
   if (impl_->world1) {
     Impl& w = *impl_;
     BusAllReduceResult r;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
+    std::lock_guard<std::mutex> lock(w.coll_mu);
     if (w.w1_pending.erase(id) == 0) { r.error = "unknown or already-waited collective id"; return r; }
     r.ok = true;
     return r;
@@ -4301,16 +4297,6 @@ int64_t CollectiveBus::globaltimer_offset_ns() const {
 }
 
 bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
-  if (impl_->world1) {
-    Impl& w = *impl_;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
-    (void)variant;
-    if (w.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return false; }
-    if (w.w1_stage_held) { *error = "graph_replay_arm: a staging handout is held"; return false; }
-    if (w.w1_recording) { *error = "graph_replay_arm: a session is recording"; return false; }
-    ++w.w1_armed;
-    return true;
-  }
   Impl& impl = *impl_;
   if (impl.stopping.load(std::memory_order_relaxed)) {
     *error = "bus is stopped";
@@ -4340,6 +4326,16 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
                " is not recorded";
       return false;
     }
+    if (impl.stage_held_ptr != nullptr) {
+      // The handout's row is reserved for the next eager collective.
+      *error = "a pre-stage handout is held; consume it before arming a "
+               "replay window";
+      return false;
+    }
+    if (impl.world1) {
+      ++impl.graph.live_windows;  // identity replays have no cells in flight
+      return true;
+    }
     if (impl.graph.live_windows >= kBusMaxLiveWindows) {
       *error = std::to_string(kBusMaxLiveWindows) +
                " graph replay windows are already armed";
@@ -4353,14 +4349,6 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
     const int gens = shape.gens;
     const uint64_t armed_gt = static_cast<uint64_t>(
         static_cast<int64_t>(monotonic_ns()) + impl.gt_offset_ns);
-    if (impl.stage_held_ptr != nullptr) {
-      // The handout's row was picked for "the next collective" — a window
-      // would claim that number range and rewrite the row out from
-      // under it (record_begin rejects the same class of collision).
-      *error = "a pre-stage handout is held; consume it before arming a "
-               "replay window";
-      return false;
-    }
 
     // Wait for the engine to walk the window kBusMaxLiveWindows back (its
     // reserved last generation plus one): this arm reuses its ring entry,
@@ -4373,8 +4361,8 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
       const uint64_t back = prev + 1 - kBusMaxLiveWindows;  // window number
       const Impl::GraphState::Window& w =
           impl.graph.windows[(back - 1) % kBusWindowRing];
-      if (w.variant < 0 || w.variant >= kBusMaxGraphVariants ||
-          !impl.graph.variants[w.variant].recorded) {
+      // A finished window keeps its own range even if its variant is retired.
+      if (w.variant < 0 || w.variant >= kBusMaxGraphVariants || w.gens == 0) {
         *error = "an armed graph window has an invalid variant";
         return false;
       }
@@ -4467,10 +4455,10 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
 bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
   if (impl_->world1) {
     Impl& w = *impl_;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
+    std::lock_guard<std::mutex> lock(w.coll_mu);
     (void)timeout_ms;
-    if (w.w1_armed == 0) { *error = "graph_replay_finish: no armed window"; return false; }
-    --w.w1_armed;
+    if (w.graph.live_windows == 0) { *error = "graph_replay_finish: no armed window"; return false; }
+    --w.graph.live_windows;
     return true;
   }
   Impl& impl = *impl_;
@@ -4541,18 +4529,7 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
   return true;
 }
 
-bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
-  if (impl_->world1) {
-    Impl& w = *impl_;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
-    (void)variant;
-    if (w.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return false; }
-    if (w.w1_stage_held) { *error = "graph_record_begin: a staging handout is held"; return false; }
-    if (w.w1_recording) { *error = "graph_record_begin: a session is already recording"; return false; }
-    if (w.w1_armed > 0) { *error = "graph_record_begin: a replay window is armed"; return false; }
-    w.w1_recording = true;
-    return true;
-  }
+bool CollectiveBus::graph_record_begin(std::string* error, int variant, bool replace) {
   Impl& impl = *impl_;
   if (impl.stopping.load(std::memory_order_relaxed)) {
     *error = "bus is stopped";
@@ -4563,32 +4540,17 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
              "harness consumers would race the collective kernels)";
     return false;
   }
-  if (impl.coll_poisoned || impl.graph.failed.load(std::memory_order_relaxed)) {
-    *error = "an earlier collective failed; this bus must be restarted";
-    return false;
-  }
   if (variant < 0 || variant >= kBusMaxGraphVariants) {
     *error = "graph variant outside [0, " +
              std::to_string(kBusMaxGraphVariants) + ")";
     return false;
   }
-  // The kernel deadline, computed before anything records (every launch
-  // bakes it) and outside any capture — attribute queries during capture
-  // are best avoided.
-  if (impl.graph.deadline_cycles == 0) {
-    int clock_khz = 0;
-    if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, 0) !=
-            cudaSuccess ||
-        clock_khz <= 0) {
-      *error = "could not read device clock rate for the graph deadline";
-      return false;
-    }
-    impl.graph.deadline_cycles = static_cast<uint64_t>(
-        static_cast<double>(clock_khz) * 1000.0 *
-        options_.consumer_deadline_s);
-  }
   {
     std::lock_guard<std::mutex> lock(impl.coll_mu);
+    if (impl.coll_poisoned || impl.graph.failed.load(std::memory_order_relaxed)) {
+      *error = "an earlier collective failed; this bus must be restarted";
+      return false;
+    }
     if (impl.graph.recording) {
       *error = "a graph recording session is already open";
       return false;
@@ -4597,9 +4559,10 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
       *error = "cannot record a graph variant while a replay is armed";
       return false;
     }
-    if (impl.graph.variants[variant].recorded) {
+    Impl::GraphState::Variant& shape = impl.graph.variants[variant];
+    if (shape.recorded != replace) {
       *error = "graph variant " + std::to_string(variant) +
-               " is already recorded";
+               (shape.recorded ? " is already recorded" : " is not recorded");
       return false;
     }
     if (impl.stage_held_ptr != nullptr) {
@@ -4612,13 +4575,25 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
       return false;
     }
     if (impl.coll_active.load(std::memory_order_relaxed) ||
-        !impl.coll_q.empty()) {
+        !impl.coll_q.empty() || (replace && !impl.w1_pending.empty())) {
       *error = "no graph session while an eager collective is in flight (v1)";
       return false;
     }
+    // Every captured kernel bakes the deadline. Query it once, before capture.
+    if (!impl.world1 && impl.graph.deadline_cycles == 0) {
+      int clock_khz = 0;
+      if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, 0) != cudaSuccess || clock_khz <= 0) {
+        *error = "could not read device clock rate for the graph deadline";
+        return false;
+      }
+      impl.graph.deadline_cycles = static_cast<uint64_t>(
+          static_cast<double>(clock_khz) * 1000.0 * options_.consumer_deadline_s);
+    }
     impl.graph.recording = true;
     impl.graph.recording_variant = variant;
-    Impl::GraphState::Variant& shape = impl.graph.variants[variant];
+    // Reuse the pinned slab. Arm resets each cell and release-publishes its
+    // new generation before the replacement exec can run.
+    shape.recorded = false;
     shape.gens = 0;
     shape.meta.clear();
     // Close the harness send path for the era: the recorded kernels claim
@@ -4635,8 +4610,8 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                                      bool release_dependents) {
   if (impl_->world1) {
     Impl& w = *impl_;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
-    if (!w.w1_recording) { *error = "allreduce_record outside a recording session"; return false; }
+    std::lock_guard<std::mutex> lock(w.coll_mu);
+    if (!w.graph.recording) { *error = "allreduce_record outside a recording session"; return false; }
     if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return false; }
     // In place there is nothing to record; a copy would be a memcpy node
     // (the kernels-only census rejects it — no reducer records one).
@@ -4715,13 +4690,6 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
 }
 
 bool CollectiveBus::graph_record_end(std::string* error) {
-  if (impl_->world1) {
-    Impl& w = *impl_;
-    std::lock_guard<std::mutex> lock(w.w1_mu);
-    if (!w.w1_recording) { *error = "graph_record_end without a session"; return false; }
-    w.w1_recording = false;
-    return true;
-  }
   Impl& impl = *impl_;
   std::lock_guard<std::mutex> lock(impl.coll_mu);
   if (!impl.graph.recording) {
@@ -4736,7 +4704,7 @@ bool CollectiveBus::graph_record_end(std::string* error) {
     return false;
   }
   Impl::GraphState::Variant& shape = impl.graph.variants[variant];
-  if (shape.gens == 0) {
+  if (shape.gens == 0 && !impl.world1) {
     impl.graph.recording = false;
     impl.graph.recording_variant = -1;
     if (!impl.graph.recorded.load(std::memory_order_relaxed))
@@ -4751,8 +4719,8 @@ bool CollectiveBus::graph_record_end(std::string* error) {
   // release. A failed end (empty session) reopens the bus above.
   shape.recorded = true;
   impl.graph.recorded.store(true, std::memory_order_relaxed);
-  DGPP_LOG_INFO("bus graph era: variant {} recorded with {} collective node(s)",
-                variant, shape.gens);
+  if (!impl.world1)
+    DGPP_LOG_INFO("bus graph era: variant {} recorded with {} collective node(s)", variant, shape.gens);
   return true;
 }
 

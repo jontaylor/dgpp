@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "common/cuda_check.hpp"
 #include "kernels/moe_fp4_pack.hpp"
@@ -17,6 +18,12 @@
 #include "dgpp_b12x_mxfp4_fp32.h"
 #ifdef DGPP_HAVE_B12X_MX_NIBBLES
 #include "dgpp_b12x_mxfp4_nibble_fp32.h"
+#ifdef DGPP_HAVE_B12X_PAIRED
+#include "dgpp_b12x_mxfp4_nibble_fp32_paired.h"
+#endif
+#ifdef DGPP_HAVE_B12X_DIRECT
+#include "dgpp_b12x_mxfp4_nibble_fp32_direct.h"
+#endif
 #ifdef DGPP_HAVE_B12X_PROJECTIONS
 #include "dgpp_b12x_mxfp4_nibble_fp32_projection.h"
 #endif
@@ -91,21 +98,30 @@ struct MxBackend {
   void load() { dgpp_b12x_mxfp4_fp32_Kernel_Module_Load(&module); }
 };
 #ifdef DGPP_HAVE_B12X_MX_NIBBLES
-struct MxNibbleBackend {
-  dgpp_b12x_mxfp4_nibble_fp32_Kernel_Module_t module{};
-  using Fc1 = dgpp_b12x_mxfp4_nibble_fp32_Tensor_fc1_bf16_flat_t;
-  using Act = dgpp_b12x_mxfp4_nibble_fp32_Tensor_activated_bf16_flat_t;
-  using Fc2 = dgpp_b12x_mxfp4_nibble_fp32_Tensor_fc2_bf16_flat_t;
-  using Routes = dgpp_b12x_mxfp4_nibble_fp32_Tensor_packed_route_indices_t;
-  using Experts = dgpp_b12x_mxfp4_nibble_fp32_Tensor_block_expert_ids_t;
-  using Count = dgpp_b12x_mxfp4_nibble_fp32_Tensor_packed_route_count_t;
-  using Amax = dgpp_b12x_mxfp4_nibble_fp32_Tensor_activation_amax_flat_t;
-  using Tmp1 = dgpp_b12x_mxfp4_nibble_fp32_Tensor_fc1_c_tmp_f32_flat_t;
-  using Tmp2 = dgpp_b12x_mxfp4_nibble_fp32_Tensor_fc2_c_tmp_f32_flat_t;
-  using Locks = dgpp_b12x_mxfp4_nibble_fp32_Tensor_locks_i32_flat_t;
-  static constexpr auto launch = cute_dsl_dgpp_b12x_mxfp4_nibble_fp32_wrapper;
-  void load() { dgpp_b12x_mxfp4_nibble_fp32_Kernel_Module_Load(&module); }
+#define DGPP_MX_BACKEND(Name, Symbol) \
+struct Name { \
+  Symbol##_Kernel_Module_t module{}; \
+  using Fc1 = Symbol##_Tensor_fc1_bf16_flat_t; \
+  using Act = Symbol##_Tensor_activated_bf16_flat_t; \
+  using Fc2 = Symbol##_Tensor_fc2_bf16_flat_t; \
+  using Routes = Symbol##_Tensor_packed_route_indices_t; \
+  using Experts = Symbol##_Tensor_block_expert_ids_t; \
+  using Count = Symbol##_Tensor_packed_route_count_t; \
+  using Amax = Symbol##_Tensor_activation_amax_flat_t; \
+  using Tmp1 = Symbol##_Tensor_fc1_c_tmp_f32_flat_t; \
+  using Tmp2 = Symbol##_Tensor_fc2_c_tmp_f32_flat_t; \
+  using Locks = Symbol##_Tensor_locks_i32_flat_t; \
+  static constexpr auto launch = cute_dsl_##Symbol##_wrapper; \
+  void load() { Symbol##_Kernel_Module_Load(&module); } \
 };
+DGPP_MX_BACKEND(MxNibbleBackend, dgpp_b12x_mxfp4_nibble_fp32)
+#ifdef DGPP_HAVE_B12X_PAIRED
+DGPP_MX_BACKEND(MxPairedBackend, dgpp_b12x_mxfp4_nibble_fp32_paired)
+#endif
+#ifdef DGPP_HAVE_B12X_DIRECT
+DGPP_MX_BACKEND(MxDirectBackend, dgpp_b12x_mxfp4_nibble_fp32_direct)
+#endif
+#undef DGPP_MX_BACKEND
 #ifdef DGPP_HAVE_B12X_PROJECTIONS
 struct MxProjectionBackend {
   dgpp_b12x_mxfp4_nibble_fp32_projection_Kernel_Module_t module{};
@@ -130,16 +146,46 @@ struct Sm12xMoe::Impl {
   MxBackend mx;
 #ifdef DGPP_HAVE_B12X_MX_NIBBLES
   MxNibbleBackend nibble;
+#ifdef DGPP_HAVE_B12X_PAIRED
+  MxPairedBackend paired;
+#endif
+#ifdef DGPP_HAVE_B12X_DIRECT
+  MxDirectBackend direct;
+#endif
 #ifdef DGPP_HAVE_B12X_PROJECTIONS
   MxProjectionBackend projection;
 #endif
 #endif
   int group;
   bool mx_nibbles;
+  int six_row_blocks = 32;
   bool native_verify = false;
+  bool direct_small = false;
+  bool pair_wide = false;
+  bool direct_rows(int rows) const { return direct_small && rows <= 6; }
   Impl(int scale_group, bool compact) : group(scale_group), mx_nibbles(compact) {
+    if (compact) {
+      const char* policy = std::getenv("DGPP_MX_ROUTE_TILES");
+      const std::string_view mode = policy ? policy : "grouped";
+      direct_small = mode == "direct" || mode == "adaptive";
+      pair_wide = mode == "paired" || mode == "adaptive";
+      if (!direct_small && !pair_wide && mode != "grouped")
+        throw std::invalid_argument("unknown DGPP_MX_ROUTE_TILES policy");
+#ifndef DGPP_HAVE_B12X_PAIRED
+      if (pair_wide) throw std::invalid_argument("missing paired MXFP4 AOT");
+#endif
+#ifndef DGPP_HAVE_B12X_DIRECT
+      if (direct_small) throw std::invalid_argument("missing direct MXFP4 AOT");
+#endif
+      const char* blocks = std::getenv("DGPP_B12X_SIX_ROW_BLOCKS");
+      if (blocks && std::string_view(blocks) == "40") six_row_blocks = 40;
+      else if (blocks && std::string_view(blocks) != "32")
+        throw std::invalid_argument("DGPP_B12X_SIX_ROW_BLOCKS must be 32 or 40");
+    }
     const char* flag = std::getenv("DGPP_MX_NATIVE_VERIFY");
     native_verify = compact && flag && flag[0] == '1' && !sm12x_projection_mode();
+    if ((direct_small || pair_wide) && (native_verify || sm12x_projection_mode()))
+      throw std::invalid_argument("alternate MX routing requires full W4A16 projections");
     if (compact && (group != 32 || verify_split_enabled()))
       throw std::invalid_argument("MX scale packing requires MXFP4 with unsplit verification");
 #ifndef DGPP_HAVE_B12X_MX_NIBBLES
@@ -157,6 +203,12 @@ struct Sm12xMoe::Impl {
     DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)));
   }
   void initialize() {
+#ifdef DGPP_HAVE_B12X_PAIRED
+    if (pair_wide) paired.load();
+#endif
+#ifdef DGPP_HAVE_B12X_DIRECT
+    if (direct_small) direct.load();
+#endif
 #ifdef DGPP_HAVE_B12X_PROJECTIONS
     if (mx_nibbles && sm12x_projection_mode()) projection.load();
 #endif
@@ -180,6 +232,12 @@ struct Sm12xMoe::Impl {
     if (reused) (void)cudaFree(reused);
     if (host) (void)cudaFreeHost(host);
     if (upload) (void)cudaEventDestroy(upload);
+#ifdef DGPP_HAVE_B12X_PAIRED
+    if (paired.module.module) (void)cudaLibraryUnload(paired.module.module);
+#endif
+#ifdef DGPP_HAVE_B12X_DIRECT
+    if (direct.module.module) (void)cudaLibraryUnload(direct.module.module);
+#endif
 #ifdef DGPP_HAVE_B12X_PROJECTIONS
     if (projection.module.module) (void)cudaLibraryUnload(projection.module.module);
 #endif
@@ -211,7 +269,7 @@ const uint8_t* Sm12xMoe::prepare_verify_input(const uint16_t* hidden, int rows, 
 void Sm12xMoe::prepare_device(const uint64_t* table, const int32_t* ids,
                             ExpertDemand* demand, int rows, cudaStream_t stream, bool resident_wave) {
   if (rows < 1 || rows > M) throw std::invalid_argument("b12x device route row count");
-  launch_expert_route_packet(reinterpret_cast<int32_t*>(impl_->packet + E*6*sizeof(uint64_t)), table, ids, demand, rows, stream, resident_wave);
+  launch_expert_route_packet(reinterpret_cast<int32_t*>(impl_->packet + E*6*sizeof(uint64_t)), table, ids, demand, rows, stream, resident_wave, impl_->direct_rows(rows));
 }
 void Sm12xMoe::prepare(std::span<const int32_t> ids,
     std::span<const uint8_t* const> addresses, int rows, cudaStream_t stream,
@@ -253,7 +311,16 @@ void Sm12xMoe::prepare(std::span<const int32_t> ids,
     return value && value[0] == '1';
   }();
   int blocks = 0;
-  if (small_packet && rows <= 8) {
+  if (c.direct_rows(rows)) {
+    // A negative ID skips both projections. Preserve the original six slot
+    // positions on every wave so independent completions write disjoint rows.
+    for (int j = 0; j < rows*K; ++j) {
+      const int e = ids[j];
+      if (e < 0 || e >= E) throw std::invalid_argument("invalid direct expert ID");
+      routes[j] = execute[e] ? e : -1;
+      if (execute[e]) bind(e);
+    }
+  } else if (small_packet && rows <= 8) {
     // The AOT reads only the sorted live tiles. Bind just their experts,
     // including the fallback binding used for masked tiles. Encode the slot
     // in the low bits to preserve stable order across repeated expert IDs.
@@ -347,9 +414,15 @@ void Sm12xMoe::run(const uint16_t* hidden, const int32_t* ids, const float* weig
         &fc1, &act, &fc2, c.tmp1, c.tmp1, c.tmp1, c.tmp1, &routes, &experts, &count, &amax,
         static_cast<int32_t>(part), const_cast<float*>(weights), &tmp1, &tmp2, &locks, c.tmp1, c.tmp1, c.tmp1,
         const_cast<int32_t*>(ids), c.tmp1, c.tmp1,
-        E, 0, rows, 32, stream);
+        E, 0, rows, rows == 6 && part == expert::ExpertProjection::kAll ? c.six_row_blocks : 32, stream);
   };
   const int status =
+#ifdef DGPP_HAVE_B12X_DIRECT
+      c.direct_rows(rows) ? invoke(c.direct) :
+#endif
+#ifdef DGPP_HAVE_B12X_PAIRED
+      c.pair_wide && rows > 8 ? invoke(c.paired) :
+#endif
 #ifdef DGPP_HAVE_B12X_PROJECTIONS
       part != expert::ExpertProjection::kAll ? invoke(c.projection) :
 #endif

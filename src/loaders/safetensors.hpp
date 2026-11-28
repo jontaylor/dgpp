@@ -75,6 +75,15 @@ class SafetensorsFile {
     }
     tensors_.clear();
   }
+  // An independent mapping of the same inode for GPU-addressable file-backed
+  // weights. Its owner may outlive release_sources() and the source descriptor.
+  std::shared_ptr<const uint8_t> map_for_execution() const {
+    auto* ptr = mmap(nullptr, map_len_, PROT_READ, MAP_PRIVATE, fd_, 0);
+    if (ptr == MAP_FAILED) throw std::runtime_error("cannot map execution weights from " + path_);
+    return {static_cast<const uint8_t*>(ptr), [size = map_len_](const uint8_t* mapping) {
+      munmap(const_cast<uint8_t*>(mapping), size);
+    }};
+  }
   bool mapped() const { return map_ != nullptr && map_ != MAP_FAILED; }
 
   // Streaming hints for a one-pass reader (the resident loader): ask the

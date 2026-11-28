@@ -7,6 +7,42 @@ documents and live requests still need room in the KV pool.
 Entries evicted from memory are lost unless the
 [NVMe cold tier](nvme-cache.md) is enabled.
 
+## Which snapshots survive pressure
+
+Memory and the disk slab (local or NAS) each rank their own reusable entries.
+In descending order of retention priority they keep:
+
+1. The deepest available continuation of the most recently submitted turn for each thread.
+   A shorter turn after compaction supersedes the old one. A late completion from an
+   older turn retains its original submission order. A snapshot shared by several
+   threads keeps this priority while any of them needs it as its latest continuation.
+2. An aligned cut at EOS or immediately before it. On decode, EOS is still the
+   pending token, so the last reusable state ends before EOS. Stopping at the
+   output limit gives a snapshot no EOS preference.
+3. The aligned cut at or immediately before the first user role marker, after
+   the initial system instructions. DeepSeek and explicit user-role tokenizers
+   supply that marker.
+4. Other intermediate cuts.
+
+An optional snapshot or spill can replace an equal or lower priority. The cap
+on keyed pins and then least recent use break ties within a priority. Active
+requests can reclaim reusable entries of any priority for KV. Attached slots,
+in-flight copies and private parked requests retain their existing protections.
+
+The HTTP service takes thread identity from `x-thread-id`, `session_id`, or
+`x-session-id`, in that order, then from `prompt_cache_key`. On a chat with
+recognizable user and assistant markers it can fall back to a fingerprint of
+the first user message. Identical opening messages can then share a retention
+ranking, and editing that message can split one conversation across rankings.
+Without any such signal, boundary priority and recency still apply. All cache
+hits must pass the existing token, image and lookahead checks.
+
+These priorities govern available snapshots. The entry floor, valid cut grid
+and per-family capture rules still apply. In particular, bounded DeepSeek
+prefill can protect a system cut it captures, but taking a separate head
+snapshot would run an extra bounded decoder span and can change subsequent
+computation. Dedicated head capture remains available on exact prefill.
+
 ## Interrupted answers
 
 Cancellation keeps an existing rolling snapshot only through the committed

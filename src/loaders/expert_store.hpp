@@ -17,6 +17,7 @@ struct StoreIdentity {
   Format format = Format::kMxfp4;
   uint32_t rank = 0, world = 1;
   uint64_t hidden = 0, intermediate = 0, chunk_intermediate = 0;
+  bool native_mx = false;  // v2: one prepared W4A16 MX nibble-scale record per TP expert
   bool operator==(const StoreIdentity&) const = default;
 };
 struct RecordKey {
@@ -33,6 +34,9 @@ enum class IoMode { kBuffered, kDirect };
 struct ReadStats {
   uint64_t calls = 0, returned_bytes = 0, failures = 0;
 };
+
+// The v2 body contains W13, S13, W2 and S2 exactly as the kernel reads them.
+ChunkLayout native_mx_record(const StoreIdentity&);
 
 class ExpertStoreBuilder {
  public:
@@ -64,6 +68,7 @@ class ExpertStore {
   // files cannot choose an arbitrarily large metadata allocation.
   ExpertStore(const std::string& path, const StoreIdentity& expected,
                size_t expected_records, IoMode mode, bool verify_record_checksums = true);
+  static ExpertStore open_repack_source(const std::string& path);
   ~ExpertStore();
   ExpertStore(const ExpertStore&) = delete;
   ExpertStore& operator=(const ExpertStore&) = delete;

@@ -10,6 +10,7 @@
 // evidence.
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <algorithm>
 #include <stdexcept>
 #include <type_traits>
@@ -2498,7 +2499,9 @@ constexpr int attn_flash_min_blocks() {
 // twelve co-resident ones schedule in coarse waves (+35 us a layer at ten
 // to twenty rows). 1 = a partial per split (the prefill tile and the
 // scalar form's layout).
-template <int KV, int SD, bool kListed, LatentFormat F, int kGroup = 1>
+template <int KV, int SD, bool kListed, LatentFormat F, int kGroup = 1,
+          bool kTrim = false, bool kBoundedAddresses = false, bool kSharedListedTile = false,
+          bool kGroupMajor = false>
 __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kListed>())) void attn_flash_kernel(
     const uint16_t* __restrict__ q_tilde, const uint8_t* __restrict__ latent,
     const float* __restrict__ latent_scale,
@@ -2508,7 +2511,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
     int block_tokens, const int32_t* __restrict__ block_tables,
     int blocks_per_request, int blocks_total, float scale, float* __restrict__ m_ws,
     float* __restrict__ l_ws, float* __restrict__ c_ws, int32_t* __restrict__ tickets,
-    float* __restrict__ mg_ws, float* __restrict__ lg_ws, float* __restrict__ cg_ws) {
+    float* __restrict__ mg_ws, float* __restrict__ lg_ws, float* __restrict__ cg_ws, bool omit_empty_values) {
   dgpp_pdl_wait();
   constexpr int NTOK = kListed ? 16 : dense::kTile;  // tokens per tile (per slab when listed)
   using G = dense::Geo<KV, SD, NTOK>;
@@ -2518,16 +2521,51 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
   constexpr int JT = NTOK / 8;    // n8 tiles of tokens in S
   constexpr int KK = NTOK / 16;   // k16 steps of tokens in P.L
   extern __shared__ __align__(16) uint8_t dsmem[];
-  uint16_t* sLall = reinterpret_cast<uint16_t*>(dsmem);        // dense: [32][SQ]; listed: [2][16][SQ]
-  float* sX = reinterpret_cast<float*>(sLall + dense::kTile * SQ);  // [8][XF]
+  static_assert(!kSharedListedTile || kListed);
+  constexpr int latent_rows = kSharedListedTile ? NTOK : dense::kTile;
+  uint16_t* sLall = reinterpret_cast<uint16_t*>(dsmem);
+  float* sX = reinterpret_cast<float*>(sLall + latent_rows * SQ);  // [8][XF]
 
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int slab = warp / 4, quarter = warp % 4;
   const int r = lane / 4, cc = (lane % 4) * 2;
   const int total_m = rows * local_heads;
-  const int m0 = blockIdx.x * M;
-  const int s = blockIdx.y;
-  uint16_t* sL = kListed ? sLall + slab * NTOK * SQ : sLall;
+  // The grouped grid schedules the eight splits of each row block together.
+  // Both layouts address the same partials and tickets.
+  static_assert(!kGroupMajor || (kTrim && kGroup > 1));
+  const int row_block = kGroupMajor ? blockIdx.x / kGroup : blockIdx.x;
+  const int m0 = row_block * M;
+  const int s = kGroupMajor ? blockIdx.y * kGroup + blockIdx.x % kGroup : blockIdx.y;
+  const int tile_slab = kSharedListedTile ? 0 : slab;
+  uint16_t* sL = kListed ? sLall + tile_slab * NTOK * SQ : sLall;
+  int group_live_splits = kGroup;
+  if constexpr (kTrim) {
+    // The launcher restricts this to whole query rows per block. Keep
+    // split boundaries and merge order fixed. Omit the C rows that
+    // would contain only zeros, including for a fully empty group.
+    const int cnt = counts[m0 / local_heads];
+    const int chunk = (cnt + n_split - 1) / n_split;
+    const int g = s / kGroup;
+    group_live_splits = chunk ? min(kGroup, max(0, (cnt + chunk - 1) / chunk - g * kGroup)) : 0;
+    if (!group_live_splits) {
+      if (s % kGroup == 0) {
+        const int qr = m0 / local_heads, h = m0 % local_heads;
+        const int64_t idx = (int64_t(qr) * (n_split / kGroup) + g) * local_heads + h;
+        if (threadIdx.x < M) {
+          mg_ws[idx + threadIdx.x] = -INFINITY;
+          lg_ws[idx + threadIdx.x] = 0.f;
+        }
+        // CSA2 finish skips the value partial when its max is -INFINITY.
+        // Other consumers retain the materialized zeros.
+        if (!omit_empty_values) {
+          auto* out = reinterpret_cast<float4*>(cg_ws + idx * KV);
+          for (int i = threadIdx.x; i < M * KV / 4; i += dense::kThreads)
+            out[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+      }
+      return;
+    }
+  }
 
   // The lane's two M-rows (slab rows r and r+8): validity and positions.
   const int m_lo = m0 + slab * 16 + r;
@@ -2569,7 +2607,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
   // The block's tile count: the longer slab's (listed) or the shared range's.
   int n_tiles = (t_end - t_begin + NTOK - 1) / NTOK;
   if (n_tiles < 0) n_tiles = 0;
-  if constexpr (kListed) {
+  if constexpr (kListed && !kSharedListedTile) {
     // Both slabs must run the same number of barrier rounds.
     __shared__ int s_tiles[2];
     if (threadIdx.x % 128 == 0) s_tiles[slab] = n_tiles;
@@ -2580,7 +2618,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
   // Q~ fragments of this warp's two rows over its k-quarter, in the mma's
   // A layout, from global once per block (zero past the last M-row).
   uint32_t qa[KS][4];
-  {
+  if (n_tiles > 0 || !kTrim) {
     const uint16_t* q_lo = q_tilde + int64_t(m_lo) * SD;
     const uint16_t* q_hi = q_tilde + int64_t(m_hi) * SD;
 #pragma unroll
@@ -2611,18 +2649,21 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
   // bitwise the previous walk.
   constexpr int kAddrRound = 512;
   constexpr int kTilesPerRound = kAddrRound / NTOK;
-  constexpr int GTHREADS = kListed ? 128 : dense::kThreads;  // the gather's threads (per slab when listed)
+  constexpr int GTHREADS = kListed && !kSharedListedTile ? 128 : dense::kThreads;
   constexpr int TPT = NTOK * (SD / 8) / GTHREADS;              // uint4 per thread per tile
   constexpr int HALF = (TPT + 3) / 4;  // uint4 per pass: four passes, the registers of two blocks per SM
   static_assert(NTOK * (SD / 8) % GTHREADS == 0, "the gather's uint4s divide its threads");
-  __shared__ int32_t s_phys[2][kListed ? kAddrRound : 1];
+  __shared__ int32_t s_phys[kSharedListedTile ? 1 : 2][kListed ? kAddrRound : 1];
   const int gtid = threadIdx.x % GTHREADS;
   const auto resolve_round = [&](int t_round0) {
     if constexpr (kListed) {
-      for (int i = gtid; i < kAddrRound; i += GTHREADS) {
+      // fetch_tile only addresses live tokens in this slab. Short decode
+      // splits can omit initialization of the other physical indices.
+      const int end = kBoundedAddresses ? min(kAddrRound, t_end - t_round0) : kAddrRound;
+      for (int i = gtid; i < end; i += GTHREADS) {
         const int t = t_round0 + i;
         int32_t phys = -1;
-        if (t < t_end) {
+        if (kBoundedAddresses || t < t_end) {
           // The gather is guarded: a token outside the table row or a
           // block outside the pool zero-fills the row and records the first
           // anomaly instead of faulting the context — the listed kernel
@@ -2641,7 +2682,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
           else
             attn_anomaly_record(tok, blk, qrow_first, s, t, t_end - t_begin);
         }
-        s_phys[slab][i] = phys;
+        s_phys[tile_slab][i] = phys;
       }
     }
   };
@@ -2661,7 +2702,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
         if (h + k < TPT && tt < n) {
           int64_t phys;
           if constexpr (kListed) {
-            phys = s_phys[slab][(tile % kTilesPerRound) * NTOK + tt];
+            phys = s_phys[tile_slab][(tile % kTilesPerRound) * NTOK + tt];
           } else {
             const int64_t tok = t0 + tt;
             const int32_t blk = bt[tok / block_tokens];
@@ -2680,7 +2721,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
       }
     }
   };
-  resolve_round(t_begin);
+  if (n_tiles > 0 || !kTrim) resolve_round(t_begin);
 
   for (int tile = 0; tile < n_tiles; ++tile) {
     const int t0 = t_begin + tile * NTOK;
@@ -2817,6 +2858,8 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
       m_ws[idx] = mrun;
       l_ws[idx] = lrun;
     }
+    if constexpr (kTrim)
+      if (s % kGroup >= group_live_splits) return;
     float* crow = c_ws + idx * KV;
 #pragma unroll
     for (int j = 0; j < NT; ++j) {
@@ -2830,7 +2873,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
   publish(m_hi, m_hi_run, l_hi, 1);
   if constexpr (kGroup > 1) {
     // The group merge: splits s0 .. s0 + kGroup - 1 of this row pair take a
-    // ticket (tickets[blockIdx.x * n_groups + g], zero at rest, reset by
+    // ticket (tickets[row_block * n_groups + g], zero at rest, reset by
     // the last — replay-safe), and the LAST block to arrive merges the
     // group's partials from L2 with the finish kernel's formula — mhat =
     // max m_s, w_s = exp(m_s - mhat), l = sum w_s l_s, c = sum w_s c_s in
@@ -2851,7 +2894,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-      int32_t* t = tickets + static_cast<int64_t>(blockIdx.x) * n_groups + g;
+      int32_t* t = tickets + static_cast<int64_t>(row_block) * n_groups + g;
       const int ticket = atomicAdd(t, 1);
       s_last = ticket == kGroup - 1 ? 1 : 0;
       if (s_last) *t = 0;
@@ -2908,8 +2951,10 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
         h[u] = live[u] ? m % local_heads : h0;
 #pragma unroll
         for (int b = 0; b < kGroup; ++b)
-          v[u][b] = __ldcg(reinterpret_cast<const float4*>(
-              c_ws + ((int64_t(qr[u]) * n_split + s0 + b) * local_heads + h[u]) * KV + col[u]));
+          v[u][b] = b < group_live_splits
+              ? __ldcg(reinterpret_cast<const float4*>(
+                    c_ws + ((int64_t(qr[u]) * n_split + s0 + b) * local_heads + h[u]) * KV + col[u]))
+              : make_float4(0.f, 0.f, 0.f, 0.f);
       }
 #pragma unroll
       for (int u = 0; u < kPer; ++u) {
@@ -2935,7 +2980,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
     // and the 40-step decode budget caught it, 2026-10-23).
     __syncthreads();
     constexpr int kLines = KV * 4 / 128;
-    for (int i = static_cast<int>(threadIdx.x); i < kGroup * M * kLines; i += dense::kThreads) {
+    for (int i = static_cast<int>(threadIdx.x); i < group_live_splits * M * kLines; i += dense::kThreads) {
       const int b = i / (M * kLines), rem = i % (M * kLines), mrow = rem / kLines, line = rem % kLines;
       const int m = m0 + mrow;
       if (m >= total_m) continue;
@@ -3837,7 +3882,7 @@ void dsa_gather_index_pools(const int32_t* block_table, int pools_per_block,
 
 namespace {
 constexpr int kSelectMaxRows = 8;      // rows per launch: the kernel's shared-memory bound
-constexpr int kSelectLayoutRows = 96;  // rows the workspace is laid out for: the decode batch's cap (the engine's kDecodeRowsMax; 96 since 2026-10-23 for sixteen DSpark slots, 64 for twelve earlier that day, 32 from 2026-09-14 for six)
+constexpr int kSelectBatchRows = 96;  // decode batch capacity across all row groups
 constexpr int kSelectDefaultGrid = 96;  // measured optimum (dsa_select_bench, 2026-09-06)
 size_t select_align256(size_t b) { return (b + 255) / 256 * 256; }
 size_t select_keys_bytes(int rows, int64_t pools) {
@@ -3849,18 +3894,12 @@ size_t select_hist_bytes(int rows) {
 }  // namespace
 
 size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools) {
-  if (max_rows <= 0 || max_rows > kSelectLayoutRows || max_pools <= 0)
+  if (max_rows <= 0 || max_rows > kSelectBatchRows || max_pools <= 0)
     throw std::invalid_argument("dsa_select_workspace_bytes: rows in [1, 96], pools > 0");
-  // Laid out for kSelectLayoutRows rows regardless of max_rows:
-  // the histograms follow the keys at a FIXED offset the launcher derives
-  // the same way, whatever row count a call brings. (They used to follow
-  // the call's own rows of keys, so a one-row call — the sampled
-  // fallback's eager verify or re-draft — put its histogram inside row 1's
-  // keys, which every two-row replay writes: a garbage histogram, a
-  // partial best[] fill, stale shared-memory pool ids expanded into token
-  // ids, and the listed attention reading an unmapped page.)
-  (void)max_rows;
-  return select_keys_bytes(kSelectLayoutRows, max_pools) + select_hist_bytes(kSelectLayoutRows);
+  // Successive eight-row groups run on one stream and publish their
+  // selections to separate output rows. Their keys and histograms can
+  // reuse one group. Keep the histogram offset fixed across graph shapes.
+  return select_keys_bytes(kSelectMaxRows, max_pools) + select_hist_bytes(kSelectMaxRows);
 }
 
 void dsa_select_decode(const void* q_fp8, const float* w_folded,
@@ -3876,14 +3915,14 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
   if (heads != 32 && heads != 64) DGPP_CUDA_OK(cudaErrorInvalidValue);
   // The radix path has no tile; the expansion bounds select_k.
   if (select_k <= 0 || select_k > kSelectMaxK) DGPP_CUDA_OK(cudaErrorInvalidValue);
-  if (rows > kSelectLayoutRows) DGPP_CUDA_OK(cudaErrorInvalidValue);
+  if (rows > kSelectBatchRows) DGPP_CUDA_OK(cudaErrorInvalidValue);
   if (select_ws == nullptr || ws_max_pools <= 0) DGPP_CUDA_OK(cudaErrorInvalidValue);
   if (reinterpret_cast<uintptr_t>(select_ws) % 256 != 0) DGPP_CUDA_OK(cudaErrorInvalidValue);
   dsa_prepare_kernel_smem();
   uint64_t* keys_ws = static_cast<uint64_t*>(select_ws);
   // The histograms at the workspace's fixed offset (dsa_select_workspace_bytes).
   int32_t* hist_ws = reinterpret_cast<int32_t*>(
-      static_cast<char*>(select_ws) + select_keys_bytes(kSelectLayoutRows, ws_max_pools));
+      static_cast<char*>(select_ws) + select_keys_bytes(kSelectMaxRows, ws_max_pools));
   // Row groups of at most kSelectMaxRows (2026-09-13, the decode batch's
   // cap lifted to 16): the kernel holds every row's fp8 q and weights in
   // shared memory (~4.2 KB per row; sixteen would exceed the block's
@@ -3909,8 +3948,7 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
     const int want_blocks = std::max(grid_blocks > 0 ? grid_blocks : default_grid, grows);
     const int blocks = heads == 64 ? std::max(1, want_blocks / grows) : want_blocks;
     const int grid_y = heads == 64 ? grows : 1;
-    int32_t* ghist = hist_ws + int64_t(g) * kSelectHistBins;
-    select_counter_reset_kernel<<<4, 256, 0, stream>>>(counter_ws, ghist,
+    select_counter_reset_kernel<<<4, 256, 0, stream>>>(counter_ws, hist_ws,
                                                        grows * kSelectHistBins);
     const auto launch = [&](auto tag, auto hg) {
       select_decode_kernel<decltype(tag)::value, decltype(hg)::value><<<dim3(blocks, grid_y), 256, smem, stream>>>(
@@ -3919,7 +3957,7 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
           block_tables, blocks_per_request,
           static_cast<const uint8_t*>(index_k), index_scale, pools_per_block,
           heads, select_k, kpool, max_selected, topk_out + int64_t(g) * max_selected,
-          out_counts + g, keys_ws + int64_t(g) * ws_max_pools, ws_max_pools, ghist,
+          out_counts + g, keys_ws, ws_max_pools, hist_ws,
           counter_ws);
     };
     if (heads == 64) {
@@ -4202,7 +4240,7 @@ void launch_attn_flash_variant(dim3 grid, const void* q_tilde,
                                const int32_t* block_tables, int blocks_per_request,
                                int blocks_total, float scale, float* m_ws, float* l_ws, float* c_ws,
                                int32_t* tickets, float* mg_ws, float* lg_ws, float* cg_ws,
-                               cudaStream_t stream) {
+                               cudaStream_t stream, bool omit_empty_values) {
   constexpr size_t kSmem = dense::Geo<KV, SD, kListed ? 16 : dense::kTile>::smem_bytes;
   if constexpr (kGroup == 4) {
     static const bool prepared = [] {
@@ -4213,11 +4251,75 @@ void launch_attn_flash_variant(dim3 grid, const void* q_tilde,
     }();
     (void)prepared;
   }
+  if constexpr (kListed && F == LatentFormat::kFp4Block && kGroup == 8) {
+    static const bool enabled = [] {
+      const char* value = std::getenv("DGPP_CSA2_TRIM_EMPTY_SPLITS");
+      return value && value[0] == '1' && value[1] == '\0';
+    }();
+    if constexpr (KV == 512 && SD == 512) {
+      static const bool bounded_addresses = [] {
+        const char* value = std::getenv("DGPP_CSA2_BOUNDED_DECODE_ADDRESSES");
+        return value && value[0] == '1' && value[1] == '\0';
+      }();
+      static const bool share_listed_tile = [] {
+        const char* value = std::getenv("DGPP_CSA2_SHARE_LISTED_TILE");
+        return value && value[0] == '1' && value[1] == '\0';
+      }();
+      if (bounded_addresses && n_split == 32 && local_heads % dense::kM == 0) {
+        // Both 16-head slabs belong to the same query row at this geometry.
+        const auto launch = [&](auto trim, auto share) {
+          constexpr bool shared = decltype(share)::value;
+          constexpr size_t smem = shared ? kSmem - 16 * dense::Geo<KV, SD, 16>::SQ * sizeof(uint16_t) : kSmem;
+          attn_flash_kernel<KV, SD, kListed, F, kGroup, decltype(trim)::value, true, shared>
+              <<<grid, dense::kThreads, smem, stream>>>(
+                  static_cast<const uint16_t*>(q_tilde), static_cast<const uint8_t*>(latent_cache), latent_scale,
+                  req_ids, pos, topk, topk_stride, counts, rows, n_split, local_heads, block_tokens, block_tables,
+                  blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, omit_empty_values);
+        };
+        if (share_listed_tile) {
+          if (enabled) launch(std::true_type{}, std::true_type{});
+          else launch(std::false_type{}, std::true_type{});
+        } else {
+          if (enabled) launch(std::true_type{}, std::false_type{});
+          else launch(std::false_type{}, std::false_type{});
+        }
+        return;
+      }
+    }
+    if (enabled && n_split == 32 && local_heads % dense::kM == 0) {
+      const auto launch_trimmed = [&](auto grouped) {
+        constexpr bool group_major = decltype(grouped)::value;
+        const dim3 launch_grid = group_major ? dim3(grid.x * kGroup, grid.y / kGroup) : grid;
+        attn_flash_kernel<KV, SD, kListed, F, kGroup, true, false, false, group_major>
+            <<<launch_grid, dense::kThreads, kSmem, stream>>>(
+                static_cast<const uint16_t*>(q_tilde), static_cast<const uint8_t*>(latent_cache), latent_scale,
+                req_ids, pos, topk, topk_stride, counts, rows, n_split, local_heads, block_tokens,
+                block_tables, blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, omit_empty_values);
+      };
+      if constexpr (KV == 512 && SD == 512) {
+        static const int group_major_min_rows = [] {
+          const char* value = std::getenv("DGPP_CSA2_GROUP_SPLIT_CTAS");
+          if (!value || value[0] != '1' || value[1] != '\0') return 0;
+          const char* rows = std::getenv("DGPP_CSA2_GROUP_SPLIT_CTAS_MIN_ROWS");
+          if (!rows || !*rows) return 32;
+          char* end = nullptr;
+          const long threshold = std::strtol(rows, &end, 10);
+          return end && *end == '\0' && threshold > 0 && threshold <= 96 ? int(threshold) : 32;
+        }();
+        if (group_major_min_rows && local_heads == dense::kM && rows >= group_major_min_rows) {
+          launch_trimmed(std::true_type{});
+          return;
+        }
+      }
+      launch_trimmed(std::false_type{});
+      return;
+    }
+  }
   attn_flash_kernel<KV, SD, kListed, F, kGroup><<<grid, dense::kThreads, kSmem, stream>>>(
       static_cast<const uint16_t*>(q_tilde),
       static_cast<const uint8_t*>(latent_cache), latent_scale, req_ids, pos, topk,
       topk_stride, counts, rows, n_split, local_heads, block_tokens, block_tables,
-      blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws);
+      blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, omit_empty_values);
 }
 
 template <int KV, int SD, bool kListed, int kGroup>
@@ -4230,37 +4332,37 @@ void launch_attn_flash_format(LatentFormat format, dim3 grid, const void* q_tild
                               const int32_t* block_tables, int blocks_per_request,
                               int blocks_total, float scale, float* m_ws, float* l_ws, float* c_ws,
                               int32_t* tickets, float* mg_ws, float* lg_ws, float* cg_ws,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, bool omit_empty_values) {
   switch (format) {
     case LatentFormat::kBf16:
       launch_attn_flash_variant<KV, SD, kListed, LatentFormat::kBf16, kGroup>(
           grid, q_tilde, latent_cache, latent_scale, req_ids, pos, topk, topk_stride,
           counts, rows, n_split, local_heads, block_tokens, block_tables,
-          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream);
+          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream, omit_empty_values);
       break;
     case LatentFormat::kFp8:
       launch_attn_flash_variant<KV, SD, kListed, LatentFormat::kFp8, kGroup>(
           grid, q_tilde, latent_cache, latent_scale, req_ids, pos, topk, topk_stride,
           counts, rows, n_split, local_heads, block_tokens, block_tables,
-          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream);
+          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream, omit_empty_values);
       break;
     case LatentFormat::kFp4:
       launch_attn_flash_variant<KV, SD, kListed, LatentFormat::kFp4, kGroup>(
           grid, q_tilde, latent_cache, latent_scale, req_ids, pos, topk, topk_stride,
           counts, rows, n_split, local_heads, block_tokens, block_tables,
-          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream);
+          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream, omit_empty_values);
       break;
     case LatentFormat::kFp8Block:
       launch_attn_flash_variant<KV, SD, kListed, LatentFormat::kFp8Block, kGroup>(
           grid, q_tilde, latent_cache, latent_scale, req_ids, pos, topk, topk_stride,
           counts, rows, n_split, local_heads, block_tokens, block_tables,
-          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream);
+          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream, omit_empty_values);
       break;
     case LatentFormat::kFp4Block:
       launch_attn_flash_variant<KV, SD, kListed, LatentFormat::kFp4Block, kGroup>(
           grid, q_tilde, latent_cache, latent_scale, req_ids, pos, topk, topk_stride,
           counts, rows, n_split, local_heads, block_tokens, block_tables,
-          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream);
+          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream, omit_empty_values);
       break;
   }
 }
@@ -4275,7 +4377,7 @@ bool launch_attn_flash(const void* q_tilde, const void* latent_cache,
                        float* l_ws, float* c_ws, cudaStream_t stream,
                        LatentFormat format, const float* latent_scale, int rope,
                        int blocks_total, int group, int32_t* tickets, float* mg_ws, float* lg_ws,
-                       float* cg_ws) {
+                       float* cg_ws, bool omit_empty_values) {
   if (rows <= 0) return true;
   if (blocks_total < 0) blocks_total = blocks_per_request;
   // The split groups (listed form only): 1, or 4/8 dividing
@@ -4303,17 +4405,17 @@ bool launch_attn_flash(const void* q_tilde, const void* latent_cache,
       launch_attn_flash_format<512, 576, kListed, kG>(
           format, grid, q_tilde, latent_cache, latent_scale, req_ids, pos, topk,
           topk_stride, counts, rows, n_split, local_heads, block_tokens, block_tables,
-          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream);
+          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream, omit_empty_values);
     } else if (kv_lora == 512) {
       launch_attn_flash_format<512, 512, kListed, kG>(
           format, grid, q_tilde, latent_cache, latent_scale, req_ids, pos, topk,
           topk_stride, counts, rows, n_split, local_heads, block_tokens, block_tables,
-          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream);
+          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream, omit_empty_values);
     } else {
       launch_attn_flash_format<256, 256, kListed, kG>(
           format, grid, q_tilde, latent_cache, latent_scale, req_ids, pos, topk,
           topk_stride, counts, rows, n_split, local_heads, block_tokens, block_tables,
-          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream);
+          blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, stream, omit_empty_values);
     }
   };
   if constexpr (kListed) {
@@ -4342,7 +4444,7 @@ bool dsa_attn_dense(const void* q_tilde, const void* latent_cache,
                                   nullptr, rows, n_split, local_heads, kv_lora,
                                   block_tokens, block_tables, blocks_per_request,
                                   scale, m_ws, l_ws, c_ws, stream, format,
-                                  latent_scale, rope, -1, 1, nullptr, nullptr, nullptr, nullptr);
+                                  latent_scale, rope, -1, 1, nullptr, nullptr, nullptr, nullptr, false);
 }
 
 bool dsa_attn_listed(const void* q_tilde, const void* latent_cache,
@@ -4352,12 +4454,12 @@ bool dsa_attn_listed(const void* q_tilde, const void* latent_cache,
                      int blocks_per_request, float scale, float* m_ws, float* l_ws,
                      float* c_ws, cudaStream_t stream, LatentFormat format,
                      const float* latent_scale, int rope, int blocks_total, int group, int32_t* tickets,
-                     float* mg_ws, float* lg_ws, float* cg_ws) {
+                     float* mg_ws, float* lg_ws, float* cg_ws, bool omit_empty_values) {
   return launch_attn_flash<true>(q_tilde, latent_cache, req_ids, nullptr, topk,
                                  topk_stride, counts, rows, n_split, local_heads,
                                  kv_lora, block_tokens, block_tables,
                                  blocks_per_request, scale, m_ws, l_ws, c_ws, stream,
-                                 format, latent_scale, rope, blocks_total, group, tickets, mg_ws, lg_ws, cg_ws);
+                                 format, latent_scale, rope, blocks_total, group, tickets, mg_ws, lg_ws, cg_ws, omit_empty_values);
 }
 
 void dsa_attn_combine(const float* m_ws, const float* l_ws, const float* c_ws,

@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
@@ -163,7 +164,22 @@ struct PrefillBatch {
         }
       }
     }
-    if (separate_readers || !core.derived().prefill_batch_fits(run)) {
+    const bool fallback = separate_readers || !core.derived().prefill_batch_fits(run);
+    static const bool trace_group = [] {
+      const char* value = std::getenv("DGPP_PREFILL_GROUP_BUDGET_TRACE");
+      return value && value[0] == '1' && value[1] == '\0';
+    }();
+    if (trace_group && reqs.empty() && cursors.size() > 1) {
+      DGPP_LOG_INFO("prefill group budget: members={} budget={} rows={} workspace={} align={} fallback={}",
+                    cursors.size(), total_budget, prefill_rows, max_tokens_, snapshot_align_, int(fallback));
+      for (size_t i = 0; i < cursors.size(); ++i) {
+        const auto& cursor = *cursors[i];
+        DGPP_LOG_INFO("prefill group member: slot={} epoch={} pos={} cut={} end={} budget={} rows={}",
+                      cursor.req, cursor.epoch, cursor.next, cursor.span_end(), cursor.end,
+                      budgets[i] ? budgets[i] : cursor.budget_tokens, counts[i]);
+      }
+    }
+    if (fallback) {
       if (!reqs.empty()) throw std::invalid_argument("mixed walk exceeds continuation workspace");
       for (size_t s = 0; s < cursors.size(); ++s) core.derived().session_prefill_advance(*cursors[s], budgets[s]);
       return {};

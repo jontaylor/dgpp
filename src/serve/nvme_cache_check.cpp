@@ -95,7 +95,19 @@ NvmeCachePlan plan_nvme_cache(const std::string& path, double capacity_gib, int 
                               bool create_directory, size_t reserve_bytes, const std::string& binding,
                               size_t chunk_bytes, const std::string& required_mount, bool allow_buffered) {
   NvmeCachePlan plan;
-  plan.directory = expand_home(path) + (binding.empty() ? "" : "/" + binding);
+  std::string root = expand_home(path);
+  const auto host_at = root.find("{hostname}");
+  if (host_at != std::string::npos) {
+    char name[256]{};
+    if (::gethostname(name, sizeof(name)) != 0 ||
+        std::string_view(name).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") !=
+            std::string_view::npos || !name[0] || std::string_view(name) == ".." || std::string_view(name) == ".") {
+      plan.error = "nvme_cache.path: cannot expand a safe {hostname} component";
+      return plan;
+    }
+    root.replace(host_at, sizeof("{hostname}") - 1, name);
+  }
+  plan.directory = root + (binding.empty() ? "" : "/" + binding);
   plan.slab = plan.directory + "/rank" + std::to_string(rank) + ".slab";
   plan.reserve_bytes = reserve_bytes;
   if (!(capacity_gib > 0.0) || !std::isfinite(capacity_gib)) {

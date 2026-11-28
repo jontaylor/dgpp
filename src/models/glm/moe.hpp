@@ -33,6 +33,8 @@
 #include <string>
 
 #include "models/exl3_matrix.hpp"
+
+namespace dgpp::expert { struct Exl3Extent; class Exl3GlobalArena; }
 #include "models/quant_matrix.hpp"
 
 namespace dgpp {
@@ -242,6 +244,12 @@ struct GlmMoeWeights {
   // experts / experts_fp4 / experts_packed / experts_exl3 is set; an EXL3
   // routed table needs an EXL3 shared expert, or none.
   const Exl3Matrix* experts_exl3 = nullptr;
+  const expert::Exl3Extent* exl3_extents = nullptr;
+  expert::Exl3GlobalArena* exl3_global = nullptr;
+  int exl3_global_layer = -1;
+  const size_t* exl3_stage_offsets = nullptr;
+  uint8_t* exl3_stage_host = nullptr;
+  const uint8_t* exl3_stage_device = nullptr;
   Exl3Matrix shared_exl3[3];
   bool exl3() const { return experts_exl3 != nullptr; }
   bool shared_exl3_set() const { return shared_exl3[0].tiles != nullptr; }

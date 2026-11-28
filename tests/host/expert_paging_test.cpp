@@ -39,6 +39,9 @@ DGPP_TEST(expert_paging_configuration_roundtrips_every_effective_setting) {
   require(configured.cache.planner.decode_history_multiplier == 4, "decode history multiplier parsed explicitly");
   require(configured.cache.planner.layer_local_history, "layer history parsed explicitly");
   require(!configured.cache.planner.learn_load_cost, "fixed-cost mode parsed explicitly");
+  const auto native = parse(R"({"policy":"whole_expert_cache","budget_bytes":1073741824,
+      "image_directory":"/ssd/expert-images","native_mx_image":true,"mapped_native_decode":true})");
+  require(native.native_mx_image && native.cache.mapped_native_decode && parse(expert_paging_json(native)) == native, "native MX image survives rank journal");
   auto different = configured;
   ++different.adapt_every_routes;
   require(expert_paging_json(different) != expert_paging_json(configured), "adaptation interval included in effective digest input");
@@ -56,6 +59,7 @@ DGPP_TEST(expert_paging_configuration_refuses_unknown_inert_and_unbounded_settin
        R"(,"io_buffers":1,"io_workers":2})", R"(,"io_buffers":9,"queue_depth":3})",
        R"(,"execution_slots":0})", R"(,"adapt_every_routes":0})", R"(,"budget_bytes":1.5})", R"(,"prefill_route_weight":0})", R"(,"prefill_route_weight":2})", R"(,"decode_admission_boost":-1})", R"(,"decode_admission_boost":257})", R"(,"decode_history_multiplier":0})", R"(,"decode_history_multiplier":257})", R"(,"layer_local_history":1})", R"(,"learn_load_cost":1})"})
     refuses([&] { (void)parse(prefix + suffix); });
+  refuses([&] { (void)parse(prefix + R"(,"mapped_native_decode":true})"); });
   refuses([&] { (void)parse("{}"); });
   refuses([&] { (void)parse(R"({"policy":"fractional","budget_bytes":1,"image_directory":"x"})"); });
   refuses([&] { (void)parse(R"({"policy":"adaptive_fractional_cache","budget_bytes":1000,"image_directory":"x","minimum_fraction":0.8,"initial_fraction":0.2})"); });

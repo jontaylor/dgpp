@@ -21,6 +21,8 @@ class CudaCacheStorage final : public ExpertCacheStorage {
       : memory_(memory), identity_(identity), stream_(stream), packed_fp4_(packed_fp4) {
     full_ = partition(identity.hidden, identity.intermediate, identity.world, identity.rank,
                       identity.intermediate / identity.world, identity.format).front();
+    if (identity_.native_mx != memory_.native_mx_image)
+      throw std::invalid_argument("expert CUDA cache: image layout differs from reserved storage");
     if (memory_.mx_packed_scales() && !packed_fp4_)
       throw std::invalid_argument("expert CUDA cache: MX packed scales require prepared execution");
     if (packed_fp4_ && (memory_.execution_slot_bytes != 2 * full_.allocation_bytes ||
@@ -35,6 +37,12 @@ class CudaCacheStorage final : public ExpertCacheStorage {
       copies_.push_back(scatter_copies(c, identity.hidden, identity.intermediate / identity.world,
                                       identity.format, identity.rank * (identity.intermediate / identity.world)));
     const char* scatter = std::getenv("DGPP_EXPERT_GPU_SCATTER");
+    if (identity.native_mx) {
+      int device = 0, integrated = 0;
+      DGPP_CUDA_OK(cudaGetDevice(&device));
+      DGPP_CUDA_OK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device));
+      mapped_native_ = integrated != 0;
+    }
     if (scatter) gpu_scatter_ = scatter[0] == '1';
     else {
       int device = 0, integrated = 0;
@@ -46,7 +54,7 @@ class CudaCacheStorage final : public ExpertCacheStorage {
     if (gpu_scatter_) {
       for (const auto& copies : copies_) {
         scatter_plans_.push_back(expert_chunk_copy_plan(copies));
-        if (memory_.mx_packed_scales()) {
+        if (memory_.mx_packed_scales() && !identity_.native_mx) {
           auto spans = std::span(copies);
           gate_plans_.push_back(expert_chunk_copy_plan(spans.first(4)));
           down_plans_.push_back(expert_chunk_copy_plan(spans.subspan(4)));
@@ -62,7 +70,7 @@ class CudaCacheStorage final : public ExpertCacheStorage {
     const char* batch = std::getenv("DGPP_EXPERT_BATCH_SCATTER");
     batch_scatter_ = batch && std::atoi(batch) != 0;
     const char* direct = std::getenv("DGPP_EXPERT_CHUNK_DIRECT");
-    chunk_direct_ = direct && std::atoi(direct) != 0;
+    chunk_direct_ = !identity_.native_mx && direct && std::atoi(direct) != 0;
     registered_.reserve(staging.size());
     mapped_.reserve(staging.size());
     try {
@@ -91,7 +99,7 @@ class CudaCacheStorage final : public ExpertCacheStorage {
       for (const auto span : staging) {
         DGPP_CUDA_OK(cudaHostRegister(span.data(), span.size(), cudaHostRegisterDefault));
         registered_.push_back(span.data());
-        if (gpu_scatter_ || chunk_direct_) {
+        if (gpu_scatter_ || chunk_direct_ || mapped_native_) {
           void* device = nullptr;
           DGPP_CUDA_OK(cudaHostGetDevicePointer(&device, span.data(), 0));
           mapped_.push_back(static_cast<const uint8_t*>(device));
@@ -127,6 +135,17 @@ class CudaCacheStorage final : public ExpertCacheStorage {
     check_execution(execution_slot);
     wait_execution(execution_slot);
     Transfer transfer(*this, host_bytes.empty() ? nullptr : host_bytes.data());
+    if (identity_.native_mx) {
+      if (record.key.chunk || record.layout.allocation_bytes != memory_.cache_slot_bytes ||
+          (cache_slot ? !host_bytes.empty() : host_bytes.size() != memory_.cache_slot_bytes))
+        throw std::invalid_argument("expert CUDA cache: invalid native MX record");
+      if (cache_slot) check_cache(*cache_slot);
+      auto* dst = execution_ + execution_slot * memory_.execution_slot_bytes + full_.allocation_bytes;
+      const auto* src = cache_slot ? cache_ + *cache_slot * memory_.cache_slot_bytes : host_bytes.data();
+      DGPP_CUDA_OK(cudaMemcpyAsync(dst, src, memory_.cache_slot_bytes,
+          cache_slot ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, copy_stream_));
+      return;
+    }
     if (record.key.chunk >= copies_.size()) throw std::invalid_argument("expert CUDA cache: chunk index");
     const uint8_t* source = nullptr;
     auto kind = cudaMemcpyHostToDevice;
@@ -165,7 +184,7 @@ class CudaCacheStorage final : public ExpertCacheStorage {
     if (ready.empty()) return;
     // Keep the existing path for unsupported layouts and tiny completions.
     // Resident-source assembly continues to use its original ordering.
-    if (!batch_scatter_ || !gpu_scatter_ || ready.size() == 1 ||
+    if (identity_.native_mx || !batch_scatter_ || !gpu_scatter_ || ready.size() == 1 ||
         std::any_of(ready.begin(), ready.end(), [](const auto& a) { return a.cache_slot.has_value(); })) {
       ExpertCacheStorage::assemble_many(ready);
       return;
@@ -200,7 +219,10 @@ class CudaCacheStorage final : public ExpertCacheStorage {
   const uint8_t* execution_data(size_t slot) const override {
     check_execution(slot);
     publish();
-    return execution_ + slot * memory_.execution_slot_bytes;
+    auto* canonical = execution_ + slot * memory_.execution_slot_bytes;
+    if (identity_.native_mx)
+      unpack(canonical, canonical + full_.allocation_bytes, stream_);
+    return canonical;
   }
   bool supports_projection_reads() const override { return !gate_plans_.empty(); }
   const uint8_t* prepare_projection(size_t slot, std::span<const Assembly> ready,
@@ -233,8 +255,11 @@ class CudaCacheStorage final : public ExpertCacheStorage {
     if (!packed_fp4_) throw std::logic_error("expert CUDA cache: packed layout disabled");
     auto* source = execution_ + slot * memory_.execution_slot_bytes;
     auto* destination = source + full_.allocation_bytes;
-    wait_execution(slot);
-    { Transfer transfer(*this); pack(destination, source); }
+    if (!identity_.native_mx) {
+      wait_execution(slot);
+      Transfer transfer(*this);
+      pack(destination, source);
+    }
     publish();
     return destination;
   }
@@ -243,6 +268,11 @@ class CudaCacheStorage final : public ExpertCacheStorage {
     publish();
     return cache_ + slot * memory_.cache_slot_bytes;
   }
+  const uint8_t* cache_binding(size_t slot) const override {
+    check_cache(slot);
+    return cache_ + slot * memory_.cache_slot_bytes;
+  }
+  void join_cache_transfers() override { publish(); }
   void move_cache_slot(size_t dest, size_t source) override {
     check_cache(dest);
     check_cache(source);
@@ -266,16 +296,10 @@ class CudaCacheStorage final : public ExpertCacheStorage {
     if (packed_fp4_) {
       auto* destination = execution_ + execution_slot * memory_.execution_slot_bytes;
       auto* source = cache_ + first * memory_.cache_slot_bytes;
-      Fp4ExpertDestination out;
-      const std::array<MatrixLayout, 3> matrices{full_.gate, full_.up, full_.down};
-      for (size_t m = 0; m < matrices.size(); ++m) {
-        out.payload[m] = destination + matrices[m].payload_offset;
-        out.scales[m] = destination + matrices[m].scales_offset;
-        out.globals[m] = matrices[m].global_offset ? reinterpret_cast<float*>(destination + *matrices[m].global_offset) : nullptr;
-      }
-      launch_moe_fp4_unpack(out, moe_fp4_packed_view(source, identity_.hidden,
-          identity_.intermediate / identity_.world, scale_group(), memory_.mx_packed_scales()), identity_.hidden,
-          identity_.intermediate / identity_.world, copy_stream_, scale_group());
+      if (identity_.native_mx) {
+        DGPP_CUDA_OK(cudaMemcpyAsync(destination + full_.allocation_bytes, source, memory_.cache_slot_bytes,
+                                     cudaMemcpyDeviceToDevice, copy_stream_));
+      } else unpack(destination, source, copy_stream_);
       return;
     }
     DGPP_CUDA_OK(cudaMemcpyAsync(execution_ + execution_slot * memory_.execution_slot_bytes,
@@ -286,6 +310,12 @@ class CudaCacheStorage final : public ExpertCacheStorage {
     check_native(execution_slot, first);
     for (size_t c = 0; c < layouts_.size(); ++c) wait_cache(first+c);
     Transfer transfer(*this);
+    if (identity_.native_mx) {
+      DGPP_CUDA_OK(cudaMemcpyAsync(cache_ + first * memory_.cache_slot_bytes,
+          execution_ + execution_slot * memory_.execution_slot_bytes + full_.allocation_bytes,
+          memory_.cache_slot_bytes, cudaMemcpyDeviceToDevice, copy_stream_));
+      return;
+    }
     if (packed_fp4_) {
       pack(cache_ + first * memory_.cache_slot_bytes,
            execution_ + execution_slot * memory_.execution_slot_bytes);
@@ -314,6 +344,11 @@ class CudaCacheStorage final : public ExpertCacheStorage {
     if (record.key.chunk >= copies_.size()) throw std::invalid_argument("expert CUDA cache: native chunk index");
     auto* dest = cache_ + cache_slot * memory_.cache_slot_bytes;
     const auto* source = execution_ + execution_slot * memory_.execution_slot_bytes;
+    if (identity_.native_mx) {
+      DGPP_CUDA_OK(cudaMemcpyAsync(dest, source + full_.allocation_bytes, memory_.cache_slot_bytes,
+                                   cudaMemcpyDeviceToDevice, copy_stream_));
+      return;
+    }
     // The gather overwrites every tensor byte; allocation padding is never
     // consumed by a matrix kernel or included in a reconstructed tensor.
     if (gpu_scatter_) {
@@ -340,9 +375,10 @@ class CudaCacheStorage final : public ExpertCacheStorage {
   void retire_execution(size_t slot) override {
     DGPP_CUDA_OK(cudaEventRecord(execution_readers_.at(slot), stream_));
   }
+  bool supports_mapped_native() const override { return mapped_native_; }
   bool supports_chunk_direct() const override { return chunk_direct_; }
   const uint8_t* staging_data(std::span<const uint8_t> bytes) const override {
-    if (!chunk_direct_) throw std::logic_error("expert CUDA cache: chunk-direct disabled");
+    if (!chunk_direct_ && !mapped_native_) throw std::logic_error("expert CUDA cache: mapped staging disabled");
     return mapped_.at(staging_index(bytes.data()));
   }
   void bind_chunk_sources(size_t slot, std::span<const uint8_t* const> sources) override {
@@ -434,6 +470,18 @@ class CudaCacheStorage final : public ExpertCacheStorage {
     return index;
   }
   int scale_group() const { return identity_.format == Format::kNvfp4 ? 16 : 32; }
+  void unpack(uint8_t* destination, uint8_t* source, cudaStream_t stream) const {
+    Fp4ExpertDestination out;
+    const std::array<MatrixLayout, 3> matrices{full_.gate, full_.up, full_.down};
+    for (size_t m = 0; m < matrices.size(); ++m) {
+      out.payload[m] = destination + matrices[m].payload_offset;
+      out.scales[m] = destination + matrices[m].scales_offset;
+      out.globals[m] = matrices[m].global_offset ? reinterpret_cast<float*>(destination + *matrices[m].global_offset) : nullptr;
+    }
+    launch_moe_fp4_unpack(out, moe_fp4_packed_view(source, identity_.hidden,
+        identity_.intermediate / identity_.world, scale_group(), memory_.mx_packed_scales()), identity_.hidden,
+        identity_.intermediate / identity_.world, stream, scale_group());
+  }
   void pack(uint8_t* destination, const uint8_t* source, ExpertProjection part = ExpertProjection::kAll) {
     Fp4ExpertSource in;
     const std::array<MatrixLayout, 3> matrices{full_.gate, full_.up, full_.down};
@@ -486,6 +534,7 @@ class CudaCacheStorage final : public ExpertCacheStorage {
   std::vector<cudaEvent_t> staging_done_, staging_readers_, execution_readers_, native_extent_readers_;
   uint64_t generation_ = 0;
   mutable uint64_t published_generation_ = 0;
+  bool mapped_native_ = false;
   bool chunk_direct_ = false;
   const uint8_t** chunk_sources_ = nullptr;
   std::vector<cudaEvent_t> metadata_done_;

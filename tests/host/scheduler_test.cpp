@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <set>
@@ -353,6 +354,21 @@ class FakeEngine : public SchedulerEngine {
     b.mtp_position = position;
     return b;
   }
+  bool supports_parking() const override { return true; }
+  void transfer_live_blocks(uint64_t op, int req, const std::vector<int64_t>& pages, bool restore) override {
+    const auto& live = live_.at(req);
+    require(static_cast<int64_t>(pages.size()) == blocks_for_tokens(live.prompt_tokens + live.returned - 1),
+            "parking must cover the committed tokens, including the partial block");
+    require(static_cast<int64_t>(pages.size()) <= live.held_blocks, "source or destination lacks reservation");
+    ops_.push_back(std::string(restore ? "READ:" : "WRITE:") + std::to_string(req));
+    disk_pending_.push_back({op, disk_latency_, !disk_fail_next_});
+    disk_fail_next_ = false;
+  }
+  void release_live_blocks(int req) override {
+    live_.at(req).held_blocks = 0;
+    live_.at(req).parked = true;
+    ops_.push_back("PARK:" + std::to_string(req));
+  }
   void disk_spill_begin(const dgpp::sched::SchedulerEngine::DiskSpill& sp) override {
     require(pinned_.count(sp.slot) != 0, "fake: spill of an empty arena slot");
     ops_.push_back("DS:" + std::to_string(sp.op) + ":" + std::to_string(sp.slot));
@@ -465,6 +481,7 @@ class FakeEngine : public SchedulerEngine {
     require(blocks_for_tokens(tokens) >= live.held_blocks,
             "fake: a reservation shrank");
     live.held_blocks = blocks_for_tokens(tokens);
+    live.parked = false;
   }
 
   std::vector<int32_t> step(int req) override {
@@ -508,7 +525,7 @@ class FakeEngine : public SchedulerEngine {
   void close(int req) override {
     require(live_.count(req) != 0,
             "fake: close on unopened slot " + std::to_string(req));
-    require(live_[req].held_blocks > 0,
+    require(live_[req].held_blocks > 0 || live_[req].parked,
             "fake: close with no reservation on slot " +
                 std::to_string(req) + " (double close?)");
     live_.erase(req);
@@ -525,6 +542,7 @@ class FakeEngine : public SchedulerEngine {
   };
   struct Live {
     Episode episode;
+    bool parked = false;
     int64_t held_blocks = 0;
     int64_t prompt_tokens = 0;
     size_t next_step = 0;
@@ -1099,6 +1117,36 @@ DGPP_TEST(scheduler_idle_prefill_budget_tracks_decode_retirement) {
   require(sched.find("long")->generated == std::vector<int64_t>({20, 21}) &&
               sched.meters().prompt_tokens_computed == 25 && sched.meters().pool_blocks_in_use == 0,
           "resizing preserves completion, accounting and reservation release");
+}
+
+DGPP_TEST(scheduler_prefill_first_busy_budget_tracks_decode_retirement) {
+  ChunkFakeEngine engine;
+  engine.arm(0, {10, 11, 12}, 3);
+  engine.arm(1, {20, 21}, 2);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 4;
+  policy.prefill_idle_budget_tokens = 16;
+  policy.prefill_latency.prefill_first_quanta = 1;
+  Scheduler sched(&engine, {}, 0, policy);
+  const char* flag = std::getenv("DGPP_SCHED_PREFILL_FIRST_BUSY_BUDGET");
+  const bool busy = flag && flag[0] == '1' && flag[1] == '\0';
+
+  sched.submit(make_request("peer", 2, 3));
+  sched.tick();
+  sched.submit(make_request("reader", 41, 2));
+  sched.tick();
+  const int64_t first = busy ? 4 : 16;
+  require(sched.meters().prompt_tokens_computed == 2 + first &&
+              sched.find("peer")->status == Scheduler::Result::Status::kDone,
+          "prefill-first yields after the configured busy or idle quantum");
+  sched.tick();
+  require(sched.meters().prompt_tokens_computed == 2 + first + 16,
+          "the next reader advance uses the idle quantum after the decoder retires");
+  sched.run_to_completion();
+  require(sched.find("reader")->generated == std::vector<int64_t>({20, 21}) &&
+              sched.meters().prompt_tokens_computed == 43 &&
+              sched.meters().pool_blocks_in_use == 0 && sched.meters().mixed_steps == 0,
+          "the two quanta preserve exact work and release reservations");
 }
 
 DGPP_TEST(scheduler_idle_prefill_budget_applies_to_first_chunk_and_groups) {
@@ -1982,6 +2030,121 @@ std::vector<int32_t> long_script(int n) {
   return t;
 }
 
+DGPP_TEST(scheduler_privateKvParkingWaitsForCommitAndRestoresAheadOfNewAdmissions) {
+  for (int fault = 0; fault < 4; ++fault) {
+    FakeEngine engine(3, 6, 4, 2);
+    engine.set_prefix_arena(4, 4);
+    engine.set_disk(64, 1, 0, 4);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.mode = dgpp::sched::AdmissionPolicy::Mode::kParkOnPressure;
+    policy.window_tokens = 4;
+    Scheduler sched(&engine, {kEos}, 0, policy);
+    for (int slot = 0; slot < 3; ++slot) {
+      engine.arm(slot, long_script(12), 12);
+      engine.arm(slot, long_script(12), 12);
+    }
+    const auto submit = [&](const char* id) {
+      auto r = make_request(id, 4, 12);
+      r.no_cache = true;
+      sched.submit(std::move(r));
+    };
+    submit("a");
+    submit("b");
+    bool submitted = false, committed = false;
+    std::string parked_id;
+    if (fault == 1) engine.fail_next_disk_op();
+    for (int tick = 0; sched.has_pending() && tick < 200; ++tick) {
+      for (const auto& c : sched.poll_disk_completions()) sched.apply_disk_commits({{c.op, c.ok}});
+      sched.tick();
+      const std::string ops = engine.op_stream();
+      if (!submitted && ops.find("WRITE:") != std::string::npos) {
+        const int slot = ops.at(ops.find("WRITE:") + 6) - '0';
+        parked_id = slot == 0 ? "a" : "b";
+        require(ops.find("PARK:") == std::string::npos, "KV released before the journal commit");
+        if (fault == 2) sched.cancel(parked_id);
+        if (fault == 3) engine.fail_next_disk_op();
+        submit("c");
+        submitted = true;
+      }
+      if (ops.find("READ:") != std::string::npos) committed = true;
+      if (submitted && !committed && (fault == 0 || fault == 3))
+        require(engine.op_stream().find("P:2:") == std::string::npos, "new request bypassed the suspended one");
+      require(engine.pool_blocks_in_use() <= engine.pool_blocks_total(), "parking exceeded physical capacity");
+    }
+    require(submitted && !sched.has_pending(), "the pressure workload must park and drain");
+    require((fault != 0 && fault != 3) || committed, "expected a read from the slab");
+    for (size_t i = 0; i < sched.results().size(); ++i) {
+      const auto& r = sched.results()[i];
+      if (fault >= 2 && ((parked_id == "a" && i == 0) || (parked_id == "b" && i == 1))) {
+        require(r.reason == (fault == 2 ? Scheduler::Result::Reason::kCancelled : Scheduler::Result::Reason::kStorageError),
+                "failed/cancelled transfer must terminate only its owner");
+      } else {
+        const auto expected = long_script(12);
+        require(std::equal(r.generated.begin(), r.generated.end(), expected.begin(), expected.end()),
+                "suspension lost or duplicated output tokens");
+      }
+    }
+    require(engine.pool_blocks_in_use() == 0 && sched.meters().disk_pages_used == 0, "live transfer leaked pages");
+  }
+}
+
+DGPP_TEST(scheduler_tpParkingAtC8AndC16UsesWorldCommitAndExactOutput) {
+  for (int concurrency : {8, 16}) {
+    FakeEngine rank0(concurrency, 5 * concurrency, 8, concurrency);
+    FakeEngine rank1(concurrency, 5 * concurrency, 8, concurrency);
+    for (auto* rank : {&rank0, &rank1}) {
+      rank->set_prefix_arena(4, 8);
+      rank->set_disk(2048, 1, 0, rank == &rank0 ? 1 : 5);
+      for (int slot = 0; slot < concurrency; ++slot) rank->arm(slot, long_script(80), 80);
+    }
+    dgpp::sched::AdmissionPolicy policy;
+    policy.mode = dgpp::sched::AdmissionPolicy::Mode::kParkOnPressure;
+    policy.window_tokens = 32;
+    Scheduler a(&rank0, {kEos}, 0, policy), b(&rank1, {kEos}, 0, policy);
+    for (int i = 0; i < concurrency; ++i) {
+      auto r = make_request(std::to_string(i), 8, 80);
+      r.no_cache = true;
+      a.submit(r);
+      b.submit(r);
+    }
+    int peak = 0;
+    bool injected = false;
+    std::map<uint64_t, bool> awaiting_peer;
+    for (int tick = 0; a.has_pending() && tick < 4000; ++tick) {
+      for (auto c : a.poll_disk_completions()) awaiting_peer.emplace(c.op, c.ok);
+      for (auto c : b.poll_disk_completions()) {
+        const bool ok = awaiting_peer.at(c.op) && c.ok;
+        awaiting_peer.erase(c.op);
+        a.apply_disk_commits({{c.op, ok}});
+        b.apply_disk_commits({{c.op, ok}});
+      }
+      a.tick();
+      b.tick();
+      peak = std::max(peak, a.meters().active);
+      require(rank0.pool_blocks_in_use() <= rank0.pool_blocks_total() &&
+              rank0.pool_blocks_in_use() == rank1.pool_blocks_in_use() &&
+              a.prefix_digest() == b.prefix_digest(), "TP parking diverged");
+      require(a.disk_cache().consistent(), "private pages overlap reusable prefix pages");
+      if (!injected && concurrency == 16 && a.meters().parks_completed > 0) {
+        rank1.fail_next_disk_op();
+        injected = true;
+      }
+    }
+    require(peak == concurrency && !a.has_pending() && !b.has_pending(), "C8/C16 did not drain");
+    require(a.meters().resumes_completed > 0 && a.meters().disk_pages_used == 0 &&
+            rank0.pool_blocks_in_use() == 0 && rank1.pool_blocks_in_use() == 0, "park/resume cleanup");
+    require(rank0.op_stream() == rank1.op_stream(), "TP ranks must publish the same operations");
+    int failed = 0;
+    for (const auto& r : a.results()) {
+      if (r.reason == Scheduler::Result::Reason::kStorageError) { ++failed; continue; }
+      const auto expected = long_script(80);
+      require(std::equal(r.generated.begin(), r.generated.end(), expected.begin(), expected.end()),
+              "concurrent park/resume lost or duplicated output");
+    }
+    require(failed <= (injected ? 1 : 0), "fault affected an unrelated request");
+  }
+}
+
 DGPP_TEST(scheduler_growOnDemand_admitsEarlyGrowsAtTickTopAndShedsTheYoungest) {
   // Pool 6 blocks of 4 tokens; two requests of prompt 4 + 12 steps (16
   // tokens = 4 blocks each). Full-reserve admits one at a time. Grow with
@@ -2801,7 +2964,7 @@ DGPP_TEST(prefixCache_nearestNamesWhereAMissedPromptDiverges) {
           "a ghost answers by prefix hash and position, not by the prompt's tail");
 }
 
-DGPP_TEST(scheduler_prefixCache_twoInterleavedConversationsKeepHittingUnderATightArena) {
+static void interleaved_conversations(int arena_slots) {
   // Two multi-turn conversations advancing in lockstep on a two-slot engine
   // with a six-slot arena (2026-09-07: the agent session's pattern —
   // several streams, each turn extending its predecessor's prompt). A
@@ -2810,11 +2973,12 @@ DGPP_TEST(scheduler_prefixCache_twoInterleavedConversationsKeepHittingUnderATigh
   // the new message); B rewrites the answer's tokens (a client stripping
   // the reasoning: the turn attaches at the previous prompt's deepest cut,
   // its assistant header, and re-prefills the rewritten answer too). Every
-  // turn after the first must hit even as the arena turns over: four
+  // echoed turn can use the retained EOS. Rewritten answers need a prompt
+  // cut, which competes with higher-priority EOS under pressure. Four
   // entries per round against six slots, two of them the live rolling
   // snapshots.
   FakeEngine engine(/*slots=*/2, /*total_blocks=*/400, /*block_tokens=*/4);
-  engine.set_prefix_arena(/*slots=*/6, /*align=*/4);
+  engine.set_prefix_arena(arena_slots, /*align=*/4);
   Scheduler sched(&engine, {kEos});
   constexpr int kHeader = 7;  // the assistant header: a boundary at the prompt's end
   struct Conv {
@@ -2870,8 +3034,9 @@ DGPP_TEST(scheduler_prefixCache_twoInterleavedConversationsKeepHittingUnderATigh
   }
   // Every turn after the first attached, at the expected position.
   const Scheduler::Meters m = sched.meters();
-  require(m.prefix_misses == 2 && m.prefix_hits == 6,
-          "two cold openings, six hits: misses " + std::to_string(m.prefix_misses) +
+  const bool tight = arena_slots == 6;
+  require(m.prefix_misses == (tight ? 4 : 2) && m.prefix_hits == (tight ? 4 : 6),
+          "interleaved conversation misses " + std::to_string(m.prefix_misses) +
               " hits " + std::to_string(m.prefix_hits));
   std::vector<int64_t> attached;
   {
@@ -2884,13 +3049,24 @@ DGPP_TEST(scheduler_prefixCache_twoInterleavedConversationsKeepHittingUnderATigh
       }
   }
   std::vector<int64_t> want(expect_attach.begin(), expect_attach.end() - 2);  // the last round's expectation is for a turn never sent
+  // Without thread IDs the two rewritten follow-ups lose their intermediate
+  // prompt cuts to retained EOS entries in the six-slot arena.
+  if (tight) {
+    want.erase(want.begin() + 5);
+    want.erase(want.begin() + 3);
+  }
   std::sort(attached.begin(), attached.end());
   std::sort(want.begin(), want.end());
   std::string got_s, want_s;
   for (const int64_t x : attached) got_s += std::to_string(x) + " ";
   for (const int64_t x : want) want_s += std::to_string(x) + " ";
   require(attached == want, "attach positions: got " + got_s + "; expected " + want_s);
-  require(m.prefix_evictions > 0, "the arena turned over: " + std::to_string(m.prefix_evictions));
+  if (tight) require(m.prefix_evictions > 0, "the arena turned over");
+}
+
+DGPP_TEST(scheduler_prefixCache_twoInterleavedConversationsWithRewrittenAnswers) {
+  interleaved_conversations(6);
+  interleaved_conversations(16);
 }
 
 DGPP_TEST(scheduler_prefixCache_cancelledHistoryReusesOnlyMatchingCommittedPrefixes) {
@@ -6769,4 +6945,131 @@ DGPP_TEST(scheduler_adaptive_idle_arrival_keeps_the_full_first_token_allowance) 
   sched.tick();
   require(!sched.has_pending() && sched.meters().pool_blocks_in_use == 0,
           "calibration and unfinished readers release resources");
+}
+
+DGPP_TEST(scheduler_persists_true_system_cut_and_aligned_eos_tip) {
+  FakeEngine engine(1, 256, 4);
+  engine.set_prefix_arena(6, 4);
+  engine.set_disk(96);
+  engine.set_disk_persist(true);
+  engine.arm(0, {42, 42, 42, kEos}, 4);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefix_head_snapshots = true;
+  Scheduler sched(&engine, {kEos}, 0, policy);
+  auto req = make_cached_request("turn", counted_prompt(21), {5, 9, 17}, 4);
+  req.first_user = 9;
+  req.thread_key = "session";
+  sched.submit(req);
+  settle(sched, engine);
+  dgpp::sched::DiskCache::Header header;
+  std::vector<dgpp::sched::DiskCache::Record> records;
+  require(dgpp::sched::DiskCache::parse(engine.persisted_index(), &header, &records), "persisted index");
+  const auto has_cut = [&](int pos, dgpp::sched::PrefixBoundary kind, size_t owners) {
+    return std::any_of(records.begin(), records.end(), [&](const auto& r) {
+      return r.position == pos && r.retention.boundary == kind && r.retention.turns.size() == owners;
+    });
+  };
+  using dgpp::sched::PrefixBoundary;
+  require(has_cut(8, PrefixBoundary::kSystem, 0), "system cut at first user");
+  require(has_cut(16, PrefixBoundary::kIntermediate, 1), "deepest saved prefill");
+  require(has_cut(24, PrefixBoundary::kEos, 1), "EOS at committed decode frontier");
+}
+
+DGPP_TEST(scheduler_single_row_mixed_step_never_arms_speculative_snapshot) {
+  struct SingleMixed : AdmissionFairEngine {
+    int arms = 0, mixed = 0;
+    bool mixed_step_can_hop() const override { return false; }
+    bool can_mix_prefill(int, const std::vector<int>& decoders) const override { return !decoders.empty(); }
+    void prefix_arm_hop(int req, int slot, int64_t pos) override {
+      ++arms;
+      AdmissionFairEngine::prefix_arm_hop(req, slot, pos);
+    }
+    MixedProgress advance_prefill_and_step(int req, int64_t budget, const std::vector<int>& decoders) override {
+      require(arms == 0, "single-row mixed step armed for an interior hop");
+      ++mixed;
+      return {advance_prefill(req, budget), step_batch(decoders)};
+    }
+  } engine;
+  engine.set_prefix_arena(8, 4);
+  engine.set_step_tokens_max(4);
+  engine.arm(0, std::vector<int32_t>(16, 10), 16);
+  engine.arm(1, {20}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_early_admission = true;
+  policy.prefill_budget_tokens = 32;
+  Scheduler sched(&engine, {}, 0, policy);
+  sched.submit(make_request("decoder", 5, 16));
+  sched.tick();
+  // The first mixed step starts off-grid. Normal speculative steps still
+  // advertise a three-token hop on this engine.
+  engine.arms = 0;
+  sched.submit(make_request("reader", 95, 1));
+  sched.tick();
+  require(engine.mixed > 0 && sched.meters().prefix_skipped_hop_mismatch == 0, "exercised the mixed step");
+}
+
+DGPP_TEST(scheduler_prefill_first_bounds_both_decode_and_reader_deferral) {
+  struct Engine : AdmissionFairEngine {
+    bool can_mix_prefill(int, const std::vector<int>&) const override {
+      throw std::logic_error("prefill-first attempted a mixed walk");
+    }
+  } engine;
+  engine.arm(0, std::vector<int32_t>(90, 11), 90);
+  engine.arm(1, std::vector<int32_t>(12, 12), 12);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_early_admission = true;
+  policy.prefill_budget_tokens = 32;
+  policy.prefill_latency.prefill_first_quanta = 2;
+  Scheduler sched(&engine, {}, 0, policy);
+  sched.submit(make_request("decoder", 4, 90));
+  sched.tick();
+  const auto before = engine.decoded[0];
+  sched.submit(make_request("reader", 384, 12));
+  sched.tick();
+  require(engine.decoded[0] == before, "reader receives one uninterrupted quantum");
+  sched.tick();
+  require(engine.decoded[0] == before + 1, "old decoder reaches bounded service");
+  const auto prefill = sched.meters().prompt_tokens_computed;
+  sched.tick();
+  require(engine.decoded[0] == before + 1 && sched.meters().prompt_tokens_computed > prefill,
+          "a partial batch yields back to the unfinished reader after one pass");
+  sched.run_to_completion();
+  require(sched.meters().mixed_steps == 0 && sched.find("reader")->steps_done == 12, "both complete");
+}
+
+DGPP_TEST(scheduler_full_decode_burst_can_yield_when_the_batch_shrinks) {
+  AdmissionFairEngine engine(1000, 9);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_early_admission = true;
+  policy.prefill_budget_tokens = 32;
+  policy.prefill_latency.prefill_first_quanta = 1;
+  Scheduler sched(&engine, {}, 0, policy);
+  for (int slot = 0; slot < 8; ++slot) {
+    const int steps = slot < 4 ? 4 : 16;
+    engine.arm(slot, std::vector<int32_t>(steps, slot+9), steps);
+    sched.submit(make_request("decoder-" + std::to_string(slot), 4, steps));
+  }
+  sched.tick();
+  require(sched.meters().active == 8 && sched.meters().tokens_generated == 16,
+          "eight prepared requests start decoding together");
+
+  engine.arm(8, {30, 31}, 2);
+  sched.submit(make_request("long-reader", 384, 2));
+  sched.tick();
+  const auto after_first_chunk = sched.meters().prompt_tokens_computed;
+  require(sched.meters().prefilling == 1 && engine.decoded[0] == 2,
+          "a full decode burst starts with a reader in flight");
+  sched.tick();
+  require(sched.meters().prompt_tokens_computed == after_first_chunk
+              && engine.decoded[0] == 3 && sched.meters().active == 5,
+          "one full-width continuation retires the four short decoders");
+  sched.tick();
+  const char* flag = std::getenv("DGPP_SCHED_RECHECK_DECODE_BURST");
+  const bool recheck = flag && flag[0] == '1' && flag[1] == '\0';
+  require(sched.meters().prompt_tokens_computed == after_first_chunk + (recheck ? 32 : 0),
+          "a narrower burst yields to the reader only with width recheck");
+  sched.run_to_completion();
+  require(sched.find("long-reader")->generated == std::vector<int64_t>({30,31})
+              && sched.meters().pool_blocks_in_use == 0,
+          "all readers and decoders finish with their reservations retired");
 }

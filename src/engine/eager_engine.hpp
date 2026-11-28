@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
+#include <span>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -84,6 +86,12 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
       model_->set_prefill_monitor(prefill_monitor());
   }
 
+  ~EagerEngineAdapter() override {
+    if (batch_draft_early_rows_)
+      DGPP_LOG_INFO("DSpark optional draft score: pruned {} groups and skipped {} complete calls",
+                    batch_draft_early_rows_, batch_draft_early_calls_);
+  }
+
   int max_concurrent_requests() const override { return slots_; }
   void configure_eager_mtp(int depth, SpecPickRows pick_rows, bool schedule = false,
       float row_ms = 8, float base_ms = 28, float lambda = 0, int min_depth = 1, bool adapt = true) override {
@@ -92,11 +100,43 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
           depth + 1 > model_->max_decode_rows() || !pick_rows)
         throw std::invalid_argument("eager MTP: invalid model, depth or row picker");
       mtp_depth_ = depth;
+      if constexpr (requires { model_->set_eager_draft_outputs(depth, schedule, batched_neural_depth_); }) {
+        // Batched redrafting and the single-request confidence/lookup path
+        // have different cost curves. Cap only the batched neural walk.
+        const char* batch_cap = std::getenv("DGPP_DSV41_BATCH_DRAFT_DEPTH");
+        batched_neural_depth_ = depth;
+        if (batch_cap && std::string_view(batch_cap) != "0") {
+          const std::string_view cap(batch_cap);
+          if (cap.size() != 1 || cap.front() < '1' || cap.front() > '5')
+            throw std::invalid_argument("DGPP_DSV41_BATCH_DRAFT_DEPTH requires 0 or a depth from 1 to 5");
+          batched_neural_depth_ = std::min(depth, cap.front() - '0');
+        }
+        if constexpr (requires { model_->host_confidence(); }) {
+          const char* mode = std::getenv("DGPP_DSV41_BATCH_DRAFT_CONFIDENCE");
+          batched_draft_confidence_ = mode && std::string_view(mode) == "1" && model_->host_confidence();
+          if (batched_draft_confidence_) {
+            const char* minimum = std::getenv("DGPP_DSV41_BATCH_DRAFT_MIN_DEPTH");
+            if (minimum && std::string_view(minimum) == "1") batched_draft_min_depth_ = 1;
+            else if (minimum && std::string_view(minimum) != "2")
+              throw std::invalid_argument("DGPP_DSV41_BATCH_DRAFT_MIN_DEPTH requires 1 or 2");
+          }
+        }
+        const char* adaptive = std::getenv("DGPP_DSV41_ADAPT_NEURAL_DEPTH");
+        adaptive_neural_depth_ = 0;
+        if (adaptive && depth == 5 && !schedule) {
+          if (std::string_view(adaptive) == "1") adaptive_neural_depth_ = 1;
+          if (std::string_view(adaptive) == "2") adaptive_neural_depth_ = 2;
+          if (std::string_view(adaptive) == "3") adaptive_neural_depth_ = 3;
+          if (std::string_view(adaptive) == "4") adaptive_neural_depth_ = 4;
+          if (std::string_view(adaptive) == "5") adaptive_neural_depth_ = 5;
+        }
+      }
       mtp_pick_rows_ = std::move(pick_rows);
       if (!(row_ms > 0) || !(base_ms >= 0) || !(lambda >= 0) || min_depth < 1 || min_depth > depth)
         throw std::invalid_argument("eager MTP: invalid depth scheduler");
-      if constexpr (requires { model_->set_eager_draft_outputs(depth, schedule); })
-        model_->set_eager_draft_outputs(depth, schedule);
+      if constexpr (requires { model_->set_eager_draft_outputs(depth, schedule, batched_neural_depth_); })
+        model_->set_eager_draft_outputs(depth, schedule || adaptive_neural_depth_ >= 3 || batched_draft_confidence_,
+                                        batched_neural_depth_);
       mtp_schedule_ = schedule;
       mtp_row_ms_ = row_ms; mtp_base_ms_ = base_ms; mtp_min_depth_ = min_depth;
       mtp_lambda_floor_ = lambda > 0 ? lambda : verify_reservation_lambda(base_ms, row_ms);
@@ -107,15 +147,19 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
     }
   }
   void configure_eager_lookup(int nmin, int nstrong, int agree, int tail) override {
-    if (mtp_depth_ == 0 || nmin < 1 || nmin > 64 || nstrong < nmin || nstrong > 64 || agree < 0 ||
-        tail < 0 || tail > kSpecRows - 1 - mtp_depth_)
+    if (mtp_depth_ == 0 || nmin < 0 || nmin > 64 || nstrong < nmin || nstrong > 64 || agree < 0 ||
+        tail < 0 || tail > eager_verify_rows(*model_) - 1 - mtp_depth_)
       throw std::invalid_argument("eager lookup requires MTP and valid match thresholds");
     if (tail && mtp_schedule_) throw std::invalid_argument("eager lookup tail requires fixed MTP depth");
     if constexpr (kEagerMtp)
       if (mtp_depth_ + tail + 1 > model_->max_decode_rows())
         throw std::invalid_argument("eager lookup exceeds decode row capacity");
     lookup_tail_ = tail;
+    const char* confirmation = std::getenv("DGPP_DSV41_CONFIRMED_COPY");
+    confirm_long_copy_ = mtp_depth_ + tail > 31 && confirmation && std::string_view(confirmation) == "1";
     lookup_min_ = nmin;
+    const char* direct = std::getenv("DGPP_DSV41_LOOKUP_PROPOSALS");
+    direct_history_proposals_ = nmin > 0 && direct && direct[0] == '1';
     lookup_strong_ = nstrong;
     lookup_agree_ = agree;
   }
@@ -313,6 +357,10 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
     return MixedPrefillModel<Model> && prefill_chunk_alignment() > 0;
   }
   bool prefill_budget_per_reader() const override { return !MixedPrefillModel<Model>; }
+  bool mixed_step_can_hop() const override {
+    if constexpr (requires { model_->dflash2_enabled(); }) return model_->dflash2_enabled();
+    return false;
+  }
   bool can_mix_prefill(int req, const std::vector<int>& decoders) const override {
     return can_mix_prefill_group({req}, decoders);
   }
@@ -372,6 +420,20 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
           if (feeds[i].empty()) feeds[i].push_back(pending_[decoders[i]]);
           offsets[i] = row;
           row += static_cast<int>(feeds[i].size());
+        }
+        if constexpr (requires { model_->session_advance_draft(0, feeds.front()); }) {
+          if (mtp_depth_ > 0) {
+            for (size_t i = 0; i < decoders.size(); ++i) {
+              const int req = decoders[i];
+              // A newly prefilled slot still needs its pending token to append
+              // the final prompt hidden row. A redrafted slot already appended
+              // it. A mixed tick consumes that pending token in the target.
+              if (model_->session_draft_position(req) + 1 == model_->session_position(req))
+                model_->session_advance_draft(req, feeds[i]);
+              mtp_drafts_[req].clear();
+              state_[req].confirmed_copy = false;
+            }
+          }
         }
         const auto outputs = model_->session_prefill_verify_group(cursors, budgets, decoders, feeds);
         sched::SchedulerEngine::MixedGroupProgress result;
@@ -588,6 +650,23 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
   void disk_adopt(bool keep) override {
     if (tier_) tier_->adopt(keep);
   }
+  bool supports_parking() const override {
+    if constexpr (requires { Model::kLiveKvParking; }) return Model::kLiveKvParking && tier_ != nullptr;
+    return false;
+  }
+  void transfer_live_blocks(uint64_t op, int req, const std::vector<int64_t>& pages, bool restore) override {
+    if constexpr (requires { Model::kLiveKvParking; }) {
+      auto& pool = model_->pool();
+      if (static_cast<int64_t>(pages.size()) != pool.block_count_for_tokens(model_->session_position(req)) ||
+          static_cast<int64_t>(pages.size()) > pool.request_blocks(req))
+        throw std::logic_error("live KV transfer does not cover committed position");
+      tier_->transfer_live_blocks(op, pool.request_table_row(req), pages, restore);
+    } else SchedulerEngine::transfer_live_blocks(op, req, pages, restore);
+  }
+  void release_live_blocks(int req) override {
+    if constexpr (requires { Model::kLiveKvParking; }) model_->pool().release_request_blocks(req, model_->stream());
+    else SchedulerEngine::release_live_blocks(req);
+  }
   void reserve(int req, int64_t tokens) override {
     model_->session_reserve_blocks(req, tokens);
   }
@@ -789,6 +868,8 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
     }
   }
   void close(int req) override {
+    if (trace_batch_draft_confidence())
+      DGPP_LOG_INFO("draft confidence close: slot={}", req);
     state_.at(req).report_lookup_trials();
     state_.at(req).hop = {};
     mtp_drafts_.at(static_cast<size_t>(req)).clear();
@@ -814,7 +895,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
   // only when the local winner is forbidden. The row collective is shared
   // with the other verify/draft rows, without a per-token collective.
   sample::Candidate mtp_row_max(const DecodeOutputs& out, int row,
-                                const text::GrammarState* grammar) const {
+                                const text::GrammarState* grammar, int batch_offset = 0) const {
     const bool compact = !out.local_candidates.empty();
     const float* logits = compact ? nullptr : out.logits.data() + static_cast<size_t>(row) * out.lm_vocab_count;
     const auto best = compact ? out.local_candidates.at(row)
@@ -825,16 +906,24 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
     std::vector<float> downloaded;
     if (compact) {
       if constexpr (requires { model_->verification_sparse_max(row, mask.words.data(), mask.vocab, mask.allowed); }) {
-        if (auto winner = model_->verification_sparse_max(row, mask.words.data(), mask.vocab, mask.allowed))
+        if (auto winner = model_->verification_sparse_max(batch_offset + row, mask.words.data(), mask.vocab, mask.allowed))
           return *winner;
       }
       if constexpr (requires { model_->verification_logits_row(row); }) {
-        downloaded = model_->verification_logits_row(row);
+        downloaded = model_->verification_logits_row(batch_offset + row);
         logits = downloaded.data();
       } else throw std::logic_error("compact verification requires grammar row fallback");
     }
     return sample::local_masked_max(logits, out.lm_vocab_count, out.lm_vocab_begin,
                                     mask.constrained() ? mask.words.data() : nullptr, mask.vocab);
+  }
+
+  static bool trace_batch_draft_confidence() {
+    static const bool enabled = [] {
+      const char* value = std::getenv("DGPP_EAGER_DRAFT_CONFIDENCE_TRACE");
+      return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
   }
 
   // All target rows share one forward and one distributed row pick. Restore
@@ -861,8 +950,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
       std::vector<bool> eligible;
       for (int req : reqs) {
         auto& s = state_[req];
-        const int reasons = (!(s.params.temperature <= 0) ? 1 : 0) |
-            (s.report_logprobs ? 2 : 0) | (!s.bias.empty() ? 4 : 0) |
+        const int reasons = (s.report_logprobs ? 2 : 0) | (!s.bias.empty() ? 4 : 0) |
             (s.params.repetition_penalty != 1 ? 8 : 0) |
             (s.params.frequency_penalty != 0 ? 16 : 0) |
             (s.params.presence_penalty != 0 ? 32 : 0) |
@@ -870,7 +958,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
         eligible.push_back(reasons == 0);
         if (s.mtp_eligibility_reasons != reasons) {
           std::string why;
-          for (const auto& [bit, name] : {std::pair{1, "temperature"}, {2, "logprobs"},
+          for (const auto& [bit, name] : {std::pair{2, "logprobs"},
                {4, "logit_bias"}, {8, "repetition_penalty"}, {16, "frequency_penalty"},
                {32, "presence_penalty"}, {64, "context_limit"}})
             if (reasons & bit) { if (!why.empty()) why += ','; why += name; }
@@ -892,8 +980,11 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
         auto& drafts = mtp_drafts_[req];
         if (lookup_min_ && drafts.size() <= static_cast<size_t>(mtp_depth_)) {
           auto& slot = state_[req];
+          const size_t lookup_width = adaptive_neural_depth_ && lookup_tail_ && reqs.size() == 1
+                                          ? static_cast<size_t>(mtp_depth_ + lookup_tail_)
+                                          : drafts.size() + lookup_tail_;
           const int width = static_cast<int>(std::min<int64_t>(
-              drafts.size() + lookup_tail_, model_->max_context() - model_->session_position(req) - 1));
+              copy_limit(req, static_cast<int>(lookup_width)), model_->max_context() - model_->session_position(req) - 1));
           auto copy = slot.lookup.propose(slot.context, width, lookup_min_, lookup_strong_);
           if (lookup_tail_) {
             const size_t prefix = drafts.size();
@@ -908,27 +999,37 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
         if (drafts.size() > max_drafts) drafts.resize(max_drafts);
         feeds.back().insert(feeds.back().end(), drafts.begin(), drafts.end());
       }
+      std::vector<int64_t> trace_positions;
+      if (trace_batch_draft_confidence())
+        for (const int req : reqs) trace_positions.push_back(model_->session_position(req));
       const auto verify_begin = stamp();
       std::vector<int> offsets;
       std::vector<typename Model::Outputs> outputs;
+      // The sampler needs probabilities across the rank's vocabulary. A
+      // tile's argmax is sufficient only when every slot is greedy.
+      const bool need_logits = std::any_of(reqs.begin(), reqs.end(),
+          [&](int req) { return state_[req].params.temperature > 0; });
       if (reqs.size() == 1) {
         offsets.push_back(0);
-        if constexpr (requires { model_->session_verify_candidates(reqs[0], feeds[0]); }) {
+        if constexpr (requires { model_->session_verify_candidates(reqs[0], feeds[0], need_logits); }) {
           if (eligible[0] && feeds[0].size() > 1)
-            outputs.push_back(model_->session_verify_candidates(reqs[0], feeds[0]));
+            outputs.push_back(model_->session_verify_candidates(reqs[0], feeds[0], need_logits));
           else outputs.push_back(model_->session_verify(reqs[0], feeds[0]));
         } else outputs.push_back(model_->session_verify(reqs[0], feeds[0]));
+      } else if constexpr (requires { model_->session_verify_batch_candidates(reqs, feeds, &offsets); }) {
+        outputs = need_logits ? model_->session_verify_batch(reqs, feeds, &offsets)
+                              : model_->session_verify_batch_candidates(reqs, feeds, &offsets);
       } else outputs = model_->session_verify_batch(reqs, feeds, &offsets);
       const auto verify_end = stamp();
       std::vector<sample::Candidate> local;
       for (size_t i = 0; i < reqs.size(); ++i)
-        if (feeds[i].size() > 1) {
+        if (feeds[i].size() > 1 && state_[reqs[i]].params.temperature == 0) {
           if (state_[reqs[i]].grammar) {
             // Only the copy follows proposals. A forbidden proposal kills
             // that copy; the judge rejects it before any later row stands.
             auto after = *state_[reqs[i]].grammar;
             for (size_t r = 0; r < feeds[i].size(); ++r) {
-              local.push_back(mtp_row_max(outputs[i], static_cast<int>(r), &after));
+              local.push_back(mtp_row_max(outputs[i], static_cast<int>(r), &after, offsets[i]));
               if (r + 1 < feeds[i].size()) after.advance(feeds[i][r + 1]);
             }
           } else {
@@ -939,34 +1040,71 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
       const auto winners = local.empty() ? std::vector<int32_t>{} : mtp_pick_rows_(local);
       if (winners.size() != local.size()) throw std::runtime_error("eager MTP: row picker count mismatch");
       const auto pick_end = stamp();
+      Clock::duration additional_pick_time{};
       std::vector<SpecVerdict> verdicts(reqs.size());
       size_t at = 0;
       for (size_t i = 0; i < reqs.size(); ++i) {
-        if (feeds[i].size() > 1) {
+        auto& slot = state_[reqs[i]];
+        if (feeds[i].size() > 1 && slot.params.temperature > 0) {
+          const auto started = stamp();
+          verdicts[i] = judge_sampled_rows(outputs[i], feeds[i], [&](const DecodeOutputs& row) {
+            return decide(slot, row);
+          });
+          additional_pick_time += stamp() - started;
+        } else if (feeds[i].size() > 1) {
           std::vector<int32_t> rows(winners.begin() + at, winners.begin() + at + feeds[i].size());
           verdicts[i] = judge_verify(feeds[i], rows);
           at += feeds[i].size();
         } else verdicts[i].accepted = 1;
+        if (!trace_positions.empty())
+          DGPP_LOG_INFO("draft confidence verdict: slot={} pos={} slots={} fed={} accepted={}",
+                        reqs[i], trace_positions[i], reqs.size(), feeds[i].size() - 1, verdicts[i].accepted - 1);
         model_->session_rollback(reqs[i], verdicts[i].accepted, static_cast<int>(feeds[i].size()), offsets[i]);
       }
       std::vector<std::vector<int32_t>> fresh(reqs.size());
       for (size_t i = 0; i < reqs.size(); ++i) {
         const int req = reqs[i];
         auto& s = state_[req];
+        // A long prefix accepted by the target supplies evidence for the next
+        // history offer on this slot. A short or rejected run loses that credit.
+        s.confirmed_copy = verdicts[i].accepted > 16;
         if (feeds[i].size() > 1) {
           const auto& v = verdicts[i];
+          if (adaptive_neural_depth_ == 4 && reqs.size() == 1 && s.neural_offered &&
+              feeds[i].size() == static_cast<size_t>(1 + s.neural_offered)) {
+            // Only learn from complete neural offers. A copied or forced tail
+            // changes the cost and acceptance of this round.
+            s.recent_neural_tokens = s.recent_neural_tokens * (31.0 / 32) + v.accepted;
+            const double cost = 1 + (s.neural_offered - 3) * kExtraVerifyRowCost;
+            s.recent_neural_cost = s.recent_neural_cost * (31.0 / 32) + cost;
+          } else if (adaptive_neural_depth_ < 3 && reqs.size() == 1 && s.neural_offered &&
+                     feeds[i].size() > static_cast<size_t>(s.neural_offered)) {
+            const bool useful = v.accepted - 1 >= (s.neural_offered == 3 ? 3 : 4);
+            s.depth_credit = std::clamp(s.depth_credit + (useful ? 1 : -2), 0, 4);
+            if (adaptive_neural_depth_ == 2) {
+              const int accepted = std::min(s.neural_offered, v.accepted - 1);
+              s.neural_history[s.neural_cursor] = static_cast<uint8_t>(1 + accepted + (s.neural_offered == 5 ? 8 : 0));
+              s.neural_cursor = (s.neural_cursor + 1) % s.neural_history.size();
+            }
+          }
           fresh[i].assign(v.committed.begin() + 1, v.committed.end());
           fresh[i].push_back(v.next);
-          if (s.grammar)
+          // Sampled positions already advanced the grammar in decide().
+          if (s.grammar && s.params.temperature == 0)
             for (const auto token : fresh[i]) s.grammar->advance(token);
           for (size_t p = 0; p + 1 < feeds[i].size() && p < static_cast<size_t>(v.accepted); ++p) {
             ++spec_att_[p]; ++mtp_slot_attempts_[req][p];
             if (p + 1 < static_cast<size_t>(v.accepted)) { ++spec_acc_[p]; ++mtp_slot_accepts_[req][p]; }
           }
-        } else fresh[i].push_back(decide(s, outputs[i]));
+        } else {
+          const auto started = stamp();
+          fresh[i].push_back(decide(s, outputs[i]));
+          additional_pick_time += stamp() - started;
+        }
         pending_[req] = fresh[i].back();
         s.context.insert(s.context.end(), fresh[i].begin(), fresh[i].end());
       }
+      for (int req : reqs) state_[req].neural_offered = 0;
       if (mtp_schedule_ && mtp_adapt_) {
         int committed = 0, rows = 0;
         for (size_t i = 0; i < reqs.size(); ++i) { committed += fresh[i].size(); rows += feeds[i].size(); }
@@ -1008,7 +1146,8 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
                       "draft_ms={:.3f} verify_ms={:.3f} pick_ms={:.3f} state_ms={:.3f} total_ms={:.3f}",
             reqs.size(), fed, fed - reqs.size(), committed, committed - reqs.size(),
             ms(verify_begin - begin) + ms(end - redraft_begin), ms(verify_end - verify_begin),
-            ms(pick_end - verify_end), ms(redraft_begin - pick_end), ms(end - begin));
+            ms(pick_end - verify_end + additional_pick_time),
+            ms(redraft_begin - pick_end - additional_pick_time), ms(end - begin));
       }
       return fresh;
     }
@@ -1026,16 +1165,70 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
       for (size_t q = 0; q < reqs.size(); ++q)
         if (state_[reqs[q]].grammar)
           grammars[q] = std::make_unique<text::GrammarState>(*state_[reqs[q]].grammar);
+      [[maybe_unused]] auto draft_output = [&] {
+        if constexpr (requires { model_->draft_candidate_scope(static_cast<int>(reqs.size())); })
+          return model_->draft_candidate_scope(static_cast<int>(reqs.size()));
+        else return false;
+      }();
       auto out = model_->session_draft_batch(reqs, rows);
-      for (int c = 0; c < mtp_depth_; ++c) {
+      const float* mapped_confidence = nullptr;
+      if constexpr (requires { model_->host_confidence(); })
+        if (batched_draft_confidence_ && !mtp_schedule_) mapped_confidence = model_->host_confidence();
+      const int depth = batched_neural_depth_ ? batched_neural_depth_ : mtp_depth_;
+      // At C4/C8 a target row costs roughly 3 ms and aggregate decode
+      // delivers roughly 0.1 tokens/ms.
+      constexpr float kBatchRowValue = 0.30f;
+      static const bool soft_second = [] {
+        const char* value = std::getenv("DGPP_DSV41_BATCH_SOFT_SECOND");
+        return value && value[0] == '1' && value[1] == '\0';
+      }();
+      static const bool confidence_first = [] {
+        const char* value = std::getenv("DGPP_DSV41_MARKOV_CONFIDENCE_FIRST");
+        return value && value[0] == '1' && value[1] == '\0';
+      }();
+      static const bool early_stop = [] {
+        const char* value = std::getenv("DGPP_DSV41_BATCH_DRAFT_EARLY_STOP");
+        return value && value[0] == '1' && value[1] == '\0';
+      }();
+      for (int c = 0; c < depth; ++c) {
+        // Keep the default threshold for deeper rows. The optional
+        // second row needs the same cutoff at each of its three gates.
+        const float row_value = c == 1 && soft_second ? 0.225f : kBatchRowValue;
         if (c > 0) {
           std::vector<int64_t> tokens(reqs.size(), -1);
           bool any = false;
+          const bool optional = mapped_confidence && c == batched_draft_min_depth_ &&
+                                (c == 1 || early_stop);
+          bool stopped = false;
           for (size_t q = 0; q < reqs.size(); ++q) if (active[q]) {
+            // The minimum depth kept this prefix even if its survival
+            // missed the cutoff. An extension can only lower survival.
+            if (optional && !grammars[q] &&
+                scheduled_verify_depth(mapped_confidence + q * block, c, 1.0f, row_value) < c) {
+              active[q] = false;
+              stopped = true;
+              if (early_stop) ++batch_draft_early_rows_;
+              continue;
+            }
             tokens[q] = mtp_drafts_[reqs[q]].back(); any = true;
           }
-          if (!any) break;
-          out = model_->session_draft_chain_batch(tokens);
+          if (!any) {
+            if (early_stop && stopped) ++batch_draft_early_calls_;
+            break;
+          }
+          if constexpr (requires { model_->session_draft_chain_batch(tokens, std::span<const float>{}); }) {
+            if (confidence_first && mapped_confidence && c >= batched_draft_min_depth_ &&
+                reqs.size() <= Model::draft_score_gate_capacity) {
+              std::array<float, Model::draft_score_gate_capacity> rejected;
+              rejected.fill(std::numeric_limits<float>::quiet_NaN());
+              for (size_t q = 0; q < reqs.size(); ++q)
+                if (active[q] && !grammars[q])
+                  rejected[q] = conservative_rejected_logit(mapped_confidence + q * block, c, row_value);
+              out = model_->session_draft_chain_batch(tokens, std::span(rejected).first(reqs.size()));
+            } else
+              out = model_->session_draft_chain_batch(tokens);
+          } else
+            out = model_->session_draft_chain_batch(tokens);
         }
         if (mtp_schedule_) {
           DGPP_CUDA_OK(cudaMemcpyAsync(confidence.data(), model_->device_confidence(),
@@ -1045,6 +1238,12 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
             if (active[q] && c >= mtp_min_depth_ &&
                 scheduled_verify_depth(confidence.data() + q * block, c + 1, mtp_row_ms_,
                     static_cast<float>(std::max<double>(mtp_lambda_floor_, mtp_lambda_))) < c + 1)
+              active[q] = false;
+        } else if (mapped_confidence && c >= batched_draft_min_depth_) {
+          // The draft call has already synchronized the mapped logits.
+          for (size_t q = 0; q < reqs.size(); ++q)
+            if (active[q] && !grammars[q] &&
+                scheduled_verify_depth(mapped_confidence + q * block, c + 1, 1.0f, row_value) < c + 1)
               active[q] = false;
         }
         std::vector<sample::Candidate> local;
@@ -1058,21 +1257,33 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
         for (size_t q = 0; q < reqs.size(); ++q) if (active[q]) {
           const auto token = picks[at++];
           mtp_drafts_[reqs[q]].push_back(token);
+          if (trace_batch_draft_confidence() && mapped_confidence && !grammars[q])
+            DGPP_LOG_INFO("draft confidence offer: slot={} pos={} index={} logit={:.9g}",
+                          reqs[q], model_->session_position(reqs[q]), c + 1, mapped_confidence[q * block + c]);
           if (grammars[q]) grammars[q]->advance(token);
         }
       }
     }
   }
+  int copy_limit(int req, int width) const {
+    return confirm_long_copy_ && !state_[req].confirmed_copy ? std::min(width, 31) : width;
+  }
+
   void mtp_redraft(int req, const std::vector<int64_t>& rows) {
     if constexpr (kEagerMtp) {
       auto& drafts = mtp_drafts_[req];
+      auto& slot_state = state_[req];
+      slot_state.neural_offered = 0;
+      // Only neural drafts supply evidence for the next neural depth. A full
+      // prompt-history or grammar proposal still uses the entire verify block.
+      const bool adapt = adaptive_neural_depth_ && (!lookup_min_ || lookup_tail_ > 0);
+      const bool use_confidence = adapt && adaptive_neural_depth_ >= 3;
+      const bool wide = use_confidence || (adapt && (adaptive_neural_depth_ == 2 ?
+          slot_state.wide_has_value() : slot_state.depth_credit >= 3));
+      const int neural_depth = adapt && !wide ? 3 : mtp_depth_;
       if constexpr (requires { model_->session_advance_draft(req, rows); }) {
-        static const bool copy_block = [] {
-          const char* value = std::getenv("DGPP_DSV41_LOOKUP_PROPOSALS");
-          return value && value[0] == '1';
-        }();
-        const int width = mtp_depth_ + lookup_tail_;
-        if (copy_block && lookup_tail_ && model_->max_context() - model_->session_position(req) > width) {
+        const int width = copy_limit(req, mtp_depth_ + lookup_tail_);
+        if (direct_history_proposals_ && lookup_tail_ && model_->max_context() - model_->session_position(req) > width) {
           auto& slot = state_[req];
           const int threshold = std::max(16, lookup_strong_);
           auto copy = slot.lookup.propose(slot.context, width, threshold, threshold);
@@ -1105,15 +1316,53 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
           auto cursor = *grammar;
           std::vector<int32_t> literal;
           append_literal(cursor, literal);
-          if (int(literal.size()) >= mtp_depth_) {
+          if (int(literal.size()) >= neural_depth) {
             model_->session_advance_draft(req, rows);
             drafts = std::move(literal);
             return;
           }
         }
       }
+      int drafted_rows = 0, verify_depth = neural_depth;
+      const float* mapped = nullptr;
+      if constexpr (requires { model_->host_confidence(); })
+        if (use_confidence && model_->host_confidence())
+          mapped = model_->host_confidence() + static_cast<size_t>(req) * model_->confidence_rows();
+      const bool early_width = adaptive_neural_depth_ == 5 && mapped &&
+                               model_->session_draft_chain_fits(req, neural_depth - 2);
+      bool width_final = false;
       const auto pick_draft = [&](const DecodeOutputs& out) {
-        const auto token = mtp_pick_rows_({mtp_row_max(out, 0, grammar.get())}).at(0);
+        const auto best = mtp_row_max(out, 0, grammar.get());
+        int32_t token;
+        ++drafted_rows;
+        if (use_confidence && (drafted_rows == neural_depth || (early_width && drafted_rows >= 3))) {
+          const auto offset = static_cast<size_t>(req) * model_->confidence_rows();
+          const float* confidence = mapped;
+          // The eager draft output has already synchronized this stream to
+          // return its candidate. Mapped confidence is visible at that point.
+          if (!confidence) {
+            DGPP_CUDA_OK(cudaMemcpyAsync(mtp_confidence_.data(), model_->device_confidence() + offset,
+                                         neural_depth * sizeof(float), cudaMemcpyDeviceToHost, model_->stream()));
+            DGPP_CUDA_OK(cudaStreamSynchronize(model_->stream()));
+            confidence = mtp_confidence_.data();
+          }
+          if (adaptive_neural_depth_ == 4) {
+            const auto rate = slot_state.recent_neural_tokens / slot_state.recent_neural_cost;
+            verify_depth = std::max(1, scheduled_verify_depth(confidence, neural_depth,
+                                                             kExtraVerifyRowCost, static_cast<float>(rate)));
+          } else {
+            verify_depth = confidence_rate_depth(confidence, drafted_rows, neural_depth, kExtraVerifyRowCost);
+          }
+          // Piggyback the selected width on the final proposal pick so both
+          // ranks submit identical verification shapes even at a threshold.
+          const auto picks = mtp_pick_rows_({best, {verify_depth, 0.f}});
+          token = picks.at(0);
+          verify_depth = picks.at(1);
+          // Ties in the row pick choose the smaller ID. Any rank returning
+          // zero requires another proposal. Otherwise every rank is finished.
+          width_final = verify_depth > 0;
+          if (adaptive_neural_depth_ == 4) slot_state.neural_offered = verify_depth;
+        } else token = mtp_pick_rows_({best}).at(0);
         if (grammar) grammar->advance(token);
         return token;
       };
@@ -1125,11 +1374,26 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
       }();
       const auto first = model_->session_draft(req, rows);
       if (!mtp_schedule_) {
-        drafts.assign(static_cast<size_t>(mtp_depth_), -1);
+        drafts.assign(static_cast<size_t>(neural_depth), -1);
         drafts[0] = pick_draft(first);
-        chain_drafts(*model_, req, mtp_depth_, &drafts, [&](const DecodeOutputs& out) {
-          return pick_draft(out);
-        });
+        if (early_width) {
+          for (int c = 1; c < neural_depth && !width_final; ++c) {
+            const auto out = model_->session_draft_chain(req, drafts[c - 1], c - 1, c == 1, c + 1 == neural_depth);
+            drafts[c] = pick_draft(out);
+            if (width_final && c + 1 < neural_depth) model_->restore_chain_state(req);
+          }
+        } else {
+          chain_drafts(*model_, req, neural_depth, &drafts, pick_draft);
+        }
+        if (use_confidence) {
+          // The draft grammar advanced over all proposals. Rebuild the
+          // cursor at the retained prefix before extending a forced literal.
+          if (grammar && verify_depth < neural_depth) {
+            *grammar = *state_[req].grammar;
+            for (int i = 0; i < verify_depth; ++i) grammar->advance(drafts[i]);
+          }
+          drafts.resize(verify_depth);
+        } else if (adapt && int(drafts.size()) == neural_depth) slot_state.neural_offered = neural_depth;
         if (extend_literal) append_literal(*grammar, drafts);
         return;
       }
@@ -1157,7 +1421,38 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
       model_->restore_chain_state(req);
     }
   }
+  // Normalized to one four-row TP2 pass, with two extra target rows
+  // costing about 21% in the fixed-width serving comparison.
+  static constexpr double kExtraVerifyRowCost = 0.105;
   struct SlotState {
+    // Start with eight four-row rounds at 2.8 committed tokens per round.
+    double recent_neural_tokens = 22.4, recent_neural_cost = 8;
+    int depth_credit = 0, neural_offered = 0;
+    bool confirmed_copy = false;
+    std::array<uint8_t, 24> neural_history{};
+    size_t neural_cursor = 0;
+    bool wide_has_value() const {
+      int rounds = 0, first_three = 0, two = 0, three = 0, wide_three = 0, four = 0, five = 0;
+      for (const uint8_t entry : neural_history) {
+        if (!entry) continue;
+        const int accepted = (entry & 7) - 1;
+        ++rounds;
+        first_three += std::min(3, accepted);
+        two += accepted >= 2;
+        three += accepted >= 3;
+        wide_three += entry >= 8 && accepted >= 3;
+        four += accepted >= 4;
+        five += accepted >= 5;
+      }
+      if (rounds < 8) return false;
+      // A wider pass costs about 21% more on TP2 GB10. Estimate its two
+      // extra accepted positions conditional on reaching each one. Before
+      // observing a wider position, use the preceding position's hit rate.
+      const double p3 = double(three + 1) / (two + 2);
+      const double p4 = (four + 3 * p3) / (wide_three + 3);
+      const double p5 = (five + 3 * p4) / (four + 3);
+      return three * p4 * (1 + p5) > 0.21 * (rounds + first_three);
+    }
     LookupHistoryIndex lookup;
     struct LookupTrial {
       size_t position, prefix;
@@ -1349,15 +1644,21 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
 
   std::vector<std::unique_ptr<PrefillTask<Model>>> prefills_;
   int mtp_depth_ = 0;
+  int adaptive_neural_depth_ = 0, batched_neural_depth_ = 0;
+  bool batched_draft_confidence_ = false;
+  int batched_draft_min_depth_ = 2;
+  uint64_t batch_draft_early_rows_ = 0, batch_draft_early_calls_ = 0;
   bool mtp_schedule_ = false, mtp_adapt_ = true;
   int mtp_min_depth_ = 1;
   float mtp_row_ms_ = 8, mtp_base_ms_ = 28, mtp_lambda_floor_ = 0;
   double mtp_lambda_ = 0;
   std::vector<float> mtp_confidence_;
   SpecPickRows mtp_pick_rows_;
+  bool confirm_long_copy_ = false;
+  bool direct_history_proposals_ = false;
   int lookup_min_ = 0, lookup_strong_ = 8, lookup_agree_ = 2, lookup_tail_ = 0;
   std::vector<std::vector<int32_t>> mtp_drafts_;
-  std::vector<std::array<uint64_t, 8>> mtp_slot_attempts_, mtp_slot_accepts_;
+  std::vector<std::array<uint64_t, kMaxEagerVerifyRows - 1>> mtp_slot_attempts_, mtp_slot_accepts_;
   Model* model_;
   int slots_;
   bool prefill_group_ = false;  // serving explicitly enables supported grouped walks
@@ -1373,7 +1674,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
   std::vector<std::unique_ptr<DFlash2Speculator<Model>>> spec_;
   // The drafter's per-position acceptance counters, engine-wide: retired
   // drivers fold in here, live ones read on top (the MTP stats group).
-  uint64_t spec_att_[8] = {}, spec_acc_[8] = {};
+  uint64_t spec_att_[kMaxEagerVerifyRows - 1] = {}, spec_acc_[kMaxEagerVerifyRows - 1] = {};
 
   // The eligibility rule of step()'s spec branch, shared with step_batch:
   // the slot's verify-fed rows when it rides speculation this step (plain
@@ -1477,7 +1778,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
     sched::SchedulerEngine::MtpAcceptance a;
     if (mtp_depth_) {
       a.depth = mtp_depth_ + lookup_tail_;
-      for (int p = 0; p < 8; ++p) { a.attempts[p] = spec_att_[p]; a.accepts[p] = spec_acc_[p]; }
+      for (int p = 0; p < a.depth; ++p) { a.attempts[p] = spec_att_[p]; a.accepts[p] = spec_acc_[p]; }
       return a;
     }
     if constexpr (requires { model_->dflash2_drafts(); }) {
@@ -1499,7 +1800,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
     sched::SchedulerEngine::MtpAcceptance a;
     if (mtp_depth_) {
       a.depth = mtp_depth_ + lookup_tail_;
-      for (int p = 0; p < 8; ++p) {
+      for (int p = 0; p < a.depth; ++p) {
         a.attempts[p] = mtp_slot_attempts_.at(req)[p]; a.accepts[p] = mtp_slot_accepts_.at(req)[p];
       }
       return a;

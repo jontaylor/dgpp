@@ -597,8 +597,9 @@ FlashInfer 0.7.4 and Cutlass DSL 4.8.1/CUDA 13 installed:
 ```sh
 python scripts/export_b12x_moe.py --format nvfp4 --output DIR
 python scripts/export_b12x_moe.py --format mxfp4 --output DIR
-# Additional specialization for losslessly packed MXFP4 scales
-python scripts/export_b12x_moe.py --format mxfp4-nibble --output DIR
+# Two-Spark serving specialization for losslessly packed MXFP4 scales
+python scripts/export_b12x_moe.py --format mxfp4-nibble --pipeline-stages 5 \
+  --stream-weight-codes --nibble-decoder native-fp4 --output DIR
 ```
 
 Then configure CMake with `-DDGPP_B12X_AOT_DIR=DIR`. The exporter emits the AOT
@@ -611,6 +612,22 @@ contiguous chunks and E8M0 exponents in the inclusive range 112–127. The SSD
 reader checks the gate, up and down scales before publishing each read. For a
 checkpoint with a wider range, select byte scales with
 `DGPP_MX_PACKED_SCALES=0`. Split-singleton verification requires byte scales.
+
+For width-dependent W4A16 routing, export additional objects to the same AOT
+directory before configuring CMake. Use the base nibble export flags above
+and add `--decode-routing paired` or `--decode-routing direct`. Each export
+has its own symbol and can coexist with the base kernel.
+
+`DGPP_MX_ROUTE_TILES=paired` enables a 16-row reader for adjacent blocks of
+one expert when a forward exceeds eight rows. Smaller expert groups use the
+original eight-row reader inside the same kernel. The split-K tail keeps its
+original tiles and lock protocol. `direct` consumes the original top-six IDs
+for forwards of one through six rows. The GPU masks missing IDs and publishes
+demand as soon as routing completes. Later waves write the remaining slots.
+Both modes retain the separate FP32 weighted sum so each wave can finish
+independently. `adaptive` selects both specializations at their respective
+widths. `grouped` selects the base kernel at every width. A selected
+specialization requires its AOT object on both ranks.
 
 Prepared experts keep the existing payload order. Within each group of eight
 permuted scales, four bytes store the low four
@@ -2882,3 +2899,139 @@ The deployed guard keeps multi-request verification eager. A two-request
 serving check with different output limits completed successfully, including
 the remaining request switching to target graph replay after its peer
 finished. Captured multi-request verification remains unsupported.
+
+## Replay EXL3 route traffic from serving
+
+Set `DGPP_EXL3_RESIDENCY_TRACE` to a writable path prefix when launching the
+two-rank adaptive EXL3 deployment. Give each launch a new prefix. Each rank
+writes its own `.rN.bin` file, beginning with its actual startup mask, request
+window and decode-frequency setting. Every subsequent target-layer record
+contains the phase, rank-local monotonic timestamp, routed IDs in row order,
+numerical request owners (zero for padding), and the observed count of distinct
+cold experts before promotion. Both rank files are useful because the ranks
+have independent clocks and memory. Cache hits in the prompt prefix tier can
+skip model evaluation altogether. The trace covers the target expert work the
+server actually executed.
+
+Save two companion files along with each rank's trace. The metadata JSON's
+`expert_bytes_per_rank` array contains the gate, up and down trellis payload
+bytes for one expert shard in each target layer, in layer order. The comparison
+placement JSON contains the original flattened `resident` IDs. Its byte
+budget must match the deployment. The simulator reads the deployed mask from
+the binary trace itself. To build and run from the repository root:
+
+```bash
+c++ -O3 -std=c++20 -Isrc tools/replay_exl3_cache.cpp src/loaders/minijson.cpp -o /tmp/replay_exl3_cache
+/tmp/replay_exl3_cache routes.r0.bin trace-metadata.json original-r0.json
+```
+
+Replay each rank independently. For a live file, take a snapshot and pass
+`--live` to accept a partial final record. The writer can still hold its
+last few records in its stream buffer. Closed files should pass strict replay.
+To measure a selected interval beginning at a known rank-local monotonic
+timestamp, pass `--since-ns N`. Earlier events still update the simulated
+caches. On the public capture, each rank's `live-rN.json` contains
+`after_smoke_monotonic_ns` for excluding the deployment check from scoring.
+
+The CSV gives layer visits, visits requiring at least one read, distinct
+expert reads, and trellis payload bytes by policy and phase. Replay checks
+the deployed request-window policy against the observed cold count at **every
+complete visit**, including the unscored warm-up. It also runs the same policy
+from the original placement. The four LRU and LFU alternatives all start at
+the deployed mask. Layer-local variants retain that layer's byte budget.
+Global variants share the same total resident payload budget across all
+target layers on one rank and may evict multiple smaller shards for a larger one.
+
+Each visit charges a cold expert once, even if many rows selected it.
+All shards needed by the current visit stay protected until its end.
+Real demand admits a missed shard if sufficient unprotected space exists.
+Padding creates read demand and protects an in-use shard, while only real
+row assignments update recency or frequency. LRU uses the last layer visit
+that touched the expert. LFU counts real routed assignments during the shard's
+current residency and breaks ties by recency, then expert ID. The trace
+retains the underlying row assignments for other frequency or aging rules.
+
+Global replay assumes reusable bytes without allocator fragmentation. These
+estimates measure payload demand along the recorded routes and batching.
+Actual SSD service time, promotion cost, overlap and changes in future batch
+composition require a serving comparison.
+
+### Global LRU on the prepared TP2 EXL3 image
+
+Set `DGPP_EXL3_GLOBAL_LRU=1` on both ranks to use one target-expert cache
+per rank. This path uses the direct prefill reader, paged decode graphs and
+a coherent GPU that walks host page tables. The placement file seeds the
+cache and sets its resident payload budget. The startup memory plan counts
+that budget plus the existing staging allowance as the physical limit.
+
+Every logical target expert has a stable, page-aligned virtual address.
+The direct reader fills that address in file projection order. Completed
+expert groups can run while other reads continue. The kernel keeps the
+expert's original rotations. Eviction unlocks and discards the backing
+pages. Page rounding and temporary reads, including padding-only routes,
+count against the physical limit. If these consume the staging allowance,
+the policy evicts extra LRU entries to stay within the limit. The host needs
+sufficient locked-memory allowance for the backed pages.
+
+The host accounts for preceding hit-only layers before choosing victims.
+At a decode miss it uploads changed residency masks for later layers on
+the service stream before releasing the GPU gate. The stable addresses
+let captured expert view tables survive those evictions. Global LRU
+captures use `DGEXLRU1` and record the OS page size and staging allowance.
+The replay tool uses both values to reproduce the deployed miss count.
+
+`DGPP_EXL3_GLOBAL_LRU=decode75` uses the same pool, seed and staging allowance.
+An ordinary expert enters the protected queue on its second real decode-layer
+visit during one residency. Multiple rows on a visit count once. Prefill and
+padding do not earn protection. The queue holds up to 75% of the resident
+payload bytes and is shared across target layers. When a promotion exceeds
+the cap, the oldest protected expert returns to the ordinary queue and can
+earn protection again. Only decode refreshes the protected queue.
+
+Decode takes the oldest eligible ordinary victim. Prefill inspects the 64
+oldest eligible ordinary experts and selects the layer furthest forward in
+the cyclic layer order. The current layer has distance zero and the oldest
+expert wins ties. Both phases keep the active visit's experts. A protected
+expert can be evicted if every ordinary entry is in use. These captures
+use `DGEXDPR1`. The replay tool recognizes both global policies and checks
+the observed miss count at every visit.
+
+On the first public agent trace the runtime policy and independent
+payload-budget simulation agreed on the number of misses at all 298,487
+layer visits on each rank. The older request-window trace can log a decode
+miss ahead of earlier hit-only layers. Each complete decode pass in this
+capture contained exactly one visit to every target layer. Restoring their
+execution order changed the productive-decode estimate from 116.2 to
+116.1 GiB per rank. Against the request-window baseline the predicted
+read reduction was 615.6 GiB per rank for the initial cold prompt and
+343.9 GiB for decode through the first occurrence of the repeated tool
+call. At an assumed 6 GB/s per rank, that removes about 110 and 62 seconds
+of serial read work respectively. Only the portion exposed to the consumer
+can shorten service. GPU access through host page tables, eviction overhead,
+numerical parity and matched serving time still require a two-Spark run.
+
+### Decode protection serving qualification
+
+On two Sparks, the serving implementation matched the 75% policy simulator
+on the original agent trace and two later sampled captures, including the
+per-visit miss counts on each rank. A GPU fixture reproduced the resident
+expert output bit-for-bit across evictions and reloads.
+
+A three-turn C1 comparison used the same executable and starting placement
+in four fresh boots, in plain, protected, protected, plain order. Each boot
+processed a 31,195-token cold prompt followed by two prefix-cache hits. The
+tool-enabled requests used fixed seeds, temperature 1 and DSpark depth 5.
+All four runs matched output digests, expert routes and the 995 decode passes
+for 2,464 decode tokens. Both ranks used zero swap and their operation
+streams matched at each shutdown.
+
+Replaying the plain control predicted 0.48 GiB fewer decode reads per rank,
+about 86 ms of serialized transfer at 6 GB/s, and 0.60 GiB extra prefill
+reads. Live serving reproduced these byte counts. Decode expert reads per
+rank fell from 2,493 to 2,430, and passes without expert reads rose from
+214 to 233. The first turn saved zero decode reads. The third saved 66.
+The two protected runs delivered 36.73 and 36.62 engine decode tok/s. The
+plain controls delivered 36.58 and 36.09. Cold prefill took 18.12 and
+18.21 seconds with protection and 22.03 and 18.12 seconds with plain LRU.
+The observed speed change depends on the prompt and on how much miss service
+overlaps GPU work. This C1 comparison does not establish concurrent throughput.

@@ -52,6 +52,11 @@ struct BoundaryReducer {
   // Local graph segments inside an eager model, folding in place.
   virtual bool supports_graph_segments() const { return false; }
   virtual void graph_segment_begin(int) { throw std::logic_error("graph segments unsupported"); }
+  // Re-record an existing variant. The caller must finish all replay windows,
+  // retire their GPU work and eager folds, and destroy the variant's old exec
+  // before replacement. graph_segment_end() publishes the new plan.
+  virtual bool supports_graph_replacement() const { return false; }
+  virtual void graph_segment_replace(int /*variant*/) { throw std::logic_error("graph replacement unsupported"); }
   virtual void graph_segment_end() { throw std::logic_error("graph segments unsupported"); }
   virtual void graph_segment_arm(int) { throw std::logic_error("graph segments unsupported"); }
   virtual void graph_segment_finish() { throw std::logic_error("graph segments unsupported"); }

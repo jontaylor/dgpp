@@ -1,5 +1,6 @@
 #pragma once
 #include "loaders/direct_row_cache.hpp"
+#include "loaders/exl3_prefill_reader.hpp"
 // DeepSeek-V4.1-Flash weight loader using ResidentLayerStream (2026-09-13,
 // docs/deepseek_v41_flash_plan.md G3). The family supplies tensor
 // bindings, TP geometry and the builders for the release's own formats —
@@ -53,6 +54,8 @@
 
 namespace dgpp {
 
+struct Dsv41EngramSidecar;
+
 using Dsv41Residency = LoaderResidency;
 using Dsv41HeadSharding = LoaderHeadSharding;
 using Dsv41ReplicatedDigest = ReplicatedDigest;
@@ -105,6 +108,12 @@ struct Dsv41MoeResident {
   // matrix's own rows / cols carry its width, local_inter the widest);
   // the fp4 / fp8 members stay unset.
   std::vector<Exl3Matrix> experts_x;
+  int exl3_global_layer = -1;
+  std::unordered_map<std::string, std::shared_ptr<const uint8_t>> exl3_file_maps;
+  std::unordered_map<std::string, std::shared_ptr<expert::Exl3ShardFd>> exl3_read_fds;
+  std::vector<expert::Exl3Extent> exl3_extents;
+  std::vector<const uint8_t*> exl3_sources;  // immutable file extent for reload after eviction
+  std::vector<size_t> exl3_stage_offsets;  // one per projection, SIZE_MAX for resident weights
   Exl3Matrix shared_x[3];
   bool exl3() const { return !experts_x.empty(); }
   int n_experts = 0;
@@ -176,7 +185,9 @@ struct Dsv41GlobalsResident {
 class Dsv41EngramTableMmap {
  public:
   Dsv41EngramTableMmap(const std::string& path, uint64_t payload_begin, uint64_t scale_begin,
-                       int64_t rows, int head_dim, bool mxfp4 = false);
+                       int64_t rows, int head_dim, bool mxfp4 = false,
+                       std::span<const DirectRowCache::ScaleRows> rank_ranges = {},
+                       const std::string& packed_path = {});
   ~Dsv41EngramTableMmap();
   Dsv41EngramTableMmap(const Dsv41EngramTableMmap&) = delete;
   Dsv41EngramTableMmap& operator=(const Dsv41EngramTableMmap&) = delete;
@@ -313,9 +324,9 @@ class Dsv41LayerStream : public ResidentLayerStream<Dsv41LoaderFamily> {
   // The Engram tables mmap'ed from their shards (plan D5): built on the
   // first call from the shard mappings, so it must precede
   // release_sources(); the mappings outlive the release.
-  const Dsv41EngramTables& load_engram_tables();
+  const Dsv41EngramTables& load_engram_tables(const Dsv41EngramSidecar* sidecar = nullptr);
   std::shared_ptr<expert::ExpertStore> prepare_expert_image(const std::string& path,
-      uint64_t chunk_intermediate, bool include_draft, expert::IoMode mode);
+      uint64_t chunk_intermediate, bool include_draft, expert::IoMode mode, bool native_mx = false);
 
  protected:
   const std::string& image_dir() const override { return resident_image_dir(); }

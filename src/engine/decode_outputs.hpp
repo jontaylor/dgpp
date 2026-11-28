@@ -22,6 +22,7 @@
 #include <functional>
 #include <vector>
 
+#include "common/spec_limits.hpp"
 #include "sample/sampler.hpp"
 #include "text/tool_grammar.hpp"
 
@@ -45,6 +46,12 @@ namespace dgpp {
 constexpr int kDecodeRows = 8;
 constexpr int kDecodeRowsMax = 96;
 constexpr int kSpecRows = 8;  // 2026-09-30: the DFlash2 block (7 drafts + the pending token)
+
+template <class Model>
+constexpr int eager_verify_rows(const Model& model) {
+  if constexpr (requires { model.eager_verify_row_limit(); }) return model.eager_verify_row_limit();
+  return kSpecRows;
+}
 
 // One forward's rows as the engines read them.
 struct DecodeOutputs {

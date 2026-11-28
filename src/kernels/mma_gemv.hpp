@@ -106,7 +106,14 @@ void launch_mma_gemv_bf16_bf16(const uint16_t* act, size_t act_stride, const uin
 void launch_mma_gemv_bf16_f32(const uint16_t* act, size_t act_stride, const uint16_t* w,
                               float* out, int m, int n, int k, size_t out_stride,
                               cudaStream_t stream, void* ws = nullptr, size_t ws_bytes = 0);
-// The shape the kernel takes (k a multiple of 16, aligned pointers, m in range).
+// Score selected vocabulary columns for a single hidden row with the original
+// unsplit BF16 MMA chain. Nearby sorted rank-local columns share a weight tile.
+// Returns false when the full head needs a different reduction.
+bool try_mma_gemv_bf16_columns(const uint16_t* act, const uint16_t* weights,
+                               float* out, int n, int k, const int32_t* columns, int count,
+                               void* full_workspace, size_t full_workspace_bytes, cudaStream_t stream);
+
+// The shape the kernel takes (k a multiple of 64 and aligned pointers).
 bool mma_gemv_shape_ok(const void* w, const void* act, size_t act_stride, int m, int k);
 // The bf16 form over a weight's 12-bit companion (bf12_gemv.hpp; 2026-10-20,
 // the DeepSeek-V4.1 lm head): the decode forms (m <= kMmaGemvMaxRows) stage

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -526,6 +527,62 @@ DGPP_TEST(mhc_decode_rows_tiled_form_is_bitwise_the_fused_form) {
   }
 }
 
+DGPP_TEST(mhc_split_decode_matches_all_single_pass_outputs) {
+  auto cfg = real_config();
+  cfg.hidden = 5120;
+  cudaStream_t side;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+  for (int rows : {1, 4, 5, 8, 12, 16}) {
+    Case c = make_case(cfg, rows, 0xE180 + rows);
+    c.alloc();
+    const size_t gates = size_t(rows) * cfg.hc_mult;
+    const size_t coefficient_count = gates * (3 + cfg.hc_mult);
+    float* coefficients;
+    int* counters;
+    DGPP_CUDA_OK(cudaMallocManaged(&coefficients, coefficient_count * sizeof(float)));
+    DGPP_CUDA_OK(cudaMallocManaged(&counters, rows * sizeof(int)));
+    std::fill_n(counters, rows, 0);
+    for (size_t i = 0; i < gates; ++i) coefficients[i] = 0.1f + float(i % 9) * 0.09f;
+    dgpp::MhcSinglePass sp;
+    sp.pre_in = coefficients;
+    sp.pre_out = coefficients + gates;
+    sp.post_f32 = coefficients + 2 * gates;
+    sp.one_round_norm = true;
+    float* comb = coefficients + 3 * gates;
+    const auto bytes = [&] {
+      std::vector<char> output;
+      const auto append = [&](const void* ptr, size_t length) {
+        const char* data = static_cast<const char*>(ptr);
+        output.insert(output.end(), data, data + length);
+      };
+      append(c.d_mean, size_t(rows) * cfg.hidden * 2);
+      append(c.d_logits, size_t(rows) * cfg.coeff_rows() * sizeof(float));
+      append(coefficients + gates, (coefficient_count - gates) * sizeof(float));
+      append(c.d_post, gates * 2);
+      append(c.d_comb, gates * cfg.hc_mult * 2);
+      return output;
+    };
+    // Use distinct, nonzero scale values from fn as the RMSNorm weights.
+    dgpp::launch_mhc_compute_normed(c.d_streams, c.dev_w, cfg, nullptr, c.d_post, c.d_comb,
+        c.d_logits, c.d_fn, c.d_mean, 1e-5f, rows, nullptr, counters, true, &sp, true);
+    dgpp::launch_mhc_comb(c.d_logits, c.dev_w, cfg, c.d_comb, rows, nullptr, comb);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    const auto expected = bytes();
+    std::fill_n(coefficients + gates, coefficient_count - gates, -17.f);
+    std::fill_n(c.d_mean, size_t(rows) * cfg.hidden, uint16_t{0});
+    std::fill_n(c.d_logits, size_t(rows) * cfg.coeff_rows(), -17.f);
+    std::fill_n(c.d_post, gates, uint16_t{0});
+    std::fill_n(c.d_comb, gates * cfg.hc_mult, uint16_t{0});
+    sp.comb_f32 = comb;
+    dgpp::launch_mhc_split_decode(c.d_streams, c.dev_w, cfg, sp, c.d_fn, 1e-5f,
+        c.d_mean, c.d_post, c.d_comb, c.d_logits, counters, rows, nullptr, side);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    require(expected == bytes(), "split mHC changed a normed input or residual coefficient");
+    cudaFree(coefficients); cudaFree(counters); c.free_all();
+  }
+  cudaStreamDestroy(side);
+}
+
 DGPP_TEST(mhc_end_to_end_pipeline_is_deterministic) {
   // Real pipeline wiring: kernel's own post/comb feed its own update; two
   // full invocations must be bitwise identical (graph-capture premise).
@@ -663,6 +720,75 @@ DGPP_TEST(mhc_single_round_update_matches_oracle) {
     cudaFree(post); cudaFree(comb);
     c.free_all();
   }
+}
+
+DGPP_TEST(mhc_vector_update_matches_scalar_prefill) {
+  auto cfg = real_config();
+  cfg.hidden = 5120;
+  constexpr int tokens = 337;
+  Case c = make_case(cfg, tokens, 0x5F337);
+  c.alloc();
+  const int n = cfg.hc_mult;
+  float *post = nullptr, *comb = nullptr;
+  DGPP_CUDA_OK(cudaMallocManaged(&post, size_t(tokens) * n * sizeof(float)));
+  DGPP_CUDA_OK(cudaMallocManaged(&comb, size_t(tokens) * n * n * sizeof(float)));
+  Rng rng(337);
+  for (int i = 0; i < tokens * n; ++i) post[i] = static_cast<float>(rng.unit());
+  for (int i = 0; i < tokens * n * n; ++i) comb[i] = static_cast<float>(rng.unit());
+  for (const int rows : {1, 256, tokens}) {
+    const size_t count = size_t(rows) * n * cfg.hidden;
+    dgpp::launch_mhc_stream_update_f32(post, comb, c.d_sub, c.d_streams, c.d_streams_out, cfg, rows,
+                                       nullptr);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    const auto expected = read_back(c.d_streams_out, count);
+    DGPP_CUDA_OK(cudaMemset(c.d_streams_out, 0xff, count * sizeof(uint16_t)));
+    dgpp::launch_mhc_stream_update_f32(post, comb, c.d_sub, c.d_streams, c.d_streams_out, cfg, rows,
+                                       nullptr, true);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    require(read_back(c.d_streams_out, count) == expected, "vector update matches scalar BF16 bits");
+  }
+  cudaFree(post);
+  cudaFree(comb);
+  c.free_all();
+
+  const char* timing = std::getenv("DGPP_TEST_MHC_VECTOR_UPDATE_TIMING");
+  if (!timing || timing[0] != '1') return;
+  // The long-shape traffic is larger than L2. Bracket the vector launch
+  // with scalar timing in the same process, after warming each path.
+  constexpr int large = 4096, iterations = 12;
+  const size_t plane = size_t(large) * cfg.hidden;
+  uint16_t *sub = nullptr, *in = nullptr, *out = nullptr;
+  DGPP_CUDA_OK(cudaMalloc(&sub, plane * sizeof(uint16_t)));
+  DGPP_CUDA_OK(cudaMalloc(&in, plane * n * sizeof(uint16_t)));
+  DGPP_CUDA_OK(cudaMalloc(&out, plane * n * sizeof(uint16_t)));
+  DGPP_CUDA_OK(cudaMalloc(&post, size_t(large) * n * sizeof(float)));
+  DGPP_CUDA_OK(cudaMalloc(&comb, size_t(large) * n * n * sizeof(float)));
+  DGPP_CUDA_OK(cudaMemset(sub, 0x3f, plane * sizeof(uint16_t)));
+  DGPP_CUDA_OK(cudaMemset(in, 0x3f, plane * n * sizeof(uint16_t)));
+  DGPP_CUDA_OK(cudaMemset(post, 0x3f, size_t(large) * n * sizeof(float)));
+  DGPP_CUDA_OK(cudaMemset(comb, 0x3f, size_t(large) * n * n * sizeof(float)));
+  cudaEvent_t start, stop;
+  DGPP_CUDA_OK(cudaEventCreate(&start));
+  DGPP_CUDA_OK(cudaEventCreate(&stop));
+  const auto run = [&](bool vectorize) {
+    dgpp::launch_mhc_stream_update_f32(post, comb, sub, in, out, cfg, large, nullptr, vectorize);
+    DGPP_CUDA_OK(cudaEventRecord(start));
+    for (int i = 0; i < iterations; ++i)
+      dgpp::launch_mhc_stream_update_f32(post, comb, sub, in, out, cfg, large, nullptr, vectorize);
+    DGPP_CUDA_OK(cudaEventRecord(stop));
+    DGPP_CUDA_OK(cudaEventSynchronize(stop));
+    float ms = 0;
+    DGPP_CUDA_OK(cudaEventElapsedTime(&ms, start, stop));
+    std::printf("mHC update T4096 vector=%d mean_ms=%.5f\n", int(vectorize), ms / iterations);
+  };
+  for (bool mode : {false, true, false, true, false}) run(mode);
+  cudaEventDestroy(stop);
+  cudaEventDestroy(start);
+  cudaFree(comb);
+  cudaFree(post);
+  cudaFree(out);
+  cudaFree(in);
+  cudaFree(sub);
 }
 
 DGPP_TEST(mhc_collapse_normed_is_bitwise_the_finish_with_the_same_pre) {

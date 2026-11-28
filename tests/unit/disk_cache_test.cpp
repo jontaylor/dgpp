@@ -408,3 +408,76 @@ DGPP_TEST(disk_cache_pin_cap_stops_protecting_past_the_share) {
     require(d.consistent(), "consistent");
   }
 }
+
+DGPP_TEST(prefix_retention_two_threads_compaction_shared_tip_and_pressure) {
+  using dgpp::sched::PrefixBoundary;
+  using dgpp::sched::PrefixRetention;
+  PrefixCache cache({5, 1, 8});
+  const auto ids = counted(30);
+  const auto add = [&](int pos, PrefixRetention meta) {
+    return cache.insert(ids.data(), pos, cache.take_free_slot(), pos, {}, -1, "", meta);
+  };
+  const auto eos = PrefixBoundary::kEos, system = PrefixBoundary::kSystem;
+  const auto mid = PrefixBoundary::kIntermediate;
+  const int shared = add(20, {eos, {{7, 1}, {8, 2}}});
+  const int tip = add(9, {mid, {{7, 3}}});  // newer compacted thread 7
+  const int older = add(25, {eos, {{7, 1}}});
+  const int head = add(4, {system, {}});
+  const int body = add(12, {});
+  const PrefixRetention incoming{};
+  require(cache.evict_lru(nullptr, &incoming, 3) == body, "body gives way first");
+  require(cache.evict_lru(nullptr, &incoming, 3) < 0, "a body cannot displace any higher class");
+  require(cache.evict_lru() == head && cache.evict_lru() == older, "system then superseded EOS");
+  cache.retain(tip);
+  require(cache.evict_lru() == shared && cache.evict_lru() < 0, "an attached current tip is protected");
+}
+
+DGPP_TEST(disk_retention_admission_duplicate_promotion_and_restart) {
+  using dgpp::sched::PrefixBoundary;
+  using dgpp::sched::PrefixRetention;
+  DiskCache disk(config(4, 1, 0));  // two entries, each one blob page and one ids page
+  const auto ids = counted(16);
+  const auto save = [&](int pos, PrefixRetention meta) {
+    return disk.begin_spill(ids.data(), pos, -1, {}, 0, {}, 0, pos, pos, -1, "", meta);
+  };
+  auto old = save(12, {PrefixBoundary::kEos, {{7, 1}}});
+  require(old.ok, "old thread fits");
+  auto dup = save(12, {PrefixBoundary::kIntermediate, {{8, 2}}});
+  require(dup.duplicate && disk.entry(old.entry).retention.turns.size() == 2, "upgrade pending copy");
+  disk.commit_spill(old.entry);
+  auto head = save(4, {PrefixBoundary::kSystem, {}});
+  require(head.ok, "system fits");
+  disk.commit_spill(head.entry);
+  require(!save(3, {}).ok && disk.stats().evictions == 0, "less valuable write refused");
+  const auto bytes = disk.serialize();
+  DiskCache fresh(config(4, 1, 0));
+  const auto adopted = fresh.restore(bytes, [&](int64_t page, int64_t, void* dst) {
+    const int n = page == head.ids_page ? 4 : 12;
+    std::memcpy(dst, ids.data(), n * sizeof(int64_t));
+    return true;
+  });
+  require(adopted.entries == 2 && fresh.consistent(), "adopted both entries");
+  auto next = fresh.begin_spill(ids.data(), 8, -1, {}, 0, {}, 0, 3, 3, -1, "",
+                                {PrefixBoundary::kIntermediate, {{7, 3}}});
+  require(next.ok && next.evicted.size() == 1 && next.evicted[0].position == 4,
+          "older copy still serves thread 8 after restart");
+  fresh.commit_spill(next.entry);
+  require(fresh.consistent(), "after pressure");
+}
+
+DGPP_TEST(disk_retention_legacy_index_still_adopts) {
+  DiskCache disk(config(8, 1, 0));
+  const auto ids = counted(8);
+  auto plan = disk.begin_spill(ids.data(), 8, -1, {}, 0, {}, 0, 1, 1, -1, "legacy");
+  disk.commit_spill(plan.entry);
+  auto bytes = disk.serialize();
+  bytes[7] = '1';
+  bytes.resize(bytes.size() - 8);  // v1 has no boundary or owner count
+  DiskCache fresh(config(8, 1, 0));
+  auto adopted = fresh.restore(bytes, [&](int64_t, int64_t, void* dst) {
+    std::memcpy(dst, ids.data(), ids.size() * sizeof(int64_t));
+    return true;
+  });
+  require(adopted.entries == 1 && fresh.entry(0).key == "legacy" &&
+          fresh.entry(0).retention.turns.empty(), "legacy records keep pins and exact identity");
+}

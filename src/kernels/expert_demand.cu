@@ -6,7 +6,8 @@
 
 namespace dgpp {
 namespace {
-constexpr int E = 384, K = 6, M = 64, B = 8;
+constexpr int E = 384, K = ExpertDemand::ids_per_row, M = 64, B = 8;
+static_assert(ExpertDemand::max_packed_rows * K <= 1024);  // One block votes on the entire EXL3 packet.
 __global__ void layer_stamp_kernel(uint64_t* stamp) {
   dgpp_pdl_wait();
   unsigned long long now;
@@ -20,6 +21,10 @@ __device__ uint32_t load_system(const uint32_t* p) {
 }
 __device__ void store_system(uint32_t* p, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+__global__ void hit_progress_kernel(uint32_t* progress, uint32_t layers) {
+  dgpp_pdl_wait();
+  store_system(progress, layers);
 }
 // The graph and its miss service reuse the packet. On a miss the service stream
 // owns it until the host releases the mailbox, including its live route count.
@@ -47,6 +52,55 @@ __global__ void resident_gate_kernel(ExpertDemand* demand) {
   if (demand->serviced) {
     store_system(&demand->resident_done, 1);
     wait_for_service(demand);
+  }
+}
+
+__global__ void exl3_route_packet_kernel(const int32_t* ids, const uint8_t* resident, ExpertDemand* demand) {
+  dgpp_pdl_wait();
+  const int j = threadIdx.x;
+  const int expert = ids[j];
+  if (expert < 0 || expert >= E) asm volatile("trap;");
+  demand->ids[j] = expert;
+  // Every lane's ID store precedes the system-release notification by lane 0.
+  const bool missing = __syncthreads_or(resident[expert] == 0);
+  if (j == 0) {
+    if (missing) {
+      demand->resident_done = 0;
+      publish_miss(demand);
+    } else {
+      demand->serviced = 0;
+    }
+  }
+}
+
+// At most eight target rows. Each lane publishes one route, preserving
+// the residency mailbox handshake before any streamed wave reuses the packet.
+template<bool ResidentWave>
+__global__ void direct_ids_kernel(int32_t* routes, const uint64_t* table,
+                                  const int32_t* ids, ExpertDemand* demand, int rows) {
+  dgpp_pdl_wait();
+  const int j = threadIdx.x;
+  const bool live = j < rows * K;
+  const int e = live ? ids[j] : 0;
+  if (live && (e < 0 || e >= E)) asm volatile("trap;");
+  const bool missing = live && !table[e * 3];
+  if (live) {
+    demand->ids[j] = e;
+    routes[j] = missing ? -1 : e;
+  }
+  const bool any_missing = __syncthreads_or(missing);
+  if (!any_missing) {
+    if (j == 0) demand->serviced = 0;
+  } else {
+    if (j == 0) {
+      if constexpr (ResidentWave) demand->resident_done = 0;
+      publish_miss(demand);
+      if constexpr (!ResidentWave) wait_for_service(demand);
+    }
+    if constexpr (!ResidentWave) {
+      __syncthreads();
+      if (live) routes[j] = -1;
+    }
   }
 }
 
@@ -163,19 +217,34 @@ __global__ void packet_kernel(int32_t* routes, const uint64_t* table,
 }
 
 }
+void launch_expert_hit_progress(uint32_t* progress, uint32_t layers, cudaStream_t stream) {
+  hit_progress_kernel<<<1, 1, 0, stream>>>(progress, layers);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
 void launch_expert_layer_stamp(uint64_t* stamp, cudaStream_t stream) {
   layer_stamp_kernel<<<1,1,0,stream>>>(stamp);
   DGPP_CUDA_OK(cudaGetLastError());
 }
+void launch_exl3_route_packet(const int32_t* ids, const uint8_t* resident, ExpertDemand* demand,
+                              int rows, cudaStream_t stream) {
+  if (rows < 1 || rows > ExpertDemand::max_packed_rows || !ids || !resident || !demand)
+    throw std::invalid_argument("exl3_route_packet: expected 1..96 rows, IDs, residency mask and mailbox");
+  exl3_route_packet_kernel<<<1, rows * K, 0, stream>>>(ids, resident, demand);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
 void launch_expert_route_packet(int32_t* routes, const uint64_t* table,
                                const int32_t* ids, ExpertDemand* demand,
-                               int rows, cudaStream_t stream, bool resident_wave) {
+                               int rows, cudaStream_t stream, bool resident_wave, bool direct) {
+  if (rows > M) throw std::invalid_argument("MX route packet exceeds 64 rows");
   static const bool warp_packet = [] {
     const char* flag = std::getenv("DGPP_EXPERT_WARP_PACKET");
     return flag && flag[0] == '1';
   }();
   auto launch = [&]<bool ResidentWave>() {
-    if (warp_packet && rows * K <= 32)
+    if (direct) {
+      if (rows > 8) throw std::invalid_argument("direct route packet exceeds eight rows");
+      direct_ids_kernel<ResidentWave><<<1, 64, 0, stream>>>(routes, table, ids, demand, rows);
+    } else if (warp_packet && rows * K <= 32)
       warp_packet_kernel<ResidentWave><<<1, 32, 0, stream>>>(routes, table, ids, demand, rows);
     else
       packet_kernel<ResidentWave><<<1, threads, 0, stream>>>(routes, table, ids, demand, rows);

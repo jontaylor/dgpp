@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <numeric>
@@ -217,17 +218,22 @@ int main(int argc, char** argv) {
     Buffer<int32_t> candidates(size_t(rows) * candidate_blocks), candidate_counts(rows);
     Buffer<float> logits(size_t(rows) * stride);
     dgpp::csa2_prepare_kernel_smem();
+    const int64_t saved_stride = csa ? dgpp::csa2_source_score_stride(rows, stride) : 0;
+    const bool save_scores = saved_stride > 0;
+    Buffer<float> source_scores(save_scores ? size_t(rows) * saved_stride : 1);
+    dgpp::Csa2SourceScores saved;
+    if (save_scores) saved = {source_scores.p, saved_stride};
     auto candidate = [&] {
       dgpp::csa2_select_candidates_decode(dq.p, dw.p, dr.p, dp.p, rows, dt.p, blocks, dk.p, ds.p,
                                           ppb, 32, block_size, candidate_blocks,
                                           reinterpret_cast<uint64_t*>(ws.p), stride, candidates.p,
-                                          candidate_counts.p, stream);
+                                          candidate_counts.p, stream, saved);
     };
     auto listed = [&] {
       dgpp::csa2_select_listed_decode(dq.p, dw.p, dr.p, dp.p, rows, dt.p, blocks, dk.p, ds.p, ppb,
                                       32, candidates.p, candidate_blocks, candidate_counts.p,
                                       block_size, select_k, reinterpret_cast<uint64_t*>(ws.p),
-                                      stride, top.p, counts.p, stream);
+                                      stride, top.p, counts.p, stream, saved);
     };
     // Diagnostic: the unchanged prefill streaming selector over precomputed
     // scores. This is not a stage of the new decoder.
@@ -319,6 +325,12 @@ int main(int argc, char** argv) {
     DGPP_CUDA_OK(cudaGetDeviceProperties(&prop, 0));
     Buffer<uint4> eviction(std::max<size_t>(64ull << 20, 4ull * prop.l2CacheSize) / sizeof(uint4));
     std::vector<std::pair<std::string, std::function<void()>>> stages{{"dsa", dsa}};
+    if (family == "deepseek-encoder") {
+      stages.emplace_back("plain", [&] {
+        dgpp::csa2_select_plain_decode(dq.p, dw.p, dr.p, dp.p, rows, dt.p, blocks, dk.p, ds.p,
+                                      ppb, 32, select_k, top.p, counts.p, ws.p, stride, ctr.p, stream);
+      });
+    }
     if (csa)
       stages = {{"candidate", candidate},
                 {"restricted", listed},
@@ -350,11 +362,9 @@ int main(int argc, char** argv) {
           require(top.download() == expected_top, "repeat selection");
           require(counts.download() == expected_counts, "repeat selection counts");
         }
-        if (!csa) {
-          check_dsa();
-          dgpp::dsa_select_debug_phases(phases);
-        }
-        if (csa) std::fill(std::begin(phases), std::end(phases), uint64_t(0));
+        if (!csa) check_dsa();
+        if (name == "dsa") dgpp::dsa_select_debug_phases(phases);
+        else std::fill(std::begin(phases), std::end(phases), uint64_t(0));
         std::printf(
             "{\"family\":\"%s\",\"ctx\":%d,\"rows\":%d,\"stage\":\"%s\",\"cache\":\"%s\",\"graph\":"
             "%s,\"iters\":%d,\"median_us\":%.3f,\"min_us\":%.3f,\"max_us\":%.3f,\"dsa_last_block_"

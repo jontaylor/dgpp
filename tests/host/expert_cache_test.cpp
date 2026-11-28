@@ -101,6 +101,7 @@ struct Fixture {
 struct Control {
   size_t finishes = 0, retains = 0, staged_assemblies = 0, assembly_batches = 0;
   bool fail_copy = false, fail_finish = false, native = false;
+  size_t staging_retires = 0, binding_lookups = 0, transfer_joins = 0;
   std::function<void()> before_finish;
 };
 // Host byte reference, with precisely the same bounded slabs as the CUDA
@@ -114,6 +115,15 @@ class HostStorage final : public ExpertCacheStorage {
         cache_(memory.cache_slots * memory.cache_slot_bytes),
         execution_(memory.execution_slots * memory.execution_slot_bytes) {}
   const CacheMemory& memory() const override { return memory_; }
+  bool supports_mapped_native() const override { return id_.native_mx; }
+  void set_execution_context(void*) override {}
+  void join_cache_transfers() override { ++control_->transfer_joins; }
+  const uint8_t* cache_binding(size_t slot) const override {
+    ++control_->binding_lookups;
+    return cache_data(slot);
+  }
+  const uint8_t* staging_data(std::span<const uint8_t> bytes) const override { return bytes.data(); }
+  void retire_staging_reader(std::span<const uint8_t>) override { ++control_->staging_retires; }
   void retain(size_t slot, std::span<const uint8_t> bytes) override {
     ++control_->retains;
     if (control_->fail_copy) throw std::runtime_error("injected device copy failure");
@@ -131,6 +141,10 @@ class HostStorage final : public ExpertCacheStorage {
       require(*cache_slot < memory_.cache_slots, "source cache slab bound");
       host_bytes = std::span<const uint8_t>(cache_).subspan(*cache_slot * memory_.cache_slot_bytes, r.layout.allocation_bytes);
     }
+    if (id_.native_mx) {
+      std::copy(host_bytes.begin(), host_bytes.end(), execution(slot).begin());
+      return;
+    }
     scatter_chunk(r.layout, host_bytes, id_.hidden, id_.intermediate / id_.world, id_.format,
                   execution(slot), id_.rank * (id_.intermediate / id_.world));
   }
@@ -141,6 +155,10 @@ class HostStorage final : public ExpertCacheStorage {
   const uint8_t* execution_data(size_t slot) const override {
     require(slot < memory_.execution_slots, "execution pointer bound");
     return execution_.data() + slot * memory_.execution_slot_bytes;
+  }
+  const uint8_t* packed_execution_data(size_t slot) override {
+    if (id_.native_mx) return execution(slot).data();
+    return ExpertCacheStorage::packed_execution_data(slot);
   }
   const uint8_t* cache_data(size_t slot) const override {
     if (!control_->native) return nullptr;
@@ -270,6 +288,9 @@ DGPP_TEST(expert_cache_fractional_floor_initialization_exact_reconstruction_and_
             "staging, execution, chunk padding and unallocated tail reconcile to budget");
     const auto calls = f.store->stats().calls;
     require(calls == 8, "universal 50 percent coverage populated at startup");
+    const auto initial = cache.telemetry();
+    require(initial.total_chunks == 16 && initial.resident_chunks == 8 &&
+            initial.resident_bytes == 8 * memory.cache_slot_bytes, "fractional resident occupancy");
     for (size_t e = 0; e < 4; ++e) {
       auto lease = cache.acquire(e);
       check_bytes(lease, f);
@@ -475,6 +496,10 @@ DGPP_TEST(expert_cache_grouped_native_preparation_is_stable_and_retires_with_one
   require(cache.stats().requests == after.requests + 2 && cache.stats().native_hits == after.native_hits + 2 &&
           cache.observations() == observations + 3,
           "GPU hit accounting preserves unique executions and repeated route observations");
+  cache.record_native_hits(std::array<size_t, 2>{1, 0});
+  require(cache.stats().requests == after.requests + 4 && cache.stats().native_hits == after.native_hits + 4 &&
+              cache.observations() == observations + 5,
+          "the next layer visit counts the same resident experts again");
   require(after.native_packs == packed.native_packs && after.native_unpacks == packed.native_unpacks &&
               after.native_layout_copy_bytes == packed.native_layout_copy_bytes,
           "neighboring hot experts do not repeatedly unpack or relocate one another");
@@ -569,6 +594,7 @@ DGPP_TEST(expert_cache_whole_demand_reads_fill_cache_without_rereading_or_adapta
     cfg.planner.adaptation_bytes = 0;
     ExpertCache cache(f.store, cfg, host(f));
     cache.initialize();
+    require(cache.telemetry().resident_chunks == 0, "empty pool has zero resident chunks");
     for (size_t e : {size_t{0}, size_t{1}}) {
       cache.observe(std::vector<size_t>{e});
       auto lease = cache.acquire(e);
@@ -585,8 +611,10 @@ DGPP_TEST(expert_cache_whole_demand_reads_fill_cache_without_rereading_or_adapta
     require(f.store->stats().calls == calls + 4 && cache.stats().evictions == 1, "replacement reuses demand bytes and evicts one whole expert");
     require(cache.stats().demand_admissions == 3 && cache.stats().demand_admission_bytes == 12 * cache.memory().cache_slot_bytes,
             "demand admission bytes include aligned slots and are distinct from storage traffic");
-    require(cache.telemetry().resident_bytes <= cache.memory().cache_slots * cache.memory().cache_slot_bytes,
-            "demand replacement stays inside the common preallocated budget");
+    const auto occupied = cache.telemetry();
+    require(occupied.total_chunks == 16 && occupied.resident_chunks == 8 &&
+            occupied.resident_bytes == 8 * cache.memory().cache_slot_bytes,
+            "replacement reuses the eight occupied slots");
   }
 }
 
@@ -1102,5 +1130,128 @@ DGPP_TEST(expert_cache_single_miss_executes_at_retained_address) {
     auto native = cache.acquire(expert);
     require(native.packed_data() == packed, "next reader sees the same extent");
     check_bytes(native, f, expert);
+  }
+}
+
+DGPP_TEST(expert_cache_mapped_native_decode_retains_from_staging_after_first_use) {
+  Fixture f;
+  auto cfg = f.config(Policy::kWholeExpert);
+  auto& id = f.identity;
+  id.native_mx = true;
+  id.chunk_intermediate = id.intermediate / id.world;
+  auto layout = native_mx_record(id);
+  std::vector<RecordKey> keys;
+  for (uint32_t i = 0; i < 4; ++i) keys.push_back({0, i, 0, false});
+  const auto path = f.path + ".native-mx";
+  ExpertStoreBuilder builder(path, id, keys);
+  for (size_t i = 0; i < keys.size(); ++i)
+    builder.write(i, PackedChunk{layout, std::vector<uint8_t>(layout.allocation_bytes, 7+i)});
+  builder.finish();
+  auto store = std::make_shared<ExpertStore>(path, id, keys.size(), IoMode::kBuffered);
+  cfg.packed_fp4 = cfg.reads.require_mx_nibbles = cfg.mapped_native_decode = true;
+  cfg.planner.learn_load_cost = false;
+  cfg.reads.buffers = cfg.execution_slots = 2;
+  cfg.reads.staging_budget_bytes = cfg.reads.buffers * layout.record_bytes;
+  cfg.planner.budget_bytes = cfg.reads.staging_budget_bytes + 4 * f.expected().size() + 4 * layout.allocation_bytes;
+  auto ctl = std::make_shared<Control>();
+  ctl->native = true;
+  ExpertCache cache(store, cfg, host(f, ctl));
+  cache.initialize();
+  // The second wave reuses the first wave's two staging buffers.
+  for (const auto selected : {std::array<size_t,2>{0,1}, std::array<size_t,2>{2,3}}) {
+    const bool graph_layer = selected.front() == 2;
+    cache.observe(selected);
+    const size_t retained_before = ctl->retains;
+    cache.execute_ready(selected, [&](auto inputs, auto leases) {
+      require(ctl->retains == retained_before, "retention follows first-use submission");
+      for (size_t j = 0; j < inputs.size(); ++j) {
+        const auto* bytes = leases[j].packed_data();
+        const auto expert = selected[inputs[j]];
+        require(bytes[0] == 7+expert && bytes[layout.allocation_bytes-1] == 7+expert, "mapped source identity");
+      }
+    }, nullptr, {}, false, graph_layer);
+    std::array<const uint8_t*,2> bindings;
+    cache.prepared_addresses(selected, bindings, true);
+    require(ctl->binding_lookups == (graph_layer ? 2u : 0u), "only graph retention permits unjoined bindings");
+    cache.set_execution_context(nullptr);
+    require(ctl->transfer_joins == (graph_layer ? 1u : 0u), "join retained bytes before the next graph");
+    cache.prepared_addresses(selected, bindings, true);
+    require(ctl->binding_lookups == (graph_layer ? 2u : 0u), "stream handoff clears deferred publication");
+  }
+  require(ctl->retains == 4 && ctl->staging_retires == 4 && ctl->staged_assemblies == 0,
+          "one retention and reader fence per miss, zero scratch assemblies");
+  for (size_t i = 0; i < keys.size(); ++i)
+    require(cache.prepared_address(i) && *cache.prepared_address(i) == 7+i, "retained bytes survive staging reuse");
+}
+
+DGPP_TEST(expert_cache_native_wave_matches_sequential_admissions) {
+  const char* mode = std::getenv("DGPP_EXPERT_DIRECT_NATIVE_ADMISSION");
+  if (!mode || std::string_view(mode) != "2") dgpp::test::skip("requires direct admission mode 2");
+  Fixture f;
+  auto cfg = f.config(Policy::kWholeExpert);
+  f.identity.native_mx = true;
+  f.identity.chunk_intermediate = f.identity.intermediate / f.identity.world;
+  const auto layout = native_mx_record(f.identity);
+  const auto path = f.path + ".native-mx";
+  std::vector<RecordKey> keys;
+  for (uint32_t i = 0; i < 6; ++i) keys.push_back({0, i, 0, false});
+  ExpertStoreBuilder writer(path, f.identity, keys);
+  for (size_t i = 0; i < keys.size(); ++i)
+    writer.write(i, PackedChunk{layout, std::vector<uint8_t>(layout.allocation_bytes, 10+i)});
+  writer.finish();
+  auto store = std::make_shared<ExpertStore>(path, f.identity, keys.size(), IoMode::kBuffered);
+  cfg.packed_fp4 = cfg.reads.require_mx_nibbles = true;
+  cfg.planner.learn_load_cost = false;
+  cfg.planner.cooldown_routes = 3;
+  cfg.planner.decay_routes = 1e30;
+  cfg.reads.buffers = cfg.execution_slots = 2;
+  cfg.reads.staging_budget_bytes = 2 * layout.record_bytes;
+  cfg.planner.budget_bytes = cfg.reads.staging_budget_bytes + 4*f.expected().size() + 2*layout.allocation_bytes;
+  for (const bool mapped : {false, true}) {
+    cfg.mapped_native_decode = mapped;
+    auto ctl = std::make_shared<Control>();
+    ctl->native = true;
+    ExpertCache cache(store, cfg, host(f, ctl));
+    cache.initialize();
+    auto policy = cfg.planner;
+    policy.budget_bytes = 2 * layout.allocation_bytes;
+    ResidencyPlanner reference(policy, std::vector<ExpertSpec>(keys.size(), {{layout.allocation_bytes}, 1.0}));
+    const auto observe = [&](std::span<const size_t> ids) { cache.observe(ids); reference.observe(ids); };
+    const auto wave = [&](std::array<size_t,2> ids) {
+      observe(ids);
+      std::array<const uint8_t*,2> executed{};
+      cache.execute_ready(ids, [&](auto inputs, auto leases) {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+          const auto input = inputs[i];
+          const auto* bytes = leases[i].packed_data();
+          require(bytes[0] == 10+ids[input] && bytes[layout.allocation_bytes-1] == bytes[0], "wave first-use bytes");
+          executed[input] = bytes;
+        }
+      }, nullptr, {}, false, true);
+      for (const auto e : ids) {
+        auto plan = reference.propose_admission(e);
+        if (plan.load_bytes) reference.commit_admission(e, plan);
+      }
+      const auto& got = cache.residency();
+      const auto& expected = reference.current();
+      require(got.chunks == expected.chunks && got.generation == expected.generation &&
+              got.cache_bytes == expected.cache_bytes && got.load_bytes == expected.load_bytes &&
+              got.release_bytes == expected.release_bytes, "wave and sequential planner agree");
+      for (size_t e = 0; e < keys.size(); ++e) {
+        auto* bytes = cache.prepared_address(e);
+        require(bool(bytes) == bool(expected.chunks[e]), "victim binding removed");
+        if (bytes) require(*bytes == 10+e, "retained bytes at correct binding");
+      }
+      for (size_t i = 0; i < ids.size(); ++i)
+        if (!mapped && expected.chunks[ids[i]]) require(cache.prepared_address(ids[i]) == executed[i], "direct final slot");
+    };
+    observe(std::array<size_t,2>{0,1});
+    wave({0,1});                     // free space
+    wave({2,3});                     // both donors in cooldown
+    observe(std::array<size_t,2>{3,3});
+    wave({2,3});                     // tie rejects 2, 3 gets lowest-ID donor
+    observe(std::array<size_t,8>{4,5,4,5,4,5,4,5});
+    wave({4,5});                     // two different victims
+    require(cache.stats().native_admission_waves == 4 && ctl->retains == 5, "four waves, five admissions");
   }
 }

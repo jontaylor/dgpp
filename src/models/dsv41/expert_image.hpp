@@ -30,5 +30,5 @@ using Dsv41ExpertSources = std::unordered_map<std::string, const TensorInfo*>;
 std::shared_ptr<expert::ExpertStore> dsv41_prepare_expert_image(
     const std::string& path, const Dsv41TextConfig& cfg, std::string_view config_json,
     const Dsv41ExpertSources& tensors, int rank, int world, uint64_t chunk_intermediate,
-    bool include_draft, expert::IoMode mode);
+    bool include_draft, expert::IoMode mode, bool native_mx = false);
 }  // namespace dgpp

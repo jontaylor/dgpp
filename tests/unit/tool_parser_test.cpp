@@ -355,6 +355,32 @@ DGPP_TEST(tool_parser_incremental_text_has_linear_decode_work) {
   }
 }
 
+DGPP_TEST(tool_parser_dsml_long_argument_decodes_each_token_once) {
+  ToolCallParser::Options opts;
+  opts.start_in_reasoning = false;
+  for (const bool track : {false, true}) {
+    opts.track_tokens = track;
+    const std::string argument(4096, 'x');
+    const std::string block = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n"
+        "<｜DSML｜ parameter name=\"city\" string=\"true\">" + argument +
+        "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    auto ids = dsml_ids_of(block);
+    size_t decoded = 0;
+    ToolCallParser parser(dsml_markers(), [&](const std::vector<int64_t>& input) {
+      decoded += input.size();
+      require(decoded <= ids.size(), "long tool argument was decoded repeatedly");
+      return fake_decode(input);
+    }, weather_schemas(), opts);
+    std::vector<Event> events;
+    for (const auto id : ids) parser.feed(id, &events);
+    parser.finish(&events);
+    require(events.size() == 1 && events[0].kind == Kind::kToolCall &&
+            events[0].call.name == "weather" &&
+            events[0].call.arguments == "{\"city\": \"" + argument + "\"}",
+            "the full argument reaches the tool");
+  }
+}
+
 DGPP_TEST(tool_parser_incremental_dsml_preserves_partial_token_spans) {
   // Tokens can contain both visible text and a held block prefix. Include
   // UTF-8 split between tokens and a skipped token between its two halves.

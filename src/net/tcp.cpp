@@ -136,6 +136,21 @@ void TcpConn::set_io_deadline_ms(int ms) {
   ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+void TcpConn::set_receive_wait(int timeout_ms, int busy_us) {
+  if (timeout_ms <= 0 || busy_us < 0)
+    throw std::invalid_argument("invalid receive timeout or NAPI polling budget");
+  timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+  if (::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
+    throw std::runtime_error("setting journal receive timeout: " + errno_text());
+  if (!busy_us) return;
+#ifdef SO_BUSY_POLL
+  if (::setsockopt(fd_, SOL_SOCKET, SO_BUSY_POLL, &busy_us, sizeof(busy_us)) < 0)
+    throw std::runtime_error("setting journal NAPI polling budget: " + errno_text());
+#else
+  throw std::runtime_error("SO_BUSY_POLL is unavailable on this system");
+#endif
+}
+
 bool TcpConn::write_all(const void* data, size_t len) {
   const auto* bytes = static_cast<const unsigned char*>(data);
   size_t done = 0;

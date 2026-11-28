@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -135,6 +137,7 @@ static void append_latency_tuning(std::string& out, const sched::PrefillLatencyT
   if (tuning.growth_factor != defaults.growth_factor) out += ",\"pfgrow\":" + std::to_string(tuning.growth_factor);
   if (tuning.recovery_pct != defaults.recovery_pct) out += ",\"pfrec\":" + std::to_string(tuning.recovery_pct);
   if (tuning.initial_tokens != defaults.initial_tokens) out += ",\"pfstart\":" + std::to_string(tuning.initial_tokens);
+  if (tuning.prefill_first_quanta) out += ",\"pffirst\":" + std::to_string(tuning.prefill_first_quanta);
   if (tuning.idle_floor_tokens != defaults.idle_floor_tokens) out += ",\"pfifloor\":" + std::to_string(tuning.idle_floor_tokens);
 }
 
@@ -174,6 +177,14 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
         out += "]";
       }
       if (r.no_cache) out += ",\"nc\":1";
+      if (!r.thread_key.empty()) {
+        out += ",\"thread\":";
+        append_json_string(&out, r.thread_key);
+      }
+      if (r.first_user >= 0) {
+        out += ",\"first_user\":";
+        append_json_int(&out, r.first_user);
+      }
       if (!r.cache_key.empty()) {
         out += ",\"ck\":";
         append_json_string(&out, r.cache_key);
@@ -686,6 +697,7 @@ static sched::PrefillLatencyTuning read_latency_tuning(const dgpp::minijson::Val
   if (record.find("pfgrow")) tuning.growth_factor = optional_policy_integer(record, "pfgrow", 2, 4);
   if (record.find("pfrec")) tuning.recovery_pct = optional_policy_integer(record, "pfrec", 1, 100);
   if (record.find("pfstart")) tuning.initial_tokens = optional_policy_integer(record, "pfstart", 1, 1 << 30);
+  tuning.prefill_first_quanta = optional_policy_integer(record, "pffirst", 0, 16);
   if (record.find("pfifloor")) tuning.idle_floor_tokens = optional_policy_integer(record, "pfifloor", 0, 1 << 30);
   return tuning;
 }
@@ -994,7 +1006,7 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (!(s.lookup_nmin >= 1 && s.lookup_nstrong >= s.lookup_nmin && s.lookup_agree >= 0))
       throw std::runtime_error("worker settings: lookup thresholds must satisfy 1 <= lkn <= lks");
     if (s.world < 2 || s.max_concurrency < 1 || s.kv_capacity < 1 ||
-        (s.admission != "full" && s.admission != "grow") ||
+        (s.admission != "full" && s.admission != "grow" && s.admission != "park") ||
         !latent_format_from_string(s.kv_dtype) ||
         (s.ngram_table != "resident" && s.ngram_table != "mmap") ||
         (s.dense_weights != "checkpoint" && s.dense_weights != "fp8") ||
@@ -1017,7 +1029,7 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (const dgpp::minijson::Value* adm = v.find("adm")) {
       const dgpp::minijson::Value& win = field(v, "win", "warm");
       if (!adm->is_number() || !win.is_number() || adm->as_int() < 0 ||
-          adm->as_int() > 1 || win.as_int() < 1)
+          adm->as_int() > static_cast<int>(sched::AdmissionPolicy::Mode::kParkOnPressure) || win.as_int() < 1)
         throw std::runtime_error("journal: warm record with a bad admission policy");
       rec.has_admission = true;
       rec.admission.mode =
@@ -1133,6 +1145,16 @@ JournalRecord decode_journal_line(std::string_view line) {
           throw std::runtime_error("journal: submit '" + r.id +
                                    "' has a bad no-cache flag");
         r.no_cache = nc->as_int() == 1;
+      }
+      if (const auto* thread = item.find("thread")) {
+        if (!thread->is_string() || thread->as_string().size() > 256)
+          throw std::runtime_error("journal: invalid retention thread");
+        r.thread_key = std::string(thread->as_string());
+      }
+      if (const auto* first = item.find("first_user")) {
+        if (!first->is_number() || first->as_int() < 0 || first->as_int() >= static_cast<int64_t>(r.prompt.size()))
+          throw std::runtime_error("journal: invalid first user boundary");
+        r.first_user = first->as_int();
       }
       if (const dgpp::minijson::Value* ck = item.find("ck")) {
         if (!ck->is_string() || ck->as_string().empty())
@@ -1681,8 +1703,14 @@ void JournalReader::send_ready(const std::string& note) {
     throw std::runtime_error("journal: could not send model readiness to rank 0");
 }
 
+constexpr int kJournalReadSliceMs = 250;
+void JournalReader::configure_active_receive(int busy_us) {
+  conn_.set_receive_wait(kJournalReadSliceMs, busy_us);
+  timed_receive_ = true;
+}
+
 bool JournalReader::read_line(const std::function<bool()>& should_stop,
-                              std::string* line) {
+                              std::string* line, bool work_pending) {
   size_t searched = 0;
   for (;;) {
     const size_t nl = pending_.find('\n', searched);
@@ -1700,10 +1728,15 @@ bool JournalReader::read_line(const std::function<bool()>& should_stop,
     if (should_stop()) return false;
     // 250ms slices keep SIGINT latency bounded while idle blocking
     // stays cheap; read_some does the one-syscall-per-record work.
-    if (!conn_.wait_readable(250)) continue;
+    const bool direct = timed_receive_ && work_pending;
+    if (!direct && !conn_.wait_readable(kJournalReadSliceMs)) continue;
     char buf[4096];
     const int n = conn_.read_some(buf, sizeof(buf));
     if (n == 0) return false;  // EOF: rank 0's journal is closed
+    if (direct && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      work_pending = false;
+      continue;
+    }
     if (n < 0)
       return false;  // readable but recv fails (reset): world's over
     pending_.append(buf, static_cast<size_t>(n));
@@ -1774,6 +1807,16 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
                       ThroughputLog* stats,
                       const std::function<void(const Scheduler::Meters&, int64_t)>& on_tick) {
   int64_t ticks = 0;  // records applied (the drift check names the tick)
+  bool work_pending = false;
+  if (const char* value = std::getenv("DGPP_JOURNAL_BUSY_US")) {
+    const auto end = value + std::strlen(value);
+    int us = 0;
+    const auto parsed = std::from_chars(value, end, us);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || us < 0 || us > 1000)
+      throw std::invalid_argument("DGPP_JOURNAL_BUSY_US requires an integer in [0, 1000]");
+    reader->configure_active_receive(us);
+    DGPP_LOG_INFO("peer journal active receive with {} us NAPI polling budget", us);
+  }
   // The in-tick watch (the death discipline, fabric_serve.hpp): only while
   // the loop is inside a tick can rank 0's death go unseen by the read
   // loop, and in the lockstep protocol no record can be pending then, so
@@ -1807,7 +1850,7 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
   };
   for (;;) {
     std::string line;
-    if (!reader->read_line(should_stop, &line)) {
+    if (!reader->read_line(should_stop, &line, work_pending)) {
       DGPP_LOG_INFO("journal: rank 0's stream ended — exiting");
       return;
     }
@@ -1850,7 +1893,7 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
       TickScope scope(in_tick);
       if (sched->adaptive_prefill() != rec.prefill_budget.has_value())
         throw std::runtime_error("journal: adaptive prefill decision missing or unexpected");
-      sched->tick(rec.prefill_budget);
+      work_pending = sched->tick(rec.prefill_budget);
     }
     ++ticks;
     // This rank's finished cold tier ops go back to rank 0 (the return

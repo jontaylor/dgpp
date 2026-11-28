@@ -38,6 +38,7 @@
 // Confidence is replicated across ranks and lambda is a scalar the caller keeps
 // identical on every rank, so all ranks derive the same k.
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace dgpp {
@@ -79,6 +80,44 @@ inline int scheduled_verify_depth(const float* conf_logit, int block, float row_
       break;  // S monotone non-increasing: no later row can qualify
   }
   return k;
+}
+
+// A logit no larger than this bound cannot extend the prefix at the
+// same threshold. The inverse only proposes a bound: recheck it with
+// the scheduler's arithmetic. The GPU uses a float comparison only.
+inline float conservative_rejected_logit(const float* prefix, int n, float threshold) {
+  const float inf = std::numeric_limits<float>::infinity();
+  const double target = threshold;
+  double survival = 1.0;
+  for (int i = 0; i < n; ++i) {
+    survival *= 1.0 / (1.0 + std::exp(-static_cast<double>(prefix[i])));
+    if (!(survival > target)) return inf;
+  }
+  const float bound = std::nextafter(static_cast<float>(std::log(target / (survival - target))), -inf);
+  const double prob = 1.0 / (1.0 + std::exp(-static_cast<double>(bound)));
+  return survival * prob <= target ? bound : -inf;
+}
+
+// Choose the highest expected token rate among widths 3..depth. An unseen
+// position can contribute at most the current prefix survival even if every
+// remaining prediction succeeds. Return zero while a wider choice can win.
+inline int confidence_rate_depth(const float* logits, int seen, int depth, double row_cost) {
+  if (seen < 3) return 0;
+  double survival = 1, emitted = 1, best_rate = 0;
+  int best_depth = 3;
+  for (int i = 0; i < seen; ++i) {
+    survival /= 1 + std::exp(-static_cast<double>(logits[i]));
+    emitted += survival;
+    if (i >= 2) {
+      const double rate = emitted / (1 + row_cost * (i - 2));
+      if (rate > best_rate) { best_rate = rate; best_depth = i + 1; }
+    }
+  }
+  for (int i = seen; i < depth; ++i) {
+    emitted += survival;
+    if (emitted / (1 + row_cost * (i - 2)) > best_rate) return 0;
+  }
+  return best_depth;
 }
 
 // The batched replay's one depth for `slots` live slots (conf[s]: slot s's

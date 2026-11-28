@@ -375,7 +375,7 @@ counters on both metrics routes:
 | --- | --- |
 | `depth` | Configured maximum speculative depth (0 for engines without MTP). |
 | `num_drafts_total` | Request verification rounds that attempted at least one draft position. |
-| `num_draft_tokens_total` | Sum of attempts across all speculative positions. |
+| `num_draft_tokens_total` | Sum of attempt counters across the speculative positions. |
 | `num_accepted_tokens_total` | Sum of accepted draft tokens across all positions. |
 | `num_draft_tokens_per_pos_total` | Attempt counts, starting with the first speculative position. |
 | `num_accepted_tokens_per_pos_total` | Accepted counts in the same position order. |
@@ -383,12 +383,16 @@ counters on both metrics routes:
 | `num_lookup_agree_fused_total` | The fused steps taken below `lookup_nstrong`, on device-pick agreement. |
 | `num_lookup_sampled_fused_total` | The fused steps on sampled slots (fused rows re-priced as point masses). |
 
-The arrays contain `depth` entries, up to eight. Non-MTP engines report zero
-totals and empty arrays. Counts exclude graph padding and the non-speculative
-row. An attempt at a later position still counts when an earlier rejection
-prevents accepting it. Counts include drafts accepted by the exact host fallback during sampled
-decoding. These are final verification decisions before response stop and
-length trimming, so accepted drafts need not all appear in the response.
+The arrays contain one entry per supported position, up to the reported
+`depth`. Non-MTP engines report zero totals and empty arrays. Counts exclude
+graph padding and the non-speculative row. The graph engine counts all
+positions fed to the verifier. Eager DeepSeek DSpark counts positions through
+the first rejection, inclusive. A later draft may consume a target row
+without incrementing its attempt counter. For eager DSpark target-work
+measurements, `DGPP_EAGER_MTP_TIMING=1` logs the actual rows and proposals
+fed per pass. Counts use the final verification decisions before response
+stop and length trimming, including drafts accepted by the exact host
+fallback during sampled decoding.
 
 Counters accumulate for the engine lifetime and reset when it is recreated.
 They come from the existing completed-pass scheduler snapshot; use

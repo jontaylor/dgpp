@@ -592,7 +592,32 @@ Dsv41TextConfig Dsv41TextConfig::from_json_file(const std::string& path) {
     // (a temporary here left every k-map string dangling on the real pack).
     const std::string kjson = read_file(km.string());
     const auto kparsed = minijson::parse(kjson);
-    return parse(parsed.root, &kparsed.root);
+    auto cfg = parse(parsed.root, &kparsed.root);
+    const auto image = km.parent_path() / "dgpp_exl3_image.json";
+    if (std::filesystem::exists(image)) {
+      const auto text = read_file(image.string());
+      const auto manifest = minijson::parse(text);
+      cfg.exl3_image_rank = require_int(manifest.root, "rank");
+      if (require_int(manifest.root, "version") != 1 || require_int(manifest.root, "world") != 2 ||
+          cfg.exl3_image_rank < 0 || cfg.exl3_image_rank > 1 || cfg.moe_intermediate_size % 256)
+        reject("dgpp_exl3_image", "unsupported rank-local TP2 image geometry");
+      cfg.exl3_mapped.assign(static_cast<size_t>(cfg.num_hidden_layers) * cfg.n_routed_experts, 1);
+      const auto placement = km.parent_path() / "dgpp_exl3_resident.json";
+      if (std::filesystem::exists(placement)) {
+        const auto placement_text = read_file(placement.string());
+        const auto selection = minijson::parse(placement_text);
+        cfg.exl3_request_window_seconds = optional_int(selection.root, "request_window_seconds", 0);
+        if (cfg.exl3_request_window_seconds < 0)
+          reject("dgpp_exl3_resident", "request_window_seconds must be nonnegative");
+        for (int id : require_int_list(selection.root, "resident")) {
+          if (id < 0 || static_cast<size_t>(id) >= cfg.exl3_mapped.size() || !cfg.exl3_mapped[id])
+            reject("dgpp_exl3_resident", "duplicate or invalid expert id");
+          cfg.exl3_mapped[id] = 0;
+        }
+      }
+      cfg.exl3_stage_demands = std::find(cfg.exl3_mapped.begin(), cfg.exl3_mapped.end(), 1) != cfg.exl3_mapped.end();
+    }
+    return cfg;
   }
   return parse(parsed.root);
 }

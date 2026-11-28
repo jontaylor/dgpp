@@ -920,7 +920,10 @@ DGPP_TEST(dsv41_compact_verification_preserves_candidates_and_grammar_fallback_r
   const std::string dir = "dsv41_compact_verify_fixture";
   dsv41fx::write_fixture(cfg, dir);
   (void)dsv41fx::fixture_sidecar(cfg, dir);
-  Dsv41Model model(cfg, dir, 128, 512, Dsv41Residency::Resident, nullptr, 0, 1, 1);
+  const char* mode = std::getenv("DGPP_DSV41_VERIFY_HEAD");
+  const bool screen = mode && std::string_view(mode) == "1";
+  const bool with_draft_head = screen || (mode && std::string_view(mode) == "shadow");
+  Dsv41Model model(cfg, dir, 128, 512, Dsv41Residency::Resident, nullptr, 0, 1, 1, with_draft_head);
   const auto prompt = smoke_tokens(cfg, 17, 123);
   const auto tokens = smoke_tokens(cfg, 4, 456);
   model.session_prefill(0, prompt);
@@ -940,8 +943,8 @@ DGPP_TEST(dsv41_compact_verification_preserves_candidates_and_grammar_fallback_r
   require(compact.logits.empty() && compact.final_hidden_bits.empty(), "compact verify omits host mirrors");
   const auto actual = dgpp::local_row_maxes(compact, 4);
   for (int r = 0; r < 4; ++r) {
-    require(actual[r].id == expected[r].id && actual[r].logit == expected[r].logit,
-            "device candidates exactly match full host scan");
+    require(actual[r].id == expected[r].id, "compact verification winner matches the full host scan");
+    if (!screen) require(actual[r].logit == expected[r].logit, "full head winner score matches exactly");
     const auto row = model.verification_logits_row(r);
     require(std::equal(row.begin(), row.end(), full.logits.begin() + r * full.lm_vocab_count),
             "grammar fallback downloads the exact target row");
@@ -950,6 +953,59 @@ DGPP_TEST(dsv41_compact_verification_preserves_candidates_and_grammar_fallback_r
   model.session_rollback(0, 2, 4);
   require(model.session_position(0) == 19, "compact verification preserves rollback snapshots");
   model.session_close(0);
+}
+
+DGPP_TEST(dsv41_compact_batched_verify_preserves_slot_rows_rollback_and_fallback) {
+  const auto cfg = dsv41fx::tiny_config();
+  const std::string dir = "dsv41_compact_batched_verify_fixture";
+  dsv41fx::write_fixture(cfg, dir);
+  (void)dsv41fx::fixture_sidecar(cfg, dir);
+  Dsv41Model model(cfg, dir, 128, 512, Dsv41Residency::Resident, nullptr, 0, 1, 2, true, 16);
+  const auto a = smoke_tokens(cfg, 17, 123), b = smoke_tokens(cfg, 23, 987);
+  const std::vector<int> reqs{1, 0};
+  const std::vector<std::vector<int64_t>> feeds{smoke_tokens(cfg, 2, 456), smoke_tokens(cfg, 4, 789)};
+  const auto reset = [&] { model.session_close(0); model.session_close(1); };
+  const auto prefill = [&] { model.session_prefill(0, a); model.session_prefill(1, b); };
+  const auto resume = [&] {
+    model.session_rollback(1, 1, 2, 0);
+    model.session_rollback(0, 3, 4, 2);
+    return model.session_step(0, 1).logits;
+  };
+  prefill();
+  std::vector<int> offsets;
+  const auto full = model.session_verify_batch(reqs, feeds, &offsets);
+  const auto resumed = resume();
+  reset();
+  prefill();
+  const char* prior = std::getenv("DGPP_DSV41_GPU_CANDIDATES");
+  struct Restore {
+    bool had; std::string saved;
+    ~Restore() { if (had) ::setenv("DGPP_DSV41_GPU_CANDIDATES", saved.c_str(), 1);
+                 else ::unsetenv("DGPP_DSV41_GPU_CANDIDATES"); }
+  } restore{prior != nullptr, prior ? prior : ""};
+  ::setenv("DGPP_DSV41_GPU_CANDIDATES", restore.saved == "3" ? "3" : "2", 1);
+  const auto compact = model.session_verify_batch_candidates(reqs, feeds, &offsets);
+  require(offsets == std::vector<int>{0, 2}, "slot-major verification offsets");
+  for (size_t s = 0; s < reqs.size(); ++s) {
+    require(compact[s].logits.empty() && compact[s].final_hidden_bits.empty(), "batch omits host mirrors");
+    const auto expected = dgpp::local_row_maxes(full[s], feeds[s].size());
+    const auto actual = dgpp::local_row_maxes(compact[s], feeds[s].size());
+    for (size_t row = 0; row < expected.size(); ++row) {
+      require(actual[row].id == expected[row].id, "each slot gets its own local winners");
+      const auto logits = model.verification_logits_row(offsets[s] + row);
+      require(std::equal(logits.begin(), logits.end(), full[s].logits.begin() + row * full[s].lm_vocab_count),
+              "a constrained row can recover the original target logits from its offset");
+    }
+  }
+  require(resume() == resumed, "unequal rollback and single-slot continuation match the full batch");
+  reset();
+  prefill();
+  auto mixed = feeds;
+  mixed[1].resize(1);
+  const auto sample = model.session_verify_batch_candidates(reqs, mixed, &offsets);
+  for (const auto& out : sample)
+    require(!out.logits.empty() && out.local_candidates.empty(), "mixed sampling retains full outputs");
+  reset();
 }
 
 int main() {

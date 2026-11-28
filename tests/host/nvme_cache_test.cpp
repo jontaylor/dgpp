@@ -1,3 +1,7 @@
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -8,6 +12,7 @@
 #include <vector>
 
 #include "common/test.hpp"
+#include "common/slab_owner.hpp"
 #include "sched/disk_cache.hpp"
 #include "sched/nvme_index.hpp"
 #include "serve/cluster_config.hpp"
@@ -78,6 +83,48 @@ struct Fixture {
   }
 };
 }  // namespace
+
+DGPP_TEST(nvme_cache_local_owner_excludes_duplicates_and_recovers_after_process_death) {
+  Fixture f;
+  const auto alias = f.root / "alias";
+  fs::create_directory_symlink(f.plan.directory, alias);
+  const auto slab = fs::path(f.plan.slab);
+  int ready[2];
+  require(::pipe(ready) == 0, "create readiness pipe");
+  const pid_t child = ::fork();
+  require(child >= 0, "fork local cache owner");
+  if (child == 0) {
+    ::close(ready[0]);
+    ::alarm(10);
+    try {
+      dgpp::SlabOwner owner;
+      owner.acquire(slab.string());
+      if (::write(ready[1], "x", 1) != 1) ::_exit(2);
+      for (;;) ::pause();
+    } catch (...) { ::_exit(3); }
+  }
+  ::close(ready[1]);
+  char byte;
+  const bool started = ::read(ready[0], &byte, 1) == 1;
+  ::close(ready[0]);
+  std::string error;
+  try {
+    dgpp::SlabOwner duplicate;
+    duplicate.acquire((alias / slab.filename()).string());
+  } catch (const std::exception& e) { error = e.what(); }
+  dgpp::SlabOwner independent;
+  independent.acquire((slab.parent_path() / "rank1.slab").string());
+  ::kill(child, SIGKILL);
+  int status = 0;
+  require(::waitpid(child, &status, 0) == child && WIFSIGNALED(status), "owner died while holding lock");
+  require(started && error.find("PID " + std::to_string(child) + ")") != std::string::npos,
+          "alias of same slab reports live owner PID");
+  dgpp::SlabOwner replacement;
+  replacement.acquire(slab.string());
+  pid_t recorded = 0;
+  std::ifstream(replacement.pid_file()) >> recorded;
+  require(recorded == ::getpid(), "new owner replaced stale PID after SIGKILL");
+}
 
 DGPP_TEST(nvme_cache_reuse_adopts_previous_build_without_rewriting_cache) {
   Fixture f;

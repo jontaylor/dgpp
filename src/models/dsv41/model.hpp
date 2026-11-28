@@ -1,5 +1,6 @@
 #pragma once
 #include <optional>
+#include <span>
 // DeepSeek-V4.1-Flash (DeepseekV41ForCausalLM) on the shared session core
 // (2026-09-13, docs/deepseek_v41_flash_plan.md G5). The layer walk follows
 // the reference `Block` with the single-pass mHC (§1.2):
@@ -48,6 +49,7 @@
 // block length (1..5).
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <string>
 #include <vector>
@@ -84,10 +86,12 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
  public:
   using Base = SessionModel<Dsv41Model>;
   bool prefill_batch_fits(const RowRun& run) const;
-  Base::Outputs session_verify_candidates(int req, const std::vector<int64_t>& tokens);
-  std::vector<float> verification_logits_row(int row) const;
+  Base::Outputs session_verify_candidates(int req, const std::vector<int64_t>& tokens, bool full_logits = false);
+  std::vector<Base::Outputs> session_verify_batch_candidates(const std::vector<int>& reqs,
+      const std::vector<std::vector<int64_t>>& feeds, std::vector<int>* offsets);
+  std::vector<float> verification_logits_row(int row);
   std::optional<sample::Candidate> verification_sparse_max(int row, const uint32_t* mask, int vocab,
-                                                            int allowed) const;
+                                                            int allowed);
   int max_mixed_prefill_readers(int decode_rows) const {
     return prefill_bounded_ ? std::max(0, (max_tokens_ - decode_rows) / cfg_.sliding_window) : max_requests_;
   }
@@ -101,7 +105,8 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
              int64_t max_cache_tokens, Dsv41Residency residency = Dsv41Residency::Streaming,
              BoundaryReducer* boundary = nullptr, int tp_rank = 0, int tp_world = 1,
              int max_requests = 1, bool mtp = false, int decode_rows = 0,
-             bool serving_logits = false, const Dsv41ExpertPaging* expert_paging = nullptr);
+             bool serving_logits = false, const Dsv41ExpertPaging* expert_paging = nullptr,
+             bool collect_prefill_routes = true);
   ~Dsv41Model();
   Dsv41Model(const Dsv41Model&) = delete;
   Dsv41Model& operator=(const Dsv41Model&) = delete;
@@ -111,7 +116,8 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
                                 int64_t max_cache_tokens, int tp_rank = 0, int tp_world = 1,
                                 Dsv41Residency residency = Dsv41Residency::Streaming,
                                 int max_requests = 1, bool mtp = false, int decode_rows = 0,
-                                bool serving_logits = false, const Dsv41ExpertPaging* expert_paging = nullptr);
+                                bool serving_logits = false, const Dsv41ExpertPaging* expert_paging = nullptr,
+                                bool collect_prefill_routes = true);
 
   // The prefill mode (plan §1.8, D8): `exact` runs the forty layers over
   // every prompt row (the parity mode); `bounded` (the production default)
@@ -211,8 +217,10 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   // Opt in through the eager adapter only after its plain batch path is used;
   // resident/streaming defaults and speculative execution retain their recipes.
   static constexpr bool kEagerMtp = true;
+  std::string exl3_graph_recipe() const;
+  int eager_verify_row_limit() const { return cfg_.runtime_eager_verify_rows; }
   int eager_plain_decode_batch_capacity() const {
-    return expert_cache_ && !mtp_enabled() ? max_decode_rows() : 1;
+    return (expert_cache_ || exl3_paged_decode_) && !mtp_enabled() ? max_decode_rows() : 1;
   }
   // The group prefill (session_prefill_group): a span's longest prompt —
   // each span fits the walk. Bounded prefill packs the spans' final
@@ -240,6 +248,9 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   void write_draft_snapshot(int, uint8_t*, bool, int64_t) {}
   void read_state_snapshot(int req, const uint8_t* src);
   void read_draft_snapshot(int, const uint8_t*) {}
+  // Every context-length plane is in pool().planes(). Slot-local rings,
+  // compressor tails, draft state and decoder state survive a table release.
+  static constexpr bool kLiveKvParking = true;
   bool has_pool() const { return true; }
   Csa2StatePool& pool() { return pool_; }
   const Csa2StatePool& pool() const { return pool_; }
@@ -254,25 +265,28 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   // per-position acceptance logits, [max_requests][block] on the device,
   // written by the step's draft (row 0 by the block, row c by chain row c).
   static constexpr bool kVerifyConfidence = true;
-  void set_eager_draft_outputs(int depth, bool schedule);
-  struct DraftCandidateScope {
+  void set_eager_draft_outputs(int depth, bool schedule, int batch_depth = 0);
+  struct CandidateScope {
     bool& active;
-    ~DraftCandidateScope() { active = false; }
+    ~CandidateScope() { active = false; }
   };
-  [[nodiscard]] DraftCandidateScope draft_candidate_scope();
-  bool collect_draft_candidate(Outputs& out);
+  [[nodiscard]] CandidateScope draft_candidate_scope(int requests = 1);
+  bool collect_draft_candidate(Outputs& out, int rows = 1);
   bool draft_chain_reads_hidden(int req, int64_t pos) const {
     return !eager_token_only_chain_ || draft_row_ == 0 || pos < session_pos_[req];
   }
   int confidence_rows() const { return cfg_.dspark_block_size; }
   const float* device_confidence() const { return conf_; }
+  const float* host_confidence() const { return host_conf_; }
   // Eager batch: confidence rows are indexed by compact batch position.
   // Append verified rows to the DSpark attention rings when history supplies
   // the next proposals. The following neural draft starts at the usual cursor.
   void session_advance_draft(int req, const std::vector<int64_t>& tokens);
   Outputs session_draft_batch(const std::vector<int>& reqs,
                               const std::vector<std::vector<int64_t>>& tokens);
-  Outputs session_draft_chain_batch(const std::vector<int64_t>& tokens);
+  static constexpr size_t draft_score_gate_capacity = DsparkMarkovScoreGate::capacity;
+  Outputs session_draft_chain_batch(const std::vector<int64_t>& tokens,
+                                    std::span<const float> rejected_logits = {});
   const uint16_t* draft_hidden_rows() const { return main_gather_; }
   void snapshot_chain_state(int) {}
   void restore_chain_state(int) {}
@@ -315,7 +329,9 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   const std::vector<std::vector<float>>& debug_layer_pre() const { return debug_layer_pre_; }
 
  private:
-  bool compact_verify_ = false;
+  bool compact_verify_ = false, exact_batch_head_ = false;
+  sample::Candidate* screen_tiles_ = nullptr;
+  int pending_full_head_rows_ = 0;
   sample::Candidate* verify_maxima_ = nullptr;    // device alias of the pinned tile maxima
   sample::Candidate* h_verify_maxima_ = nullptr;
   float* mapped_sparse_logits_ = nullptr;  // device alias of the existing pinned logits mirror
@@ -354,7 +370,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   };
   void build_layer_objects(const Dsv41LayerResident& r);
   Csa2LayerWeights csa2_view(const Dsv41LayerResident& r, int layer) const;
-  static GlmMoeWeights moe_view(const Dsv41MoeResident& m);
+  GlmMoeWeights moe_view(const Dsv41MoeResident& m);
   Dsv41EngramLayerWeights engram_view(const Dsv41EngramResident& e) const;
   int tail_ordinal(int layer) const;
   int cache_ordinal(int layer) const;
@@ -363,10 +379,11 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   struct PagedGraphs;
   std::unique_ptr<PagedGraphs> paged_graphs_;
   bool paged_graph_capture_ = false;
+  bool exl3_paged_decode_ = false;
   bool resident_draft_graphs_ = false;
   int async_draft_append_ = 0;
   int early_draft_input_ = 0;
-  bool draft_candidates_enabled_ = false, compact_draft_ = false;
+  bool draft_candidates_enabled_ = false, batch_draft_candidates_enabled_ = false, compact_draft_ = false;
   void ensure_candidate_tiles();
   void collect_candidate_tiles(Outputs& out, int rows);
   void publish_draft_logits(int rows);
@@ -375,13 +392,18 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   void project_draft_input(const uint16_t* src, int rows, bool prefill_tile, cudaStream_t stream);
   void start_draft_input(int req, int64_t pos, int rows, bool projected_in_graph);
   bool take_draft_input(int req, int64_t pos, int rows);
+  bool sparse_target_projection_ = false;
+  uint64_t full_target_restores_ = 0, sparse_projected_rows_ = 0;
   bool fused_rollback_ = false;
   size_t draft_pick_prefetch_bytes_ = 0;
   void prefetch_draft_input_weights();
   int eager_draft_head_rows_ = 0, draft_rows_scored_ = 0;
   bool eager_draft_confidence_ = true, eager_token_only_chain_ = false;
-  bool enqueue_resident_draft_graph(int req, int accepted_rows, bool append_only, bool prepared);
+  int batch_draft_head_rows_ = 0;
+  bool enqueue_resident_draft_graph(int req, int accepted_width, bool append_only, bool prepared,
+                                    int batch_requests = 0);
   bool paged_graph_tail_ = false;
+  bool paged_batch_verify_ = false;
   bool paged_async_prologue_ = false;
   inline static bool s_default_paged_pdl = true;
   bool paged_pdl_ = false, paged_woa_lead_ = false;
@@ -450,7 +472,8 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   // block, base_logits_, row 0) and a chain row (block row draft_row_).
   void draft_first(int req, const int64_t* tokens, const int64_t* d_pos, const int32_t* d_req, int T, bool decode_row,
                    bool capture, int head_rows, int batch_requests, int source_row = 0, bool use_draft_tables = false, bool prepared = false);
-  void draft_chain_row(int req, const int64_t* tokens, bool capture, int head_rows, int batch_requests);
+  void draft_chain_row(int req, const int64_t* tokens, bool capture, int head_rows, int batch_requests,
+                       std::span<const float> rejected_logits = {});
   const Dsv41DraftResident& draft_stage(int stage);
   // The decode walk's boundary prefetch windows (kernels/l2_prefetch.hpp;
   // bit-identical on or off; resident stacks only): before the attention
@@ -468,9 +491,15 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   // The lm head's logits (fp32 [rows, lm_vocab_count]) for `rows` hidden
   // rows: the bf16 / bf12 head through the GEMM, or the EXL3 head's launcher.
   void head_logits(const uint16_t* h, int rows, float* out, cudaStream_t stream);
+  void mx_head_logits(const uint16_t* h, int rows, float* out);
+  bool screened_target_head() const;
+  void target_head_logits(const uint16_t* h, int rows, float* out);
+  void target_tile_max(int rows);
+  void restore_full_target_logits();
   void prefetch_mhc(const uint16_t* fn, const uint16_t* norm, int rows);
   void prefetch_attention_weights(const Dsv41LayerResident& r, int rows);
-  void prefetch_ffn_side(const Dsv41LayerResident& r, int rows, cudaEvent_t ready = nullptr);
+  void prefetch_router(const Dsv41LayerResident& r, int rows, bool limit_prefix = false);
+  void prefetch_ffn_side(const Dsv41LayerResident& r, int rows, cudaEvent_t ready, int lookahead);
   void prefetch_attention_side(int layer, int rows, cudaEvent_t ready = nullptr);
   void prefetch_head(const uint16_t* norm, bool draft, int rows, cudaEvent_t ready = nullptr);
   WeightPrefetcher prefetch_;
@@ -495,12 +524,21 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   uint16_t* packed_markov_head_ = nullptr;
   DsparkMarkovCache markov_cache_;
   void rescore_draft_head(int row, int groups, int rows_out);
+  int draft_head_rows_per_group(int groups) const;
   HeadMatrix draft_head_matrix() const;
   bool dense_mma_ = true;  // the dense projections' and head's decode form (DGPP_DSV41_DENSE_GEMV=1: the GEMV chunks)
   void* gemm_ws_ = nullptr;
   size_t gemm_ws_bytes_ = 0;
   void* exl3_ws_ = nullptr;  // the EXL3 GEMV's own (head, DSpark main projection); zeroed at allocation
   size_t exl3_ws_bytes_ = 0;
+  std::unique_ptr<std::ofstream> exl3_residency_trace_;
+  std::vector<expert::Exl3RequestResidency> exl3_residency_;
+  std::unique_ptr<expert::Exl3GlobalArena> exl3_global_;
+  std::vector<uint64_t> exl3_request_rows_;
+  uint8_t* exl3_stage_host_ = nullptr;
+  uint8_t* exl3_stage_device_ = nullptr;
+  size_t exl3_retained_slot_bytes_ = 0;
+  size_t exl3_retained_offset_ = 0;
   Dsv41GlobalsResident globals_;
   GlmMoeConfig moe_cfg_;
   GlmMhcConfig mhc_cfg_;
@@ -595,6 +633,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   int32_t* blk_spans_ = nullptr;    // [rows + 1]
   float* base_logits_ = nullptr;    // [rows, vocab slice] the block's head rows
   float* conf_ = nullptr;           // [R, block] the confidence logits
+  float* host_conf_ = nullptr;
   int64_t* d_draft_pos_ = nullptr;  // [M] the prefill draft rows' positions (staged per call)
   int32_t* d_draft_req_ = nullptr;  // [M]
   std::vector<SiteCapture> debug_sites_;

@@ -10,6 +10,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
+#include "common/spec_limits.hpp"
 #include "kernels/csa2.hpp"
 #include "kernels/dsv41_dspark.hpp"
 #include "kernels/mma_gemv.hpp"
@@ -302,9 +303,9 @@ __global__ void fill_partials(float* c, float* m, float* l, float* sink, float* 
 }
 
 void woa_handoff(int l2, cudaStream_t stream, int rows, int main_splits, int window_splits) {
-  if (rows < 1 || rows > 8 || main_splits < 0 || main_splits > 127 ||
+  if (rows < 1 || rows > kMaxEagerVerifyRows || main_splits < 0 || main_splits > 127 ||
       window_splits < 1 || window_splits > 128 - main_splits)
-    throw std::invalid_argument("wo_a handoff requires 1..8 rows and at most 128 main and window splits");
+    throw std::invalid_argument("wo_a handoff requires 1..32 rows and at most 128 main and window splits");
   constexpr int groups = 4, n = 1024, k = 4096, heads = 32;
   const int splits = main_splits + window_splits;
   const int stride = groups * k, values = rows * stride, entries = rows * heads * splits;
@@ -399,7 +400,7 @@ void woa_handoff(int l2, cudaStream_t stream, int rows, int main_splits, int win
                              std::to_string(rel));
   // A DSpark verifier must produce the same result for a token alone and
   // beside other tokens, including padding. Exercise both ends of dispatch.
-  for (int count : {1, 8}) {
+  for (int count : {1, 8, 9, 12, 16, 17, 24, 31, 32}) {
     Device<uint8_t> batch(count * stride * 33 / 32);
     Device<uint16_t> result(count * groups * n);
     for (int r = 0; r < count; ++r) {

@@ -310,7 +310,7 @@ class ToolCallParser {
                   std::vector<Event>* out);
   void enter_tool_call(int64_t opening_id);
   void abort_block(std::vector<Event>* out);
-  void annotate_block(Event* ev, bool dsml) const;
+  void annotate_block(Event* ev) const;
   static void slice_tokens(Event* ev, const std::vector<Event::TokenSpan>& tokens,
                            size_t begin, size_t end);
   void complete_block(std::vector<Event>* out);
@@ -323,15 +323,13 @@ class ToolCallParser {
   // the block's text (the tag token restored between the decoded runs);
   // the closed block into dsml_calls_ (false when malformed).
   void dsml_content_append(int64_t id, std::vector<Event>* out);
-  void dsml_flush_held(std::vector<Event>* out);
-  void enter_dsml_block();
-  std::string dsml_block_text() const;
+  void append_dsml_token(int64_t id);
   bool dsml_block_closed(const std::string& text) const;
   bool parse_dsml_block(const std::string& text);
   void complete_dsml_block(std::vector<Event>* out);
   void abort_dsml_block(std::vector<Event>* out);
   void minimax_append(int64_t id, std::vector<Event>* out);
-  void minimax_flush(size_t bytes, std::vector<Event>* out);
+  static void emit_content_prefix(Run& run, size_t bytes, std::vector<Event>* out);
   bool parse_minimax_block(const std::string& text, std::vector<Call>* calls) const;
   std::string typed_value(const std::string& function, const std::string& key,
                           const std::string& text) const;
@@ -342,7 +340,7 @@ class ToolCallParser {
   Options options_;
 
   State state_ = State::kContent;
-  Run run_;          // the current DSML content run
+  Run run_;          // held DSML content prefix or complete tool block
   Run minimax_run_;  // held namespace prefix or complete recursive XML block
 
   // The open block.
@@ -362,11 +360,6 @@ class ToolCallParser {
   // the members' JSON texts, emitted verbatim.
   bool args_json_ = false;
 
-  // DSML: the content run's emitted length (the held prefix follows it),
-  // the held prefix carried into an open block, the block's parsed calls.
-  size_t dsml_emitted_ = 0;
-  std::string dsml_held_;
-  std::vector<Event::TokenSpan> dsml_held_tokens_;
   std::vector<Call> dsml_calls_;
 
   int calls_ = 0;

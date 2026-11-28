@@ -28,10 +28,11 @@ struct PrefillLatencyTuning {
   // floor-sized chunk of wait at extreme context (first_token_target_misses
   // counts it). Applied once a chunk cost is measured; 0: the alignment.
   int idle_floor_tokens = kDefaultPrefillIdleFloorTokens;
+  int prefill_first_quanta = 0;  // zero uses mixed prefill/decode
   bool valid() const {
     return headroom_pct >= 0 && headroom_pct <= 50 && growth_factor >= 2 && growth_factor <= 4 &&
            recovery_pct >= 1 && recovery_pct <= 100 && initial_tokens >= 1 && initial_tokens <= (1 << 30) &&
-           idle_floor_tokens >= 0 && idle_floor_tokens <= (1 << 30);
+           idle_floor_tokens >= 0 && idle_floor_tokens <= (1 << 30) && prefill_first_quanta >= 0 && prefill_first_quanta <= 16;
   }
   bool operator==(const PrefillLatencyTuning&) const = default;
 };

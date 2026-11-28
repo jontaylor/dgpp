@@ -68,6 +68,25 @@ dgpp::SpecPickRows identity_pick() {
   };
 }
 
+DGPP_TEST(sampled_verification_draws_once_per_reached_sharded_row) {
+  dgpp::DecodeOutputs out;
+  out.lm_vocab_begin = 100;
+  out.lm_vocab_count = 2;
+  out.logits = {1,2,3,4,5,6};
+  const std::vector<int64_t> fed{70, 90, 91};
+  for (int reached = 1; reached <= 3; ++reached) {
+    int draws = 0;
+    const auto verdict = dgpp::judge_sampled_rows(out, fed, [&](const dgpp::DecodeOutputs& row) {
+      require(row.lm_vocab_begin == 100 && row.lm_vocab_count == 2 &&
+              row.logits == std::vector<float>{float(2*draws+1), float(2*draws+2)}, "rank-local logits slice");
+      ++draws;
+      return draws == reached ? 101 : static_cast<int>(fed.at(draws));
+    });
+    require(draws == reached && verdict.accepted == reached && verdict.next == 101, "only reached rows draw");
+    require(verdict.committed == std::vector<int32_t>(fed.begin(), fed.begin()+reached), "accepted prefix");
+  }
+}
+
 DGPP_TEST(dflash2_speculator_full_width_step_is_exact) {
   FakeModel m;
   dgpp::DFlash2Speculator<FakeModel> sp(m, 0, identity_pick());

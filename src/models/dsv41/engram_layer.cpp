@@ -1,7 +1,9 @@
 #include "models/dsv41/engram_layer.hpp"
 #include "kernels/glm_spec.hpp"
 
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 #include <stdexcept>
 
@@ -29,11 +31,10 @@ struct Dsv41EngramLayer::StageArgs {
   std::string what;
 };
 
-void Dsv41EngramLayer::stage_callback(void* user) {
-  StageArgs* a = static_cast<StageArgs*>(user);
+void Dsv41EngramLayer::stage_tables(StageArgs* a, int first, int end) {
   try {
     const int L = static_cast<int>(a->tables->tables.size());
-    for (int l = 0; l < L; ++l) {
+    for (int l = first; l < end; ++l) {
       a->tables->tables[static_cast<size_t>(l)]->gather(a->ids + static_cast<size_t>(l) * a->entries,
                                                         static_cast<int64_t>(L) * a->entries, a->tables->sel.data(),
                                                         a->tables->rows_local(), a->n,
@@ -48,6 +49,21 @@ void Dsv41EngramLayer::stage_callback(void* user) {
     a->error.store(1, std::memory_order_release);
     DGPP_LOG_ERROR("Dsv41EngramLayer: the Engram staging failed: {}", e.what());
   }
+}
+
+void Dsv41EngramLayer::stage_callback(void* user) {
+  auto* args = static_cast<StageArgs*>(user);
+  stage_tables(args, 0, static_cast<int>(args->tables->tables.size()));
+}
+
+void Dsv41EngramLayer::stage_first_callback(void* user) {
+  stage_tables(static_cast<StageArgs*>(user), 0, 1);
+}
+
+void Dsv41EngramLayer::stage_remaining_callback(void* user) {
+  auto* args = static_cast<StageArgs*>(user);
+  if (!args->error.load(std::memory_order_acquire))
+    stage_tables(args, 1, static_cast<int>(args->tables->tables.size()));
 }
 
 size_t Dsv41EngramLayer::staging_bytes(const Dsv41TextConfig& cfg, int world, int max_tokens) {
@@ -161,6 +177,9 @@ Dsv41EngramLayer::Dsv41EngramLayer(const Dsv41TextConfig& cfg, const Dsv41Engram
   DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&pre_staged_), L * staged_layer_bytes_, cudaHostAllocMapped));
   DGPP_CUDA_OK(cudaEventCreateWithFlags(&pre_fork_, cudaEventDisableTiming));
   DGPP_CUDA_OK(cudaEventCreateWithFlags(&pre_join_, cudaEventDisableTiming));
+  const char* first_ready = std::getenv("DGPP_ENGRAM_PRESTAGE_FIRST_READY");
+  if (layers_ > 1 && first_ready && std::string_view(first_ready) == "1")
+    DGPP_CUDA_OK(cudaEventCreateWithFlags(&pre_first_ready_, cudaEventDisableTiming));
   pre_args_ = std::make_unique<StageArgs>();
 }
 
@@ -173,6 +192,7 @@ Dsv41EngramLayer::~Dsv41EngramLayer() {
   if (h_late_) cudaFreeHost(h_late_);
   if (d_ready_) cudaFree(d_ready_);
   if (pre_fork_) cudaEventDestroy(pre_fork_);
+  if (pre_first_ready_) cudaEventDestroy(pre_first_ready_);
   if (pre_join_) cudaEventDestroy(pre_join_);
   if (side_) cudaStreamDestroy(side_);
   cudaFreeHost(h_ids_);
@@ -293,7 +313,13 @@ void Dsv41EngramLayer::prestage(const int64_t* host_ids, int rows, int64_t pos0,
   a->entries = entries_;
   DGPP_CUDA_OK(cudaEventRecord(pre_fork_, stream));
   DGPP_CUDA_OK(cudaStreamWaitEvent(side_, pre_fork_, 0));
-  DGPP_CUDA_OK(cudaLaunchHostFunc(side_, &Dsv41EngramLayer::stage_callback, a));
+  if (pre_first_ready_) {
+    DGPP_CUDA_OK(cudaLaunchHostFunc(side_, &Dsv41EngramLayer::stage_first_callback, a));
+    DGPP_CUDA_OK(cudaEventRecord(pre_first_ready_, side_));
+    DGPP_CUDA_OK(cudaLaunchHostFunc(side_, &Dsv41EngramLayer::stage_remaining_callback, a));
+  } else {
+    DGPP_CUDA_OK(cudaLaunchHostFunc(side_, &Dsv41EngramLayer::stage_callback, a));
+  }
   DGPP_CUDA_OK(cudaEventRecord(pre_join_, side_));
   pre_host_ids_ = host_ids;
   pre_rows_ = rows;
@@ -317,7 +343,10 @@ void Dsv41EngramLayer::embed(int table_index, int rows, cudaStream_t stream, boo
   if (table_index < 0 || table_index >= layers_) throw std::invalid_argument("Dsv41EngramLayer: table index");
   if (staged_rows_ != rows) throw std::logic_error("Dsv41EngramLayer: embed() without a matching stage()");
   if (use_pre_) {
-    DGPP_CUDA_OK(cudaStreamWaitEvent(stream, pre_join_, external_stage ? cudaEventWaitExternal : 0));
+    // The first table occupies a disjoint slice of the prestage arena.
+    // Reuse of the arena still waits for the final table and consumer.
+    const cudaEvent_t ready = table_index == 0 && pre_first_ready_ ? pre_first_ready_ : pre_join_;
+    DGPP_CUDA_OK(cudaStreamWaitEvent(stream, ready, external_stage ? cudaEventWaitExternal : 0));
   } else if (table_index + 1 < layers_) {
     // An earlier table's rows: the wait kernel bumps the device's count of
     // stagings consumed for the table and spins until the host published

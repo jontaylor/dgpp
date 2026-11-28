@@ -122,6 +122,7 @@ endif()
 # ---- libraries ------------------------------------------------------------
 
 add_library(dgpp_core STATIC
+  src/common/slab_owner.cpp
   src/common/cache_storage.cpp
   src/common/log.cpp
   src/common/bf16_residency.cpp
@@ -172,6 +173,14 @@ if(DGPP_B12X_AOT_DIR)
   if(EXISTS "${DGPP_B12X_AOT_DIR}/dgpp_b12x_mxfp4_nibble_fp32.o")
     target_sources(dgpp_sm12x_moe PRIVATE "${DGPP_B12X_AOT_DIR}/dgpp_b12x_mxfp4_nibble_fp32.o")
     target_compile_definitions(dgpp_sm12x_moe PRIVATE DGPP_HAVE_B12X_MX_NIBBLES=1)
+    foreach(mode IN ITEMS paired direct)
+      set(route_object "${DGPP_B12X_AOT_DIR}/dgpp_b12x_mxfp4_nibble_fp32_${mode}.o")
+      if(EXISTS "${route_object}")
+        string(TOUPPER "${mode}" mode_define)
+        target_sources(dgpp_sm12x_moe PRIVATE "${route_object}")
+        target_compile_definitions(dgpp_sm12x_moe PRIVATE DGPP_HAVE_B12X_${mode_define}=1)
+      endif()
+    endforeach()
     if(EXISTS "${DGPP_B12X_AOT_DIR}/dgpp_b12x_mxfp4_nibble_fp32_projection.o")
       target_sources(dgpp_sm12x_moe PRIVATE "${DGPP_B12X_AOT_DIR}/dgpp_b12x_mxfp4_nibble_fp32_projection.o")
       target_compile_definitions(dgpp_sm12x_moe PRIVATE DGPP_HAVE_B12X_PROJECTIONS=1)
@@ -186,6 +195,10 @@ dgpp_set_common(dgpp_sm12x_moe)
 add_library(dgpp_expert_cache_cuda STATIC src/loaders/expert_cache_cuda.cpp)
 target_link_libraries(dgpp_expert_cache_cuda PUBLIC dgpp_expert_residency dgpp_moe_fp4_pack CUDA::cudart)
 dgpp_set_common(dgpp_expert_cache_cuda)
+
+add_executable(expert_repack_mx apps/expert_repack_mx.cpp)
+target_link_libraries(expert_repack_mx PRIVATE dgpp_moe_fp4_pack dgpp_expert_residency CUDA::cudart)
+dgpp_set_common(expert_repack_mx)
 
 # Mechanism diagnostic with optional existing expert GEMV arithmetic.
 add_executable(expert_replay_bench apps/expert_replay_bench.cpp)
@@ -239,6 +252,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/l2_prefetch.cu
   src/kernels/segment_copy.cu
   src/kernels/glm_mhc.cu
+  src/kernels/dspark_experts.cu
   src/kernels/glm_moe.cu
   src/kernels/moe_w4a4.cu
   src/kernels/gdn_chunk.cu
@@ -1032,14 +1046,14 @@ if(DGPP_ENABLE_IBV)
             -DOUT=${DGPP_VERSION_HEADER} -DBASE_VERSION=${PROJECT_VERSION}
             -P ${CMAKE_SOURCE_DIR}/cmake/version.cmake
     COMMENT "stamping dgpp_version.hpp")
-  add_dependencies(dgpp_serve_app dgpp_version)
+  add_dependencies(dgpp_serve_app dgpp_version expert_repack_mx)
   target_include_directories(dgpp_serve_app PRIVATE ${CMAKE_BINARY_DIR}/generated)
   # The install layout (the versioned artifact, scripts/release.sh): the
   # binary finds the CUDA runtime it was built against beside itself, so
   # a node needs the driver, rdma-core, libnl, libstdc++ and (with video
   # enabled) the system FFmpeg runtime libraries.
-  set_target_properties(dgpp_serve_app PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
-  install(TARGETS dgpp_serve_app RUNTIME DESTINATION bin)
+  set_target_properties(dgpp_serve_app expert_repack_mx PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
+  install(TARGETS dgpp_serve_app expert_repack_mx RUNTIME DESTINATION bin)
   foreach(_lib cudart cublas cublasLt)
     get_target_property(_loc CUDA::${_lib} IMPORTED_LOCATION)
     if(NOT _loc)
@@ -2952,7 +2966,7 @@ if(DGPP_BUILD_BENCHMARKS)
     LIBRARIES dgpp_kernels dgpp_moe_fp4_pack dgpp_moe_mxfp4_native CUDA::cudart)
   dgpp_add_benchmark(mxfp4_backend_bench
     SOURCES benchmarks/micro/mxfp4_backend_bench.cpp benchmarks/micro/mxfp4_weight_scan.cu
-    LIBRARIES dgpp_sm12x_moe CUDA::cudart)
+    LIBRARIES dgpp_sm12x_moe dgpp_kernels CUDA::cudart)
 
   dgpp_add_benchmark(host_penalties_bench
     SOURCES benchmarks/micro/host_penalties_bench.cpp)

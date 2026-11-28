@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/image_input.hpp"
+#include "sched/prefix_retention.hpp"
 
 namespace dgpp::sched {
 
@@ -58,6 +59,7 @@ class PrefixCache {
     // prompt_cache_key: a pinned entry gives way only when no unpinned
     // entry can (the request's, or the first keyed attach's).
     std::string key;
+    PrefixRetention retention;
   };
   struct Stats {
     int64_t hits = 0;
@@ -175,7 +177,7 @@ class PrefixCache {
   // engine) and the entry dies. Returns the slot, or -1 when nothing is
   // evictable; `disk` (optional) receives the victim's disk entry (-1:
   // none) so the caller can tell the cold tier its memory copy went.
-  int evict_lru(int* disk = nullptr);
+  int evict_lru(int* disk = nullptr, const PrefixRetention* incoming = nullptr, int64_t position = 0);
   // A free slot, evicting once when none is free. -1 when neither works.
   int acquire_slot();
 
@@ -184,7 +186,9 @@ class PrefixCache {
   // or -1 when an identical entry is live or pixel storage is full (the caller keeps the slot out
   // of the entry and gives it back).
   int insert(const int64_t* ids, int64_t position, int slot, uint64_t now,
-             const Images& images = {}, int64_t next_token = -1, const std::string& key = "");
+             const Images& images = {}, int64_t next_token = -1, const std::string& key = "",
+             const PrefixRetention& retention = {});
+  bool promote(int index, const PrefixRetention& retention) { return entries_.at(index).retention.merge(retention); }
   const Entry& entry(int index) const { return entries_.at(static_cast<size_t>(index)); }
   int size() const { return static_cast<int>(entries_.size()); }  // records, live or dead
   // `key` (prompt_cache_key) pins the entry when it carries none yet.

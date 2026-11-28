@@ -66,6 +66,7 @@ class DiskCache {
     int memory = -1;           // the PrefixCache entry holding it, or -1
     uint64_t last_use = 0;
     bool live = false;
+    PrefixRetention retention;
     std::string key;           // prompt_cache_key: evicted only after every unpinned entry
     // This rank's digest of the pages' checksums when the spill committed
     // (never serialized: the index bytes are the world's, the slab's bytes
@@ -89,6 +90,7 @@ class DiskCache {
     int64_t restored = 0;
     int64_t restore_failed = 0;
     int64_t evictions = 0;      // disk entries evicted for room
+    uint64_t released_id_bytes = 0;  // Host token-ID capacity freed when entries die.
     int64_t pages_written = 0;  // block and blob pages spills wrote
     int64_t blocks_shared = 0;  // blocks a spill found already on disk
     int64_t pages_read = 0;     // pages restores read
@@ -126,6 +128,10 @@ class DiskCache {
   const Config& config() const { return cfg_; }
   const Stats& stats() const { return stats_; }
   Stats& stats() { return stats_; }
+  // Private live-request pages have no reusable prefix identity. They stay
+  // outside the persistent index and cannot be evicted until released.
+  std::vector<int64_t> take_private_pages(int64_t count);
+  void free_private_pages(std::vector<int64_t>& pages);
   int live_entries() const;
   int pinned_entries() const;  // live entries with a key
   int64_t pages_used() const { return used_pages_; }
@@ -167,6 +173,7 @@ class DiskCache {
   struct Record {
     int64_t position = 0, next_token = -1, mtp_position = 0, blob_page = -1;
     uint32_t ids_pages = 0;
+    PrefixRetention retention;
     std::string key;
     std::vector<int64_t> block_pages;
     int64_t partial_page = -1;
@@ -210,7 +217,9 @@ class DiskCache {
   SpillPlan begin_spill(const int64_t* ids, int64_t position, int64_t next_token,
                         const PrefixCache::Images& images, int64_t mtp_position,
                         const std::vector<uint64_t>& identities, uint64_t partial_identity,
-                        uint64_t op, uint64_t now, int memory_entry, const std::string& key = "");
+                        uint64_t op, uint64_t now, int memory_entry, const std::string& key = "",
+                        const PrefixRetention& retention = {});
+  bool promote(int index, const PrefixRetention& retention) { return entries_.at(index).retention.merge(retention); }
   void commit_spill(int entry);
   void abort_spill(int entry);
 
@@ -245,7 +254,7 @@ class DiskCache {
   int64_t take_run(int64_t n);
   void give_run(int64_t start, int64_t n);
   int find_block(uint64_t identity) const;
-  int lru_victim() const;
+  int lru_victim(const PrefixRetention* incoming = nullptr, int64_t position = 0) const;
   std::vector<int> serialized_order() const;  // resident entries without images, LRU first
   bool pins_protect() const;                  // the pinned pages are within the cap
   int new_block(int64_t page, uint64_t identity);

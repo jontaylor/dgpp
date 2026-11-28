@@ -69,10 +69,12 @@ struct MoeSegment {
   int32_t rows = 0;    // rows in the segment
   int32_t expert = 0;  // view-table expert index (the shared expert last)
 };
+struct MoeTile;
 // Apply exactly the ordinary BF16 SwiGLU arithmetic to disjoint row ranges.
 void launch_moe_swiglu_segments(const uint16_t* gate, const uint16_t* up,
     uint16_t* out, const MoeSegment* segments, int count, int max_rows,
-    int stride, float limit, cudaStream_t stream);
+    int stride, float limit, cudaStream_t stream, const MoeTile* tiles = nullptr,
+    const int32_t* tile_count = nullptr, int tile_capacity = 0, int tile_rows = 0);
 // `max_rows` is the longest segment's row count; `rows_per_block` (0 = no
 // split) splits every segment across blocks along z in pieces of that many
 // rows — for a launch whose segments are long and even (the shared
@@ -202,7 +204,7 @@ void launch_moe_round_bf16(uint16_t* out, const float* acc, int64_t n,
 // The EXL3 slot kernels' expert-run classes (kernels/exl3_gemv.cu): a run
 // of up to kMoeRunTileRows rows takes the 16-row tile at its leader's
 // block; a longer run is cut into groups of up to kMoeRunGroupRows rows,
-// each a 64-row tile. The order kernel writes the groups after the run
+// each a 64-row tile (32 with the medium-group option). The order kernel writes the groups after the run
 // lengths as a launch list (position | rows << 16, -1 past the last), so
 // the 64-row launch's grid is the list's bound, not every position
 // (2026-10-23: 1,400 returning blocks of a 64 KB-smem kernel cost ~240 us
@@ -210,6 +212,9 @@ void launch_moe_round_bf16(uint16_t* out, const float* acc, int64_t n,
 // slots + moe_run_groups_max(slots) entries.
 constexpr int kMoeRunTileRows = 16;
 constexpr int kMoeRunGroupRows = 64;
+constexpr int kMoeMediumGroupRows = 32;
+// Host launch contract shared by both run producers and projection consumers.
+bool exl3_moe_medium_groups(int slots, int top_k);
 DGPP_HD inline int moe_run_groups_max(int slots) { return slots / (kMoeRunTileRows + 1) + 1; }
 
 // ---- decode-slot path (the sync-free MoE, 2026-09-01) --------------------
@@ -248,6 +253,10 @@ DGPP_HD inline int moe_run_groups_max(int slots) { return slots / (kMoeRunTileRo
 void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
                            int top_k, int n_experts, cudaStream_t stream,
                            bool shared_early = false, int32_t* runs = nullptr);
+// Builds the same expert-sorted run table with the resident mask already
+// encoded into order. Cold-wave filters can still recover each logical slot.
+bool try_launch_exl3_resident_order(const int32_t* ids, const uint8_t* resident, int32_t* order,
+                                     int32_t* runs, int slots, int top_k, int experts, cudaStream_t stream);
 void launch_moe_slot_gate_up_swiglu(
     const uint16_t* x, size_t x_stride, const int32_t* ids,
     const int32_t* order, const MoeExpertView* views, int n_routed,

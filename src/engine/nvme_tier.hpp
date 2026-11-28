@@ -52,7 +52,6 @@
 // candidate differs from the other ranks' and the world starts fresh,
 // never with an entry whose checksums pass over someone else's bytes.
 #include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -81,6 +80,7 @@
 
 #include "common/crc32c.hpp"
 #include "common/cache_storage.hpp"
+#include "common/slab_owner.hpp"
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "engine/cache_planes.hpp"
@@ -145,6 +145,8 @@ class NvmeTier {
       throw std::runtime_error("NvmeTier: cannot allocate an aligned page");
     // open_slab() can refuse a duplicate before this object's destructor runs.
     aligned_page_.reset(aligned_page);
+    owner_.acquire(cfg_.slab_path);
+    DGPP_LOG_INFO("rank {}: NVMe cache local PID file {}", cfg_.rank, owner_.pid_file());
     try {
       open_slab();
     } catch (...) {
@@ -320,6 +322,18 @@ class NvmeTier {
     return out;
   }
 
+  void transfer_live_blocks(uint64_t op, const int32_t* blocks, const std::vector<int64_t>& pages, bool restore) {
+    Job job;
+    job.op = op;
+    job.restore = restore;
+    for (size_t i = 0; i < pages.size(); ++i) {
+      if (blocks[i] < 0 || pages[i] < 0 || pages[i] >= pages_)
+        throw std::logic_error("live transfer outside the pool or slab");
+      job.blocks.emplace_back(blocks[i], pages[i]);
+    }
+    jobs_.push_front(std::move(job));
+  }
+
   void spill_begin(const sched::SchedulerEngine::DiskSpill& spill) {
     if (!arena_->filled(spill.slot)) throw std::logic_error("NvmeTier: spilling an empty arena slot");
     const auto& meta = arena_->meta(spill.slot);
@@ -351,13 +365,8 @@ class NvmeTier {
 
   sched::SchedulerEngine::DiskBlocks restore_begin(const sched::SchedulerEngine::DiskRestore& restore) {
     if (restore.position <= 0) throw std::invalid_argument("NvmeTier: restore at position 0");
-    // The file worker is one thread: while it is inside the I/O of an op
-    // the timeout abandoned, nothing can be read from the slab. A restore
-    // asked for now is refused the way a full pool refuses one (the
-    // scheduler keeps the entry and admits the request cold at once)
-    // instead of waiting out another timeout and dropping the entry.
-    if (worker_stuck())
-      throw CachePoolExhausted("NvmeTier: the file worker is stuck in an earlier op's I/O; the restore is refused");
+    // A stuck file worker is rank-local. start_job reports that failure
+    // through the collective commit after every rank starts the same op.
     const int64_t bt = model_->kv_block_tokens();
     const int64_t n_full = bt > 0 ? restore.position / bt : 0;
     if (static_cast<int64_t>(restore.pages.size()) != n_full)
@@ -823,16 +832,6 @@ class NvmeTier {
     }
     // Modern tmpfs can accept O_DIRECT while still keeping all bytes in RAM.
     if (storage.ram_backed) direct_ = false;
-    // One world per slab: a second process on the same binding (a duplicate
-    // deployment) would truncate and write under the first.
-    if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
-      const int err = errno;
-      ::close(fd_);
-      fd_ = -1;
-      throw std::runtime_error("NvmeTier: " + cfg_.slab_path + " is held by another process (" + std::strerror(err) +
-                               "): one world per slab — stop the other deployment or give this one another "
-                               "nvme_cache.path");
-    }
     if (!direct_ && !cfg_.allow_buffered) {
       ::close(fd_);
       fd_ = -1;
@@ -857,13 +856,17 @@ class NvmeTier {
   // startup error, never a torn write later.
   void size_slab() {
     const off_t bytes = static_cast<off_t>(static_cast<size_t>(pages_) * page_bytes_);
-    if (::posix_fallocate(fd_, 0, bytes) != 0) {
+    // posix_fallocate can emulate unsupported NFS allocation by writing one
+    // byte per block. Only attempt native allocation on the serving path.
+    if (::fallocate(fd_, 0, 0, bytes) != 0) {
       const int err = errno;
-      if (::ftruncate(fd_, bytes) != 0) {
+      const bool unsupported = err == EOPNOTSUPP || err == ENOSYS;
+      if (!unsupported || ::ftruncate(fd_, bytes) != 0) {
+        const int failure = unsupported ? errno : err;
         ::close(fd_);
         fd_ = -1;
         throw std::runtime_error("NvmeTier: cannot size " + cfg_.slab_path + " to " + std::to_string(bytes) +
-                                 " bytes: " + std::strerror(err));
+                                 " bytes: " + std::strerror(failure));
       }
       DGPP_LOG_WARN("rank {}: NVMe cache: the filesystem cannot preallocate {} ({}); the slab is sparse and a "
                     "full disk would fail a spill instead",
@@ -892,16 +895,6 @@ class NvmeTier {
     fresh_files();
   }
 
-  // A buffer with the worker that belongs to no running job: the worker is
-  // inside a stuck call for it (it frees a stale buffer the moment the call
-  // returns), so no slice of any op can move until then.
-  bool worker_stuck() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (const Buffer& buf : buffers_)
-      if (buf.state == Buffer::kWorker && (!active_ || buf.job_seq != active_->seq)) return true;
-    return false;
-  }
-
   void start_job() {
     // The job is whole before the worker can see it: a buffer abandoned to
     // the worker by an earlier op keeps the worker reading `active_` under
@@ -910,7 +903,7 @@ class NvmeTier {
     jobs_.pop_front();
     job.seq = ++job_seq_;
     job.block_slices = (static_cast<int64_t>(job.blocks.size()) + per_chunk_ - 1) / per_chunk_;
-    job.blob_slices = (blob_pages_ + per_chunk_ - 1) / per_chunk_;
+    job.blob_slices = job.blob_page < 0 ? 0 : (blob_pages_ + per_chunk_ - 1) / per_chunk_;
     const int64_t ids_slices = job.restore ? 0 : (job.ids_pages + per_chunk_ - 1) / per_chunk_;
     job.slices = job.block_slices + job.blob_slices + ids_slices;
     job.next_slice = 0;
@@ -943,7 +936,8 @@ class NvmeTier {
     else
       DGPP_LOG_INFO("rank {}: NVMe cache {} op {} done in {:.1f} ms ({} blocks, {:.1f} MiB)", cfg_.rank,
                     job.restore ? "restore" : "spill", job.op, ms, job.blocks.size(),
-                    static_cast<double>((job.blocks.size() + static_cast<size_t>(blob_pages_)) * page_bytes_) /
+                    static_cast<double>((job.blocks.size() + static_cast<size_t>(job.blob_page < 0 ? 0 : blob_pages_) +
+                                         static_cast<size_t>(job.ids_pages)) * page_bytes_) /
                         (1024.0 * 1024.0));
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -1103,16 +1097,14 @@ class NvmeTier {
       }
       std::string why;
       bool ok = true;
-      std::vector<int64_t> written;
-      for (size_t j = 0; j < pages.size() && ok; ++j) {
-        uint8_t* record = static_cast<uint8_t*>(buf->pinned) + j * page_bytes_;
-        ok = restore ? read_page(pages[j], record, &why) : write_page(pages[j], record, &why);
-        if (ok && !restore) written.push_back(pages[j]);
+      for (size_t first = 0; first < pages.size() && ok;) {
+        size_t end = first + 1;
+        while (end < pages.size() && pages[end] == pages[end - 1] + 1) ++end;
+        auto* buf_start = static_cast<uint8_t*>(buf->pinned) + first * page_bytes_;
+        ok = transfer_pages(restore, pages[first], end - first, buf_start, &why);
+        first = end;
       }
-      // The pages' CRCs reach the file before the slice counts as
-      // written, so a commit never names a page whose check is not on
-      // disk (a crash between leaves the entry unreadable, never wrong).
-      if (ok && !restore && crc_fd_ >= 0) ok = write_crc_entries(written, &why);
+      if (ok && !restore && crc_fd_ >= 0) ok = write_crc_entries(pages, &why);
       std::lock_guard<std::mutex> lock(mutex_);
       // The job may have ended (abandoned) while the I/O ran: its buffer
       // is free again and its outcome nobody's.
@@ -1130,13 +1122,25 @@ class NvmeTier {
   }
 
   bool write_crc_entries(const std::vector<int64_t>& pages, std::string* why) {
-    for (const int64_t page : pages) {
-      const uint32_t crc = crc_[static_cast<size_t>(page)];
-      if (::pwrite(crc_fd_, &crc, sizeof crc, static_cast<off_t>(page) * static_cast<off_t>(sizeof crc)) !=
-          static_cast<ssize_t>(sizeof crc)) {
-        *why = "write of the CRC of page " + std::to_string(page) + ": " + std::strerror(errno);
-        return false;
+    for (size_t first = 0; first < pages.size();) {
+      size_t end = first + 1;
+      while (end < pages.size() && pages[end] == pages[end - 1] + 1) ++end;
+      size_t bytes = (end - first) * sizeof(uint32_t);
+      const int64_t page = pages[first];
+      const char* data = reinterpret_cast<const char*>(&crc_[static_cast<size_t>(page)]);
+      off_t off = static_cast<off_t>(page * sizeof(uint32_t));
+      while (bytes > 0) {
+        const ssize_t n = ::pwrite(crc_fd_, data, bytes, off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+          *why = "write of page checksums: " + std::string(n == 0 ? "short write" : std::strerror(errno));
+          return false;
+        }
+        bytes -= static_cast<size_t>(n);
+        data += n;
+        off += n;
       }
+      first = end;
     }
     if (::fdatasync(crc_fd_) != 0) {
       *why = std::string("sync of the CRC table: ") + std::strerror(errno);
@@ -1183,57 +1187,39 @@ class NvmeTier {
     if (r > 0) std::this_thread::sleep_for(std::chrono::milliseconds(r));
     return true;
   }
-  bool write_page(int64_t page, const void* buf, std::string* why) {
-    if (!hook(true, page, why)) return false;
-    const uint8_t* p = static_cast<const uint8_t*>(buf);
-    size_t left = page_bytes_;
-    off_t off = static_cast<off_t>(static_cast<size_t>(page) * page_bytes_);
-    while (left > 0) {
-      const ssize_t n = ::pwrite(fd_, p, left, off);
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        *why = "write of page " + std::to_string(page) + ": " + std::strerror(errno);
-        return false;
-      }
-      if (n == 0) {
-        *why = "short write of page " + std::to_string(page);
-        return false;
-      }
-      p += n;
-      off += n;
-      left -= static_cast<size_t>(n);
-    }
-    crc_[static_cast<size_t>(page)] = crc32c(buf, page_bytes_);
-    std::lock_guard<std::mutex> lock(mutex_);
-    stats_.bytes_written += static_cast<int64_t>(page_bytes_);
-    return true;
-  }
   bool read_page(int64_t page, void* buf, std::string* why) {
-    if (!hook(false, page, why)) return false;
-    uint8_t* p = static_cast<uint8_t*>(buf);
-    size_t left = page_bytes_;
-    off_t off = static_cast<off_t>(static_cast<size_t>(page) * page_bytes_);
-    while (left > 0) {
-      const ssize_t n = ::pread(fd_, p, left, off);
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        *why = "read of page " + std::to_string(page) + ": " + std::strerror(errno);
+    return transfer_pages(true, page, 1, static_cast<uint8_t*>(buf), why);
+  }
+
+  bool transfer_pages(bool read, int64_t first, size_t count, uint8_t* data, std::string* why) {
+    for (size_t i = 0; i < count; ++i)
+      if (!hook(!read, first + static_cast<int64_t>(i), why)) return false;
+    const size_t bytes = count * page_bytes_;
+    size_t done = 0;
+    const off_t base = static_cast<off_t>(first) * static_cast<off_t>(page_bytes_);
+    while (done < bytes) {
+      const off_t offset = base + static_cast<off_t>(done);
+      const ssize_t n = read ? ::pread(fd_, data + done, bytes - done, offset)
+                             : ::pwrite(fd_, data + done, bytes - done, offset);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        *why = std::string(read ? "read" : "write") + " at page " + std::to_string(first) + ": " +
+               (n == 0 ? "short transfer" : std::strerror(errno));
         return false;
       }
-      if (n == 0) {
-        *why = "short read of page " + std::to_string(page);
-        return false;
-      }
-      p += n;
-      off += n;
-      left -= static_cast<size_t>(n);
+      done += static_cast<size_t>(n);
     }
-    if (crc32c(buf, page_bytes_) != crc_[static_cast<size_t>(page)]) {
-      *why = "checksum mismatch on page " + std::to_string(page);
-      return false;
+    for (size_t i = 0; i < count; ++i) {
+      const auto page = static_cast<size_t>(first) + i;
+      const uint32_t checksum = crc32c(data + i * page_bytes_, page_bytes_);
+      if (read && checksum != crc_[page]) {
+        *why = "checksum mismatch on page " + std::to_string(page);
+        return false;
+      }
+      if (!read) crc_[page] = checksum;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    stats_.bytes_read += static_cast<int64_t>(page_bytes_);
+    (read ? stats_.bytes_read : stats_.bytes_written) += static_cast<int64_t>(bytes);
     return true;
   }
 
@@ -1248,6 +1234,7 @@ class NvmeTier {
   int64_t blob_pages_ = 0;
   int64_t pages_ = 0;
   int64_t per_chunk_ = 0;
+  SlabOwner owner_;
   int fd_ = -1;
   int crc_fd_ = -1;            // the CRC table beside the slab (persist)
   std::string crc_path_, index_path_;

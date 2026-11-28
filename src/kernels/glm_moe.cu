@@ -10,6 +10,8 @@
 #include <string_view>
 #include <type_traits>
 
+#include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -347,13 +349,21 @@ __global__ void moe_swiglu_clamp_kernel(const uint16_t* __restrict__ gate,
       float_to_bf16_bits(bf16_bits_to_float(t) * u);  // rounding 2 (product)
 }
 
+template <bool Compact>
 __global__ void moe_swiglu_segments_kernel(const uint16_t* gate, const uint16_t* up,
-    uint16_t* out, const MoeSegment* segments, int stride, float limit) {
+    uint16_t* out, const MoeSegment* segments, int stride, float limit,
+    const MoeTile* tiles, const int32_t* tile_count, int tile_rows) {
   dgpp_pdl_wait();
-  const auto segment = segments[blockIdx.y];
+  MoeTile tile{static_cast<int>(blockIdx.y), 0};
+  if constexpr (Compact) {
+    if (static_cast<int>(blockIdx.y) >= *tile_count) return;
+    tile = tiles[blockIdx.y];
+  }
+  const auto segment = segments[tile.seg];
+  const int rows = Compact ? min(tile_rows, segment.rows - tile.m0) : segment.rows;
   const int64_t local = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (local >= static_cast<int64_t>(segment.rows) * stride) return;
-  const int64_t i = static_cast<int64_t>(segment.row0) * stride + local;
+  if (local >= static_cast<int64_t>(rows) * stride) return;
+  const int64_t i = (static_cast<int64_t>(segment.row0) + tile.m0) * stride + local;
   float g = bf16_bits_to_float(gate[i]);
   float u = bf16_bits_to_float(up[i]);
   if (g > limit) g = limit;
@@ -478,6 +488,7 @@ __device__ __forceinline__ SlotMatrix resolve_slot_matrix(
 // interleaved shared_early order yields runs of one. The EXL3 slot
 // kernels' run leader then computes its run's rows as one tile and reads
 // the expert once.
+template <int GroupRows>
 __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
                                       int32_t* __restrict__ order, int32_t* __restrict__ runs,
                                       int slots, int top_k, int n_experts, int shared_early) {
@@ -514,7 +525,7 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
       while (s + L < slots && sorted[s + L] == sorted[s]) ++L;
     }
     runs[s] = L;
-    groups[s] = L > kMoeRunTileRows ? (L + kMoeRunGroupRows - 1) / kMoeRunGroupRows : 0;
+    groups[s] = L > kMoeRunTileRows ? (L + GroupRows - 1) / GroupRows : 0;
   }
   __syncthreads();
   // The long runs' 64-row groups as a launch list after the run lengths
@@ -524,11 +535,83 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
     for (int o = 0; o < s; ++o) base += groups[o];
     int32_t* list = runs + slots;
     for (int g = 0; g < groups[s]; ++g) {
-      const int r0 = g * kMoeRunGroupRows;
-      list[base + g] = (s + r0) | (min(kMoeRunGroupRows, L - r0) << 16);
+      const int r0 = g * GroupRows;
+      list[base + g] = (s + r0) | (min(GroupRows, L - r0) << 16);
     }
     if (s == slots - 1)
       for (int i = base + groups[s]; i < moe_run_groups_max(slots); ++i) list[i] = -1;
+  }
+}
+
+// Use the slot as a secondary key to keep every equal-expert run in the
+// original order. Only the published mask changes the sign of the output.
+constexpr int kResidentOrderThreads = 128;
+constexpr int kResidentOrderSlotBits = 9;
+constexpr unsigned kResidentOrderSlots = 1u << kResidentOrderSlotBits;
+constexpr unsigned kResidentOrderSentinel = kResidentOrderSlots * kResidentOrderSlots - 1;
+
+template <int Items, int GroupRows>
+__global__ void exl3_resident_order_kernel(const int32_t* __restrict__ ids,
+    const uint8_t* __restrict__ resident, int32_t* __restrict__ order,
+    int32_t* __restrict__ runs, int slots, int top_k, int experts) {
+  dgpp_pdl_wait();
+  using Sort = cub::BlockRadixSort<unsigned, kResidentOrderThreads, Items>;
+  using Scan = cub::BlockScan<int, kResidentOrderThreads>;
+  __shared__ union {
+    typename Sort::TempStorage sort;
+    typename Scan::TempStorage scan;
+  } scratch;
+  __shared__ unsigned sorted[kResidentOrderThreads * Items];
+  const int begin = static_cast<int>(threadIdx.x) * Items;
+  unsigned keys[Items];
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const int slot = begin + i;
+    if (slot >= slots) {
+      keys[i] = kResidentOrderSentinel;
+    } else {
+      const int row = slot / (top_k + 1), index = slot % (top_k + 1);
+      const int expert = index < top_k ? ids[row * top_k + index] : experts;
+      if (index < top_k && static_cast<unsigned>(expert) >= static_cast<unsigned>(experts))
+        asm volatile("trap;");
+      keys[i] = (static_cast<unsigned>(expert) << kResidentOrderSlotBits) | slot;
+    }
+  }
+  Sort(scratch.sort).Sort(keys, 0, 2 * kResidentOrderSlotBits);
+#pragma unroll
+  for (int i = 0; i < Items; ++i) sorted[begin + i] = keys[i] >> kResidentOrderSlotBits;
+  __syncthreads();
+
+  int lengths[Items]{}, counts[Items]{}, offsets[Items];
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const int pos = begin + i;
+    if (pos >= slots) continue;
+    const unsigned expert = sorted[pos];
+    const int slot = keys[i] & (kResidentOrderSlots - 1);
+    order[pos] = expert == experts || resident[expert] ? slot : ~slot;
+    if (pos == 0 || expert != sorted[pos - 1]) {
+      int end = pos + 1;
+      while (end < slots && sorted[end] == expert) ++end;
+      lengths[i] = end - pos;
+      if (lengths[i] > kMoeRunTileRows)
+        counts[i] = (lengths[i] + GroupRows - 1) / GroupRows;
+    }
+    runs[pos] = lengths[i];
+  }
+  Scan(scratch.scan).ExclusiveSum(counts, offsets);
+  auto* groups = runs + slots;
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    for (int group = 0; group < counts[i]; ++group) {
+      const int first_row = group * GroupRows;
+      groups[offsets[i] + group] = (begin + i + first_row) |
+          (min(GroupRows, lengths[i] - first_row) << 16);
+    }
+  }
+  if (threadIdx.x == kResidentOrderThreads - 1) {
+    for (int group = offsets[Items - 1] + counts[Items - 1]; group < moe_run_groups_max(slots); ++group)
+      groups[group] = -1;
   }
 }
 
@@ -1019,14 +1102,21 @@ void launch_moe_swiglu_clamp(const uint16_t* gate, const uint16_t* up,
 
 void launch_moe_swiglu_segments(const uint16_t* gate, const uint16_t* up,
     uint16_t* out, const MoeSegment* segments, int count, int max_rows,
-    int stride, float limit, cudaStream_t stream) {
+    int stride, float limit, cudaStream_t stream, const MoeTile* tiles,
+    const int32_t* tile_count, int tile_capacity, int tile_rows) {
   if (count <= 0 || max_rows <= 0) return;
-  if (!gate || !up || !out || !segments || stride <= 0)
+  if (!gate || !up || !out || !segments || stride <= 0 ||
+      (tiles && (!tile_count || tile_capacity <= 0 || tile_capacity > 65535 || tile_rows <= 0)))
     throw std::invalid_argument("moe_swiglu_segments: invalid input");
   constexpr int threads = 256;
-  const auto blocks = (static_cast<int64_t>(max_rows) * stride + threads - 1) / threads;
-  moe_swiglu_segments_kernel<<<dim3(static_cast<unsigned>(blocks), count), threads, 0, stream>>>(
-      gate, up, out, segments, stride, limit);
+  const auto blocks = (static_cast<int64_t>(tiles ? tile_rows : max_rows) * stride + threads - 1) / threads;
+  const dim3 grid(static_cast<unsigned>(blocks), tiles ? tile_capacity : count);
+  if (tiles)
+    moe_swiglu_segments_kernel<true><<<grid, threads, 0, stream>>>(
+        gate, up, out, segments, stride, limit, tiles, tile_count, tile_rows);
+  else
+    moe_swiglu_segments_kernel<false><<<grid, threads, 0, stream>>>(
+        gate, up, out, segments, stride, limit, nullptr, nullptr, 0);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1758,6 +1848,18 @@ void check_slot_args(const void* x, const int32_t* ids,
 
 }  // namespace
 
+bool exl3_moe_medium_groups(int slots, int top_k) {
+  static const bool enabled = [] {
+    const char* mode = std::getenv("DGPP_EXL3_DECODE_MEDIUM_GROUPS");
+    return mode && std::string_view(mode) == "1";
+  }();
+  // The existing group-list bound still applies at <=224 slots:
+  // ceil(run/32) <= 2*run/33 for run >= 17.
+  if (!enabled || top_k != 6 || slots % (top_k + 1)) return false;
+  const int tokens = slots / (top_k + 1);
+  return tokens > kMoeRunTileRows && tokens <= kMoeMediumGroupRows;
+}
+
 void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
                            int top_k, int n_experts, cudaStream_t stream, bool shared_early,
                            int32_t* runs) {
@@ -1765,10 +1867,39 @@ void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
   if (!ids || !order) throw std::invalid_argument("moe_slot_order: null");
   if (slots > 1024)
     throw std::invalid_argument("moe_slot_order: more slots than one block");
-  moe_slot_order_kernel<<<1, static_cast<unsigned>(slots),
-                          static_cast<size_t>(slots) * sizeof(int32_t) * (runs ? 3 : 1),
-                          stream>>>(ids, order, runs, slots, top_k, n_experts, shared_early ? 1 : 0);
+  const size_t shared = static_cast<size_t>(slots) * sizeof(int32_t) * (runs ? 3 : 1);
+  auto launch = [&]<int GroupRows>() {
+    moe_slot_order_kernel<GroupRows><<<1, static_cast<unsigned>(slots), shared, stream>>>(
+        ids, order, runs, slots, top_k, n_experts, shared_early ? 1 : 0);
+  };
+  if (runs && exl3_moe_medium_groups(slots, top_k))
+    launch.template operator()<kMoeMediumGroupRows>();
+  else
+    launch.template operator()<kMoeRunGroupRows>();
   DGPP_CUDA_OK(cudaGetLastError());
+}
+
+bool try_launch_exl3_resident_order(const int32_t* ids, const uint8_t* resident, int32_t* order,
+                                     int32_t* runs, int slots, int top_k, int experts, cudaStream_t stream) {
+  if (slots <= 0 || slots > static_cast<int>(kResidentOrderSlots) || top_k <= 0 ||
+      slots % (top_k + 1) || experts <= 0 || experts >= static_cast<int>(kResidentOrderSlots) - 1)
+    return false;
+  if (!ids || !resident || !order || !runs)
+    throw std::invalid_argument("EXL3 resident order: null buffer");
+  auto launch = [&]<int GroupRows>() {
+    if (slots <= 2 * kResidentOrderThreads)
+      exl3_resident_order_kernel<2, GroupRows><<<1, kResidentOrderThreads, 0, stream>>>(
+          ids, resident, order, runs, slots, top_k, experts);
+    else
+      exl3_resident_order_kernel<4, GroupRows><<<1, kResidentOrderThreads, 0, stream>>>(
+          ids, resident, order, runs, slots, top_k, experts);
+  };
+  if (exl3_moe_medium_groups(slots, top_k))
+    launch.template operator()<kMoeMediumGroupRows>();
+  else
+    launch.template operator()<kMoeRunGroupRows>();
+  DGPP_CUDA_OK(cudaGetLastError());
+  return true;
 }
 
 void launch_moe_slot_down(const uint16_t* act, size_t act_stride,
@@ -1907,7 +2038,7 @@ __device__ __forceinline__ void shared_run_stage(const uint16_t* __restrict__ ro
                                    sx + static_cast<size_t>(r) * k);
 }
 
-template <int R>
+template <int R, bool Paired>
 __global__ __launch_bounds__(shared_run::kThreads) void moe_shared_run_gate_up_swiglu_kernel(
     const uint16_t* __restrict__ x, size_t x_stride, const uint8_t* __restrict__ gate_p,
     const float* __restrict__ gate_s, const uint8_t* __restrict__ up_p, const float* __restrict__ up_s,
@@ -1927,19 +2058,30 @@ __global__ __launch_bounds__(shared_run::kThreads) void moe_shared_run_gate_up_s
     const int n_end = min(n, n0 + unit_rows);
     const int t0 = run * R;
     const int cnt = min(R, tokens - t0);
-    if (run != staged) {
+    const uint16_t* inputs = x;
+    if constexpr (R <= 4) {
+      inputs = sx;
+      if (run != staged) {
       if (staged >= 0) __syncthreads();  // the previous run's readers of sx are done
       shared_run_stage<R>(x + static_cast<size_t>(t0) * x_stride, x_stride, k, cnt, sx);
       __syncthreads();
-      staged = run;
+        staged = run;
+      }
     }
     // A weight row a warp a step.
 #pragma unroll 1
     for (int row = n0 + warp; row < n_end; row += shared_run::kWarps) {
       const size_t scale_row = static_cast<size_t>(row >> rs) * scale_cols;
       float g_acc[R], u_acc[R];
-      fp8_gemv::row_dots<R>(gate_p + static_cast<size_t>(row) * k, gate_s + scale_row, sx, k, lane, g_acc, cs);
-      fp8_gemv::row_dots<R>(up_p + static_cast<size_t>(row) * k, up_s + scale_row, sx, k, lane, u_acc, cs);
+      const auto* gate = gate_p + static_cast<size_t>(row) * k;
+      const auto* up = up_p + static_cast<size_t>(row) * k;
+      if constexpr (Paired) {
+        fp8_gemv::row_dots_pair<R>(gate, gate_s + scale_row, up, up_s + scale_row,
+                                    inputs, k, lane, g_acc, u_acc, cs);
+      } else {
+        fp8_gemv::row_dots<R>(gate, gate_s + scale_row, inputs, k, lane, g_acc, cs);
+        fp8_gemv::row_dots<R>(up, up_s + scale_row, inputs, k, lane, u_acc, cs);
+      }
       if (lane != 0) continue;
 #pragma unroll
       for (int r = 0; r < R; ++r) {
@@ -1965,7 +2107,8 @@ __global__ __launch_bounds__(shared_run::kThreads) void moe_shared_run_down_kern
   extern __shared__ __align__(16) uint16_t sx[];
   const int tiles = (n + unit_rows - 1) / unit_rows;
   const int total = tiles * ((tokens + R - 1) / R);
-  constexpr int kStepRows = shared_run::kWarps * shared_run::kDownRowsPerWarp;
+  constexpr int weight_rows = R > 4 ? 2 : shared_run::kDownRowsPerWarp;
+  constexpr int kStepRows = shared_run::kWarps * weight_rows;
   int staged = -1;
   for (int u = blockIdx.x; u < total; u += gridDim.x) {
     const int run = u / tiles;
@@ -1983,7 +2126,7 @@ __global__ __launch_bounds__(shared_run::kThreads) void moe_shared_run_down_kern
     // another block's.)
 #pragma unroll 1
     for (int sub = n0; sub < n_end; sub += kStepRows)
-      fp8_gemv::block_rows_multi<R, shared_run::kDownRowsPerWarp>(
+      fp8_gemv::block_rows_multi<R, weight_rows>(
           w, scales, sx, sub, n_end, k, out + static_cast<size_t>(t0) * out_step, out_step, rs, cs, cnt);
   }
 }
@@ -1995,7 +2138,11 @@ void dispatch_shared_run(int run_rows, F&& f) {
     case 2: f(std::integral_constant<int, 2>{}); return;
     case 3: f(std::integral_constant<int, 3>{}); return;
     case 4: f(std::integral_constant<int, 4>{}); return;
-    default: throw std::invalid_argument("moe_shared_run: a run is 1..4 rows");
+    case 5: f(std::integral_constant<int, 5>{}); return;
+    case 6: f(std::integral_constant<int, 6>{}); return;
+    case 7: f(std::integral_constant<int, 7>{}); return;
+    case 8: f(std::integral_constant<int, 8>{}); return;
+    default: throw std::invalid_argument("moe_shared_run: a run is 1..8 rows");
   }
 }
 
@@ -2013,15 +2160,27 @@ void launch_moe_shared_run_gate_up_swiglu(const uint16_t* x, size_t x_stride, co
     throw std::invalid_argument("moe_shared_run_gate_up: payloads must be 16B-aligned with k % 16 == 0");
   if (act_step < static_cast<size_t>(n) || blocks < 1)
     throw std::invalid_argument("moe_shared_run_gate_up: act_step below n or no block");
-  const size_t smem = fp8_gemv::smem_bytes(run_rows, k);
+  // A wide decode reads contiguous activation rows through cache. Staging
+  // six H5120 rows would exceed the default per-block shared memory.
+  if (run_rows > 4 && (tokens != run_rows || x_stride != static_cast<size_t>(k) || !gemv::aligned16(x)))
+    throw std::invalid_argument("wide shared expert gate/up requires a single contiguous aligned run");
+  const size_t smem = run_rows > 4 ? 0 : fp8_gemv::smem_bytes(run_rows, k);
+  static const bool paired = [] {
+    const char* value = std::getenv("DGPP_SHARED_GATE_PAIR");
+    return value && value[0] == '1';
+  }();
   if (smem > gemv::kMaxSmemBytes) throw std::invalid_argument("moe_shared_run_gate_up: the run does not fit shared memory");
   dispatch_shared_run(run_rows, [&](auto rc) {
     constexpr int R = decltype(rc)::value;
     const int unit = shared_run::unit_rows(n, blocks);
     const int total = ((n + unit - 1) / unit) * ((tokens + R - 1) / R);
-    moe_shared_run_gate_up_swiglu_kernel<R><<<static_cast<unsigned>(std::min(total, blocks)), shared_run::kThreads, smem,
+    auto launch = [&]<bool Pair>() {
+      moe_shared_run_gate_up_swiglu_kernel<R, Pair><<<static_cast<unsigned>(std::min(total, blocks)), shared_run::kThreads, smem,
                                               stream>>>(x, x_stride, gate_payload, gate_scales, up_payload, up_scales, act,
                                                         act_step, tokens, n, k, limit, rs, cs, unit);
+    };
+    if (paired) launch.template operator()<true>();
+    else launch.template operator()<false>();
     DGPP_CUDA_OK(cudaGetLastError());
   });
 }

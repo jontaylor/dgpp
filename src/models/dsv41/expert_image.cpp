@@ -195,20 +195,27 @@ void save_digest(const std::string& path, const std::string& stamp, const std::s
 }
 }
 std::shared_ptr<expert::ExpertStore> dsv41_prepare_expert_image(
-    const std::string& path, const Dsv41TextConfig& cfg, std::string_view config_json,
+    const std::string& canonical_path, const Dsv41TextConfig& cfg, std::string_view config_json,
     const Dsv41ExpertSources& tensors, int rank, int world, uint64_t chunk_intermediate,
-    bool include_draft, expert::IoMode mode) {
+    bool include_draft, expert::IoMode mode, bool native_mx) {
   using namespace expert;
-  if (path.empty() || config_json.empty() || cfg.weights_exl3 || cfg.fp4_block_size != 32 ||
+  if (canonical_path.empty() || config_json.empty() || cfg.weights_exl3 || cfg.fp4_block_size != 32 ||
       cfg.num_hidden_layers <= 0 || cfg.num_nextn_predict_layers < 0 || cfg.n_routed_experts <= 0 ||
       (include_draft && cfg.num_nextn_predict_layers && (cfg.dspark_n_routed_experts <= 0 || cfg.experts_nvfp4)) ||
       rank < 0 || world <= 0 || cfg.num_nextn_predict_layers > INT32_MAX - cfg.num_hidden_layers)
     throw std::invalid_argument("dsv41 expert image: unsupported source/configuration (mixed NVFP4/MXFP4 draft paging is not implemented)");
+  const std::string path = native_mx ? canonical_path + ".native-mx" : canonical_path;
+  if (native_mx) {
+    if (!std::filesystem::exists(path))
+      throw std::runtime_error("missing native MX image; run expert_repack_mx on " + canonical_path);
+    chunk_intermediate = cfg.moe_intermediate_size / world;
+  }
   const auto format = cfg.experts_nvfp4 ? Format::kNvfp4 : Format::kMxfp4;
   const auto chunks = partition(cfg.hidden_size, cfg.moe_intermediate_size, world, rank,
                                  chunk_intermediate, format);
   StoreIdentity identity;
   identity.format = format;
+  identity.native_mx = native_mx;
   identity.rank = static_cast<uint32_t>(rank);
   identity.world = static_cast<uint32_t>(world);
   identity.hidden = cfg.hidden_size;
@@ -240,6 +247,16 @@ std::shared_ptr<expert::ExpertStore> dsv41_prepare_expert_image(
     if (const auto saved = cached_digest(path, *stamp)) {
       identity.checkpoint_sha256 = digest_bytes(*saved);
       return open_store();
+    }
+    // First native boot can inherit the mapped checkpoint identity from its
+    // source image. Later boots use the native image's own inode-bound stamp.
+    if (native_mx && std::filesystem::exists(canonical_path)) {
+      if (const auto saved = cached_digest(canonical_path, *stamp)) {
+        identity.checkpoint_sha256 = digest_bytes(*saved);
+        auto store = open_store();
+        save_digest(path, *stamp, *saved);
+        return store;
+      }
     }
   }
   adapters::Sha256 hash;
@@ -274,7 +291,7 @@ std::shared_ptr<expert::ExpertStore> dsv41_prepare_expert_image(
   }
   const auto digest = hash.finish();
   identity.checkpoint_sha256 = digest_bytes(digest);
-  if (!std::filesystem::exists(path)) {
+  if (!native_mx && !std::filesystem::exists(path)) {
     ExpertStoreBuilder builder(path, identity, keys);
     size_t record = 0;
     for (int l = 0; l < layers; ++l) {

@@ -48,6 +48,11 @@ void csa2_prepare_kernel_smem();
 void csa2_rmsnorm_bf16(const void* x, int64_t x_stride, const void* w, void* y,
                        int64_t y_stride, int rows, int dim, float eps,
                        cudaStream_t stream);
+// Dense input groups, taking their leading rows in group order into a
+// separate compact output. The normalization arithmetic is identical.
+void csa2_rmsnorm_bf16_grouped_prefix(const uint16_t* x, const uint16_t* w, uint16_t* y,
+                                      int groups, int group_rows, int kept_rows, int dim, float eps,
+                                      cudaStream_t stream);
 
 // The rotary inverse frequencies as the reference's precompute_freqs_cis
 // builds them (fp32): 1 / theta^(2i/dim), and with original_seq_len > 0
@@ -201,18 +206,43 @@ void csa2_compress_decode_update(const float* kv, const float* score, const int3
 // The same row stride is used at every replay size; no counters or initialization
 // are needed. A DSA selection workspace with these bounds is also sufficient.
 size_t csa2_select_workspace_bytes(int max_rows, int64_t max_entries);
+// Keys per row when the same storage serves candidate blocks and their
+// listed entries. Every visible logical entry still participates in scoring.
+int64_t csa2_candidate_key_stride(int64_t entries, int block_size, int candidate_blocks);
 // Decode: parallel stripes score the index cache (the unchanged fp8 dot,
 // relu, folded weight and entry scale); exact radix selection keeps the
 // block maxima. When all complete blocks fit, emit their IDs without scoring.
 // keys_ws has csa2_select_workspace_bytes(rows, max_entries) bytes; max_entries
 // must bound the actual visible entry count. No allocation occurs at launch.
+// Scratch shared by both selectors of a single candidate-source layer.
+// Rows wider than this stride use the ordinary listed dot. Capping the stride
+// bounds the extra writes when only a small fraction of a long scan survives.
+struct Csa2SourceScores {
+  float* data = nullptr;
+  int64_t stride = 0;
+};
+constexpr int64_t kCsa2SavedScoreEntries = 256 * 1024;
+// Saved scores share the prefill gather buffer. A zero stride disables reuse.
+int64_t csa2_source_score_stride(int rows, int64_t max_entries);
+// Select individual visible entries on plain index layers. Positions already
+// include compression; workspace and counters follow the DSA decode contract.
+void csa2_select_plain_decode(const void* q_fp8, const float* w_folded, const int32_t* req_ids,
+                              const int64_t* positions, int rows, const int32_t* block_tables,
+                              int blocks_per_request, const void* index_k, const float* index_scale,
+                              int entries_per_block, int heads, int select_k, int32_t* selected,
+                              int32_t* counts, void* workspace, int64_t max_entries,
+                              int32_t* counters, cudaStream_t stream);
+
+// Optional source_scores is disjoint FP32 scratch [rows, stride].
+// Pass it to the following listed selection only for the very same queries,
+// positions, keys and candidate result. Short rows still score directly.
 void csa2_select_candidates_decode(const void* q_fp8, const float* w_folded, const int32_t* req_ids,
                                    const int64_t* pos_sel, int rows, const int32_t* block_tables,
                                    int blocks_per_request, const void* index_k,
                                    const float* index_scale, int entries_per_block, int heads,
                                    int block_size, int topk_blocks, uint64_t* keys_ws,
                                    int64_t max_entries, int32_t* cand_out, int32_t* cand_counts,
-                                   cudaStream_t stream);
+                                   cudaStream_t stream, Csa2SourceScores source_scores = {});
 // Decode, a restricted (or short) selection: the `select_k` best entries
 // among a row's candidate pool (cand: the block ids [rows, cand_stride],
 // cand_counts, block_size — the partial newest block appended) — or,
@@ -228,7 +258,7 @@ void csa2_select_listed_decode(const void* q_fp8, const float* w_folded, const i
                                const float* index_scale, int entries_per_block, int heads,
                                const int32_t* cand, int cand_stride, const int32_t* cand_counts,
                                int block_size, int select_k, uint64_t* keys_ws, int64_t max_entries,
-                               int32_t* topk_out, int32_t* counts, cudaStream_t stream);
+                               int32_t* topk_out, int32_t* counts, cudaStream_t stream, Csa2SourceScores source_scores = {});
 // Prefill: the per-row logits over entries [0, n) from the dot buffer
 // (fp32 [rows * heads, dot_stride], row r head h at r * heads + h):
 // sum_h w_folded[r, h] * relu(dot) * k_scale[j]; entries at or past the

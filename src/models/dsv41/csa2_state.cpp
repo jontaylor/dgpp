@@ -15,8 +15,8 @@ void check_shape(const Csa2PoolShape& s) {
   for (const int r : s.cache_ratio)
     if ((r != 1 && r != 2) || s.block_tokens % r != 0)
       throw std::invalid_argument("csa2 state pool: a cache ratio must be 1 or 2 and divide the block");
-  if (s.token_slots / s.block_tokens * s.block_tokens >= (int64_t(1) << 21))
-    throw std::invalid_argument("csa2 state pool: entry id space exceeds 2^21 (the select keys)");
+  if (s.token_slots > INT32_MAX)
+    throw std::invalid_argument("csa2 state pool: physical token slots exceed the 32-bit index range");
 }
 }  // namespace
 

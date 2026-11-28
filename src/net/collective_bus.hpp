@@ -249,25 +249,30 @@ class CollectiveBus {
   // generations each replay produces (per-gen cells carry the handoff).
   //
   // Session (one or more variants per bus):
-  //   graph_record_begin(error, variant) — open one variant. Requires a
-  //                              quiet bus: no held staging handout, no eager collective in
-  //                              flight or queued, consumers not running.
+  //   graph_record_begin(error, variant, replace) — open one variant on a quiet
+  //                              bus with all windows finished, staging returned,
+  //                              eager collectives retired and persistent consumers disabled.
   //                              Harness send() closes from here (the
   //                              graph kernels claim doorbells exactly
   //                              like eager collectives) and stays closed
   //                              for the bus's lifetime — one graph era.
-  //                              A variant id may be recorded once; every
-  //                              variant owns a disjoint cell set.
+  //                              By default the id must be unused. With replace=true
+  //                              it must be recorded. The caller must retire all GPU
+  //                              work using the old exec and destroy it first.
+  //                              A rejected begin preserves every plan. An accepted
+  //                              replacement reuses the variant's cell slab, which
+  //                              the next arm resets and publishes for the new plan.
   //   allreduce_record()      — per collective node, between the caller's
   //                              cudaStreamBeginCapture/EndCapture on the
   //                              same stream. src/dst are device pointers
-  //                              that must stay valid for the bus's
-  //                              lifetime (baked into the graph). Same
+  //                              that must stay valid through the last replay
+  //                              of this graph (baked into its nodes). Same
   //                              element contract as allreduce(); results
   //                              are bitwise the eager machine's.
-  //   graph_record_end()      — close and publish to the engine. At least
-  //                              one node required; at most
-  //                              BusOptions::graph_nodes_per_variant nodes.
+  //   graph_record_end()      — close and publish to the engine. A multi-rank
+  //                              plan needs 1..BusOptions::graph_nodes_per_variant
+  //                              nodes. An empty multi-rank recording leaves its
+  //                              id unused, including after replacement.
   //
   // Replay (per step):
   //   graph_replay_arm(error, variant) — select a recorded variant, reset
@@ -312,7 +317,7 @@ class CollectiveBus {
   // Any graph failure (a generation exits on deadline/poison, a lane
   // fails, a post fails) poisons the era: further arm/finish report it,
   // and the eager gate stays closed (the bus must be restarted).
-  bool graph_record_begin(std::string* error, int variant = 0);
+  bool graph_record_begin(std::string* error, int variant = 0, bool replace = false);
   // release_dependents: the node releases the kernel recorded behind it
   // once the collective is running (kernels/pdl.cuh), for a dependent that
   // loads its own weights before its wait. Honored only while this bus is

@@ -120,6 +120,24 @@ DGPP_TEST(mma_gemv_oracle_rejects_nonfinite_outputs) {
   }
 }
 
+DGPP_TEST(mma_gemv_sparse_bf16_head_matches_full_scores) {
+  const int n = 8195, k = 512;
+  const Problem p = make(37, n, k, 0, 5, 714);
+  Dev d(p);
+  const std::vector<int32_t> columns{0, 3, 63, 64, 1017, 8130, n - 1};
+  for (int rows : {4, 19, 37}) {
+    dgpp::launch_mma_gemv_bf16_f32(d.act, k, d.w16, d.outf, rows, n, k, n, nullptr);
+    const auto expected = fetch_f(d.outf + size_t(rows - 1) * n, n);
+    DGPP_CUDA_OK(cudaMemset(d.outf, 0, n * sizeof(float)));
+    require(dgpp::try_mma_gemv_bf16_columns(d.act + size_t(rows - 1) * k, d.w16,
+        d.outf, n, k, columns.data(), columns.size(), nullptr, 0, nullptr), "sparse BF16 head");
+    const auto got = fetch_f(d.outf, n);
+    for (int col : columns)
+      require(std::memcmp(&expected[col], &got[col], sizeof(float)) == 0, "matched full-head bits");
+    require(got[511] == 0, "unrequested weight tile was skipped");
+  }
+}
+
 DGPP_TEST(mma_gemv_fp8_weight_rounding) {
   // One nonzero weight per output column isolates conversion from accumulation.
   // Place every E4M3 code in each of the 16 positions of a vector load.

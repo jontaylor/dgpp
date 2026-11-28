@@ -50,6 +50,14 @@ expert::PagingOptions parse_expert_paging(const minijson::Value& v, const std::s
       policy = true;
     } else if (key == "budget_bytes") { p.budget_bytes = integer(x, what, key, 1); budget = true; }
     else if (key == "image_directory") { result.image_directory = string(x, what, key); directory = true; }
+    else if (key == "mapped_native_decode") {
+      if (!x.is_bool()) bad(what, key, "expected true or false");
+      result.cache.mapped_native_decode = x.as_bool();
+    }
+    else if (key == "native_mx_image") {
+      if (!x.is_bool()) bad(what, key, "expected true or false");
+      result.native_mx_image = x.as_bool();
+    }
     else if (key == "chunk_intermediate") result.chunk_intermediate = integer(x, what, key, 32, 1 << 20);
     else if (key == "adapt_every_routes") result.adapt_every_routes = integer(x, what, key, 1);
     else if (key == "execution_slots") result.cache.execution_slots = integer(x, what, key, 1, 4096);
@@ -83,6 +91,10 @@ expert::PagingOptions parse_expert_paging(const minijson::Value& v, const std::s
     else bad(what, key, "unknown setting");
   }
   if (!policy || !budget || !directory) bad(what, "", "policy, budget_bytes and image_directory are required");
+  if (result.cache.mapped_native_decode && !result.native_mx_image)
+    bad(what, "mapped_native_decode", "requires native_mx_image");
+  if (result.native_mx_image && p.policy != Policy::kWholeExpert)
+    bad(what, "native_mx_image", "requires whole_expert_cache");
   if (result.chunk_intermediate % 32) bad(what, "chunk_intermediate", "must align to 32 intermediate values");
   if (r.workers > r.buffers || r.max_pending < r.buffers) bad(what, "io_buffers", "require workers <= buffers <= queue_depth");
   if (p.policy == Policy::kWholeExpert && p.initial_fraction) bad(what, "initial_fraction", "only valid for adaptive_fractional_cache");
@@ -113,6 +125,8 @@ std::string expert_paging_json(const expert::PagingOptions& o) {
       << ",\"layer_local_history\":" << (p.layer_local_history ? "true" : "false")
       << ",\"learn_load_cost\":" << (p.learn_load_cost ? "true" : "false")
       << ",\"cooldown_routes\":" << p.cooldown_routes;
+  if (o.cache.mapped_native_decode) out << ",\"mapped_native_decode\":true";
+  if (o.native_mx_image) out << ",\"native_mx_image\":true";
   if (p.initial_fraction) out << ",\"initial_fraction\":" << *p.initial_fraction;
   if (p.adaptation_bytes != UINT64_MAX) out << ",\"adaptation_bytes\":" << p.adaptation_bytes;
   out << '}';

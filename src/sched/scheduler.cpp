@@ -11,6 +11,10 @@
 #include <string>
 #include <utility>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 #include "common/log.hpp"
 
 namespace dgpp::sched {
@@ -71,6 +75,7 @@ const char* reason_name(Scheduler::Result::Reason r) {
     case Scheduler::Result::Reason::kEos: return "eos";
     case Scheduler::Result::Reason::kSteps: return "steps";
     case Scheduler::Result::Reason::kCancelled: return "cancelled";
+    case Scheduler::Result::Reason::kStorageError: return "live KV storage failure";
     case Scheduler::Result::Reason::kPoolExhausted: return "pool exhausted";
     default: return "none";
   }
@@ -153,6 +158,9 @@ Scheduler::Scheduler(SchedulerEngine* engine,
     DGPP_LOG_WARN("sched: the NVMe cache is configured but the prefix cache is off — the cold tier stays off");
     disk_info_ = SchedulerEngine::DiskInfo{};
   }
+  if (policy_.mode == AdmissionPolicy::Mode::kParkOnPressure &&
+      (!disk_info_.enabled || !engine_->supports_parking() || prefix_info_.block_tokens <= 0))
+    throw std::invalid_argument("park admission requires a live KV parking engine and a configured disk tier");
   if (disk_info_.enabled) {
     if (disk_info_.pages <= 0 || disk_info_.page_bytes == 0 || disk_info_.blob_pages <= 0)
       throw std::invalid_argument("Scheduler: the engine's cold tier reports an empty slab");
@@ -169,6 +177,10 @@ Scheduler::Scheduler(SchedulerEngine* engine,
     // ids read back from the slab, become resident before the first tick
     // — the same bytes on every rank, so the same index.
     if (disk_info_.persist) {
+#ifdef __GLIBC__
+      const char* trim = std::getenv("DGPP_PREFIX_HEAP_TRIM");
+      trim_prefix_heap_ = trim && std::string_view(trim) == "1";
+#endif
       const std::vector<uint8_t> adopted = engine_->disk_adopted_index();
       if (!adopted.empty()) {
         const std::vector<uint64_t> digests = engine_->disk_adopted_digests();
@@ -180,8 +192,17 @@ Scheduler::Scheduler(SchedulerEngine* engine,
         else
           DGPP_LOG_INFO("sched: NVMe cache: {} entries adopted from the previous run ({} dropped as unreadable)",
                         a.entries, a.dropped);
+        for (const int index : disk_.live())
+          for (const auto& owner : disk_.entry(index).retention.turns)
+            retention_turn_ = std::max(retention_turn_, owner.second);
         if (a.dropped > 0 || !a.error.empty()) persist_disk_index();  // the file says what memory holds
       }
+#ifdef __GLIBC__
+      if (trim_prefix_heap_ && !adopted.empty()) {
+        malloc_trim(0);
+        next_prefix_trim_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      }
+#endif
     }
   }
 }
@@ -194,7 +215,7 @@ bool Scheduler::is_eos(int32_t token) const {
 
 int64_t Scheduler::initial_reserve_tokens(const SchedulerRequest& spec) const {
   const int64_t full = reserve_tokens(spec);
-  if (policy_.mode != AdmissionPolicy::Mode::kGrowOnDemand) return full;
+  if (policy_.mode == AdmissionPolicy::Mode::kFullReserve) return full;
   // The window, never less than one step's width plus the pending token
   // (a step writes at most max_tokens_per_step rows past the KV's end).
   const int64_t headroom =
@@ -214,11 +235,11 @@ int Scheduler::youngest_active_after(int arrival) const {
 }
 
 void Scheduler::grow_reservations() {
-  if (policy_.mode != AdmissionPolicy::Mode::kGrowOnDemand) return;
+  if (policy_.mode == AdmissionPolicy::Mode::kFullReserve) return;
   const int64_t width = engine_->max_tokens_per_step();
   for (size_t i = 0; i < requests_.size(); ++i) {  // arrival order = priority
     Request& r = requests_[i];
-    if (r.state != State::kActive) continue;
+    if (r.state != State::kActive && r.state != State::kWaitingGrowth) continue;
     const int64_t prompt = static_cast<int64_t>(r.spec.prompt.size());
     const int64_t full = prompt + r.spec.max_steps;
     // The KV holds prompt + steps_done - 1 tokens (the last pick is pending);
@@ -238,7 +259,26 @@ void Scheduler::grow_reservations() {
       const int64_t free_blocks =
           engine_->pool_blocks_total() - engine_->pool_blocks_in_use();
       if (fits) {
+        r.park_write_failed = false;
+        r.state = State::kActive;
         if (engine_->reservation_blocks(target) - held > free_blocks) target = need;
+        break;
+      }
+      if (policy_.mode == AdmissionPolicy::Mode::kParkOnPressure) {
+        // A suspended decoder retains its slot. Drop optional snapshot refs
+        // so they cannot pin an entire history after the live table is freed.
+        if (r.attach_entry >= 0) {
+          cache_.detach(r.attach_entry);
+          r.attach_entry = -1;
+          continue;
+        }
+        if (r.rolling_slot >= 0) {
+          free_arena_slot(r.rolling_slot);
+          r.rolling_slot = -1;
+          r.rolling_position = -1;
+          continue;
+        }
+        r.state = State::kWaitingGrowth;
         break;
       }
       // No evictable cache remains and even the minimum does not fit: the
@@ -266,6 +306,95 @@ void Scheduler::grow_reservations() {
         "{}/{} blocks in use)",
         r.spec.id, target, engine_->reservation_blocks(target),
         engine_->pool_blocks_in_use(), engine_->pool_blocks_total());
+  }
+}
+
+bool Scheduler::parking_pending() const {
+  if (policy_.mode != AdmissionPolicy::Mode::kParkOnPressure) return false;
+  return std::any_of(requests_.begin(), requests_.end(), [](const Request& r) {
+    return r.state == State::kWaitingGrowth || r.state == State::kParking ||
+           r.state == State::kParked || r.state == State::kRestoring;
+  });
+}
+
+void Scheduler::begin_live_transfer(Request& r, bool restore) {
+  DiskOp op;
+  op.op = next_disk_op_++;
+  op.restore = restore;
+  op.live_transfer = true;
+  op.slot = r.slot;
+  op.id = r.spec.id;
+  op.position = static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
+  engine_->transfer_live_blocks(op.op, r.slot, r.park_pages, restore);
+  r.state = restore ? State::kRestoring : State::kParking;
+  cache_.note(restore ? 14 : 13, op.op, static_cast<uint64_t>(op.position));
+  emit_prefix(r.spec.id, restore ? "resume_begin" : "park_begin", op.position, r.slot);
+  disk_ops_.push_back(std::move(op));
+}
+
+void Scheduler::schedule_parking() {
+  if (!parking_pending() || !disk_ops_.empty()) return;
+  // Let existing readers and decoders drain. Resume the oldest suspended
+  // request when its working set plus another growth window actually fits.
+  Request* oldest = nullptr;
+  for (Request& r : requests_)
+    if (r.state == State::kParked && (!oldest || r.park_order < oldest->park_order)) oldest = &r;
+  if (oldest) {
+    Request& r = *oldest;
+    const int64_t used = static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done;
+    const int64_t target = std::min(reserve_tokens(r.spec),
+        used + std::max<int64_t>(policy_.window_tokens, engine_->max_tokens_per_step()));
+    if (ensure_free_blocks(engine_->reservation_blocks(target), r.spec.id)) {
+      engine_->reserve(r.slot, target);
+      r.reserved_tokens = target;
+      begin_live_transfer(r, true);
+      return;
+    }
+  }
+
+  // When several decoders reach their windows together, keep the oldest
+  // resident. The replicated request order determines the victim on both ranks.
+  for (auto it = requests_.rbegin(); it != requests_.rend(); ++it) {
+    Request& r = *it;
+    if (r.state != State::kWaitingGrowth || r.park_write_failed) continue;
+    const int64_t position = static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
+    const int64_t pages = (position + prefix_info_.block_tokens - 1) / prefix_info_.block_tokens;
+    bool evicted = false;
+    while (disk_.pages_total() - disk_.pages_used() < pages) {
+      int memory = -1;
+      const int victim = disk_.evict_lru(&memory);
+      if (victim < 0) break;
+      drop_disk_link(memory, victim);
+      evicted = true;
+    }
+    if (evicted) persist_disk_index();
+    r.park_pages = disk_.take_private_pages(pages);
+    if (r.park_pages.empty()) {
+      // A live peer can still release pages or KV. If all are blocked,
+      // report a storage failure on this request and let its peers continue.
+      const bool draining = std::any_of(requests_.begin(), requests_.end(), [](const Request& peer) {
+        return peer.state == State::kActive || peer.state == State::kPrefilling;
+      });
+      if (!draining) retire(static_cast<int>(&r - requests_.data()), Result::Status::kDone, Result::Reason::kStorageError);
+      return;
+    }
+    r.park_order = next_park_order_++;
+    begin_live_transfer(r, false);
+    return;
+  }
+  // A failed write leaves the original KV intact. Give every peer a chance
+  // to drain or park. If every remaining resident decoder is blocked after
+  // write failures, return one explicit error so the others can progress.
+  const bool draining = std::any_of(requests_.begin(), requests_.end(), [](const Request& r) {
+    return r.state == State::kActive || r.state == State::kPrefilling;
+  });
+  if (!draining) {
+    for (size_t i = requests_.size(); i-- > 0;) {
+      if (requests_[i].state == State::kWaitingGrowth && requests_[i].park_write_failed) {
+        retire(static_cast<int>(i), Result::Status::kDone, Result::Reason::kStorageError);
+        break;
+      }
+    }
   }
 }
 
@@ -332,6 +461,7 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
   // floor, only on a family whose extra snapshots preserve the walk.
   if (policy_.prefix_head_snapshots && prefix_info_.body_snapshots) {
     for (const int64_t b : r.spec.boundaries) {
+      if (r.spec.first_user >= 0 && b != r.spec.first_user) continue;
       const int64_t head = (b / align) * align;
       if (head <= 0) continue;  // the opening marker: no prefix before it
       if (head >= floor_tokens && head > plan.attach_position && head < plan.snap_position &&
@@ -378,13 +508,13 @@ bool Scheduler::snapshot_needs_block(int64_t position, int64_t previous) const {
          (previous < 0 || snapshot_blocks(previous) == 0);
 }
 
-bool Scheduler::ensure_free_blocks(int64_t need, const std::string& id) {
+bool Scheduler::ensure_free_blocks(int64_t need, const std::string& id, const PrefixRetention* incoming, int64_t position) {
   if (need <= 0) return true;
   for (;;) {
     const int64_t free =
         engine_->pool_blocks_total() - engine_->pool_blocks_in_use();
     if (free >= need) return true;
-    const int slot = evict_memory_entry();
+    const int slot = evict_memory_entry(incoming, position);
     if (slot < 0) return false;
     free_arena_slot(slot);
     emit_prefix(id, "evict", 0, slot);
@@ -430,6 +560,7 @@ bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
 }
 
 int Scheduler::next_admissible() {
+  if (parking_pending()) return -1;
   for (size_t i = 0; i < requests_.size(); ++i) {
     if (requests_[i].state != State::kQueued) continue;
     // A request waiting on the cold tier's restore of its deepest state
@@ -544,6 +675,12 @@ bool Scheduler::try_submit(SchedulerRequest request) {
   Request r;
   r.spec = std::move(request);
   if (cache_on(r)) {
+    const auto& thread = r.spec.thread_key.empty() ? r.spec.cache_key : r.spec.thread_key;
+    if (!thread.empty()) {
+      r.thread = PrefixCache::kSeed;
+      for (const unsigned char c : thread) r.thread = PrefixCache::extend_hash(r.thread, c);
+      r.turn = ++retention_turn_;
+    }
     r.cache_images = cache_.image_keys(r.spec.images);
     // The prompt's cuts and their prefix hashes, once: the lookups at every
     // tick this request waits are then O(cuts) probes.
@@ -739,10 +876,10 @@ void Scheduler::admit(int arrival) {
       if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) disk_.touch(d, ticks_);
       pp.attach_slot = cache_.entry(plan.attach_entry).slot;
       pp.attach_position = plan.attach_position;
-      log_prefix_within(r, plan);
+      note_attach(r, plan);
     }
     if (plan.snap_position > 0) {
-      snap_slot = acquire_arena_slot(r.spec.id);
+      snap_slot = snapshot_slot(r, plan.snap_position);
       if (snap_slot >= 0) {
         pp.snap_slot = snap_slot;
         pp.snap_position = plan.snap_position;
@@ -753,14 +890,14 @@ void Scheduler::admit(int arrival) {
     // The head cut before the body cut: shared by every conversation under
     // the system prompt, it is the more valuable entry when slots are scarce.
     if (plan.head_snap_position > 0) {
-      pp.head_snap_slot = acquire_arena_slot(r.spec.id);
+      pp.head_snap_slot = snapshot_slot(r, plan.head_snap_position);
       if (pp.head_snap_slot >= 0)
         pp.head_snap_position = plan.head_snap_position;
       else
         ++cache_.stats().skipped_no_slot;
     }
     if (plan.body_snap_position > 0) {
-      pp.body_snap_slot = acquire_arena_slot(r.spec.id);
+      pp.body_snap_slot = snapshot_slot(r, plan.body_snap_position);
       if (pp.body_snap_slot >= 0)
         pp.body_snap_position = plan.body_snap_position;
       else
@@ -819,13 +956,13 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
         pp.attach_slot = cache_.entry(plan.attach_entry).slot;
         pp.attach_position = plan.attach_position;
         emit_prefix(r.spec.id, "attach", plan.attach_position, pp.attach_slot);
-        log_prefix_within(r, plan);
+        note_attach(r, plan);
       } else {
         ++cache_.stats().misses;
         log_prefix_miss(r);
       }
       if (plan.snap_position > 0) {
-        r.prefill_snap_slot = acquire_arena_slot(r.spec.id);
+        r.prefill_snap_slot = snapshot_slot(r, plan.snap_position);
         r.prefill_snap_position = plan.snap_position;
         if (r.prefill_snap_slot >= 0) {
           pp.snap_slot = r.prefill_snap_slot;
@@ -833,7 +970,7 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
         } else ++cache_.stats().skipped_no_slot;
       }
       if (plan.head_snap_position > 0) {
-        r.prefill_head_slot = acquire_arena_slot(r.spec.id);
+        r.prefill_head_slot = snapshot_slot(r, plan.head_snap_position);
         r.prefill_head_position = plan.head_snap_position;
         if (r.prefill_head_slot >= 0) {
           pp.head_snap_slot = r.prefill_head_slot;
@@ -842,7 +979,7 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
           ++cache_.stats().skipped_no_slot;
       }
       if (plan.body_snap_position > 0) {
-        r.prefill_body_slot = acquire_arena_slot(r.spec.id);
+        r.prefill_body_slot = snapshot_slot(r, plan.body_snap_position);
         r.prefill_body_position = plan.body_snap_position;
         if (r.prefill_body_slot >= 0) {
           pp.body_snap_slot = r.prefill_body_slot;
@@ -895,7 +1032,7 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
 void Scheduler::advance_prefill(int arrival, int64_t budget) {
   Request& r = requests_[static_cast<size_t>(arrival)];
   std::vector<int> decoders, slots;
-  if (policy_.prefill_early_admission && mixed_stepped_.empty()) {
+  if (policy_.prefill_early_admission && !policy_.prefill_latency.prefill_first_quanta && mixed_stepped_.empty()) {
     for (int off = 1; off <= static_cast<int>(requests_.size()) &&
          static_cast<int>(decoders.size()) < decode_batch_capacity_; ++off) {
       const int i = (cursor_ + off) % static_cast<int>(requests_.size());
@@ -905,7 +1042,7 @@ void Scheduler::advance_prefill(int arrival, int64_t budget) {
     }
   }
   if (!decoders.empty() && engine_->can_mix_prefill(r.slot, slots)) {
-    rolling_snapshots();
+    rolling_snapshots(&decoders);
     const auto started = std::chrono::steady_clock::now();
     const auto result = engine_->advance_prefill_and_step(r.slot, budget, slots);
     const double ms = std::chrono::duration<double, std::milli>(
@@ -935,7 +1072,7 @@ void Scheduler::advance_prefill_group(const std::vector<int>& arrivals, const st
   std::vector<int> slots;
   for (const int a : arrivals) slots.push_back(requests_[static_cast<size_t>(a)].slot);
   std::vector<int> decoders, decode_slots;
-  if (policy_.prefill_early_admission && mixed_stepped_.empty()) {
+  if (policy_.prefill_early_admission && !policy_.prefill_latency.prefill_first_quanta && mixed_stepped_.empty()) {
     for (int off = 1; off <= static_cast<int>(requests_.size()) &&
          static_cast<int>(decoders.size()) < decode_batch_capacity_; ++off) {
       const int i = (cursor_ + off) % static_cast<int>(requests_.size());
@@ -945,7 +1082,7 @@ void Scheduler::advance_prefill_group(const std::vector<int>& arrivals, const st
     }
   }
   if (engine_->can_mix_prefill_group(slots, decode_slots)) {
-    rolling_snapshots();
+    rolling_snapshots(&decoders);
     const auto started = std::chrono::steady_clock::now();
     const auto result = engine_->advance_prefill_group_and_step(slots, budgets, decode_slots);
     const double ms = std::chrono::duration<double, std::milli>(
@@ -1078,11 +1215,13 @@ void Scheduler::finish_prefill_snapshot(Request& r, int slot, int64_t position, 
   }
   const int64_t next_token =
       prefix_info_.prefill_lookahead ? r.spec.prompt.at(static_cast<size_t>(position)) : -1;
+  const auto meta = retention_at(r, position);
   const int entry =
-      cache_.insert(r.spec.prompt.data(), position, slot, ticks_, r.cache_images, next_token, r.spec.cache_key);
-  if (entry < 0)
+      cache_.insert(r.spec.prompt.data(), position, slot, ticks_, r.cache_images, next_token, r.spec.cache_key, meta);
+  if (entry < 0) {
+    promote_existing(r, position, next_token, meta);
     free_arena_slot(slot);
-  else {
+  } else {
     ++cache_.stats().snapshots;
     if (head) ++cache_.stats().head_snapshots;
     emit_prefix(r.spec.id, "snapshot", position, slot);
@@ -1318,6 +1457,7 @@ bool Scheduler::append_token(int arrival, int32_t token,
 void Scheduler::retire(int arrival, Result::Status status,
                        Result::Reason reason) {
   Request& r = requests_[static_cast<size_t>(arrival)];
+  disk_.free_private_pages(r.park_pages);
   if (r.slot >= 0) engine_->prefill_monitor()->finish(r.slot);
   if (r.state == State::kPrefilling)
     prefill_request_ms_ += std::chrono::duration<double, std::milli>(
@@ -1336,6 +1476,14 @@ void Scheduler::retire(int arrival, Result::Status status,
     previous_sequence_.assign(prompt.begin(), prompt.end());
     previous_prompt_size_ = prompt.size();
     previous_sequence_.insert(previous_sequence_.end(), r.generated.begin(), r.generated.end());
+  }
+  if (reason == Result::Reason::kEos && cache_on(r)) {
+    const int64_t n = static_cast<int64_t>(r.spec.prompt.size());
+    const int64_t align = cache_.config().align;
+    const int64_t cut = (n + r.steps_done - 1) / align * align;
+    // Short responses can end in the same aligned block as a prefill hit.
+    if (cut > 0 && cut < n)
+      promote_existing(r, cut, r.spec.prompt[cut], retention_at(r, cut, true));
   }
   // The slot's draft acceptance for the retire line, read before close
   // resets it.
@@ -1377,11 +1525,11 @@ void Scheduler::retire(int arrival, Result::Status status,
         static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
     if (committed > 0 && committed % align == 0 && committed != r.rolling_position &&
         committed > r.attach_position && committed >= policy_.prefix_min_tokens) {
-      if (r.rolling_slot < 0) r.rolling_slot = acquire_arena_slot(r.spec.id);
+      if (r.rolling_slot < 0) r.rolling_slot = snapshot_slot(r, committed, reason == Result::Reason::kEos);
       if (r.rolling_slot < 0) {
         ++cache_.stats().skipped_no_slot;
       } else if (snapshot_needs_block(committed, r.rolling_position) &&
-                 !ensure_free_blocks(1, r.spec.id)) {
+                 !ensure_snapshot_blocks(1, r, committed, reason == Result::Reason::kEos)) {
         ++cache_.stats().skipped_no_block;
       } else {
         engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
@@ -1420,7 +1568,15 @@ void Scheduler::retire(int arrival, Result::Status status,
       if (gen > 0)
         ids.insert(ids.end(), r.generated.begin(), r.generated.begin() + gen);
       if (static_cast<int64_t>(ids.size()) == position) {
-        const int e = cache_.insert(ids.data(), position, slot, ticks_, r.cache_images, -1, r.spec.cache_key);
+        const int64_t last = static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
+        const auto meta = retention_at(r, position, reason == Result::Reason::kEos &&
+                                                    last - position < cache_.config().align);
+        const int e = cache_.insert(ids.data(), position, slot, ticks_, r.cache_images, -1, r.spec.cache_key, meta);
+        if (e < 0 && disk_.enabled()) {
+          const auto hash = PrefixCache::with_images(PrefixCache::hash_prefix(ids.data(), position), position, r.cache_images);
+          const int d = disk_.find_exact(ids.data(), position, hash, r.cache_images, -1);
+          if (d >= 0 && disk_.promote(d, meta)) persist_disk_index();
+        }
         if (e >= 0) {
           kept = true;
           ++cache_.stats().close_entries;
@@ -1475,7 +1631,7 @@ void Scheduler::retire(int arrival, Result::Status status,
           1000.0 * decode_s / r.decode_passes,
           static_cast<double>(decode_tokens) / r.decode_passes);
     std::string accept;
-    for (int p = 0; p < acceptance.depth && p < 8; ++p)
+    for (int p = 0; p < acceptance.depth && p < kMaxEagerVerifyRows - 1; ++p)
       if (acceptance.attempts[p] > 0)
         accept += std::format(" p{} {:.0f} %", p + 1,
                               100.0 * static_cast<double>(acceptance.accepts[p]) /
@@ -1635,7 +1791,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   // that arrived during a 5-minute prefill rode out the whole tick.
   for (size_t i = 0; i < requests_.size(); ++i) {
     Request& r = requests_[i];
-    if (r.state == State::kTerminal) continue;
+    if (r.state == State::kTerminal || r.state == State::kParking || r.state == State::kRestoring) continue;
     if (r.cancel_requested)
       retire(static_cast<int>(i), Result::Status::kCancelled,
              Result::Reason::kCancelled);
@@ -1646,6 +1802,8 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   // admission or step — the step below never writes past a reservation,
   // and every rank grows or sheds the same requests at the same quantum.
   grow_reservations();
+  schedule_parking();
+  const bool admission_paused = parking_pending();
   mixed_stepped_.clear();
   // The cold tier (issue #26): the tier's next slice of device work on the
   // model stream, then the queued spills, up to the op bound, at this same
@@ -1657,6 +1815,29 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   const bool any_active = std::any_of(
       requests_.begin(), requests_.end(),
       [](const Request& r) { return r.state == State::kActive; });
+  if (!any_active) {
+    decode_burst_remaining_ = 0;
+    deferred_decode_quanta_ = 0;
+  }
+  const auto ready_decoders = [&] {
+    return static_cast<int>(std::count_if(requests_.begin(), requests_.end(),
+        [](const Request& request) { return request.state == State::kActive; }));
+  };
+  const int burst_width = std::min(8, decode_batch_capacity_);
+  if (decode_burst_remaining_ > 0) {
+    static const bool recheck_width = [] {
+      const char* flag = std::getenv("DGPP_SCHED_RECHECK_DECODE_BURST");
+      return flag && flag[0] == '1' && flag[1] == '\0';
+    }();
+    const int ready = recheck_width ? ready_decoders() : burst_width;
+    if (ready >= burst_width) {
+      --decode_burst_remaining_;
+      return step_ready_decoders();
+    }
+    DGPP_LOG_INFO("sched: decode burst yielded with {} ready of {}, {} passes left",
+                  ready, burst_width, decode_burst_remaining_);
+    decode_burst_remaining_ = 0;
+  }
   const bool any_queued = std::any_of(
       requests_.begin(), requests_.end(),
       [](const Request& r) { return r.state == State::kQueued; });
@@ -1680,6 +1861,13 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
     const int64_t idle = policy_.prefill_idle_budget_tokens;
     if (idle <= 0) return busy;
     if (!any_active) return idle;
+    if (policy_.prefill_latency.prefill_first_quanta) {
+      static const bool use_busy_budget = [] {
+        const char* value = std::getenv("DGPP_SCHED_PREFILL_FIRST_BUSY_BUDGET");
+        return value && value[0] == '1' && value[1] == '\0';
+      }();
+      return use_busy_budget ? busy : idle;
+    }
     if (!policy_.prefill_early_admission || !prefill_in_flight) return busy;
     std::vector<int> decoders;
     for (const auto& r : requests_)
@@ -1716,7 +1904,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
     for (size_t i = 0; i < requests_.size(); ++i) {
       if (requests_[i].state == State::kPrefilling) {
         ++readers;
-      } else if (requests_[i].state == State::kQueued && open_slots > 0 && requests_[i].restore_op == 0 &&
+      } else if (!admission_paused && requests_[i].state == State::kQueued && open_slots > 0 && requests_[i].restore_op == 0 &&
                  !requests_[i].restore_blocked && needs_chunked_prefill(static_cast<int>(i), budget)) {
         ++readers;
         --open_slots;
@@ -1764,7 +1952,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
       int64_t free_blocks =
           engine_->pool_blocks_total() - engine_->pool_blocks_in_use();
       for (size_t i = 0; i < requests_.size(); ++i) {
-        if (open_slots <= 0 || inflight.size() + begins.size() >= max_advances) break;
+        if (admission_paused || open_slots <= 0 || inflight.size() + begins.size() >= max_advances) break;
         if (requests_[i].state != State::kQueued) continue;
         // A request waiting on the cold tier's restore (issue #26), or on the
         // ops that block it, does not begin cold: its deepest state is on
@@ -1956,31 +2144,31 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   // A shared walk already decoded its live set. A prefill that completed
   // afterward published its first token and joins decode on the next tick;
   // replaying the physical family now would step its peers twice.
-  std::vector<int> step_arrivals;
-  step_arrivals.reserve(static_cast<size_t>(decode_batch_capacity_));
-  for (int off = 1;
-       mixed_stepped_.empty() && off <= static_cast<int>(requests_.size()) &&
-       static_cast<int>(step_arrivals.size()) < decode_batch_capacity_;
-       ++off) {
-    const int i = (cursor_ + off) % static_cast<int>(requests_.size());
-    if (requests_[static_cast<size_t>(i)].state == State::kActive)
-      step_arrivals.push_back(i);
+  const int max_deferred = policy_.prefill_latency.prefill_first_quanta;
+  if (max_deferred && progressed) {
+    const int ready = ready_decoders();
+    const bool reading = std::any_of(requests_.begin(), requests_.end(),
+        [](const Request& r) { return r.state == State::kPrefilling; });
+    if (ready && reading) {
+      // Service the formed batch immediately at C8 (or engine capacity).
+      // Smaller batches may wait for a peer only while readers make progress.
+      if (ready >= burst_width) {
+        decode_burst_remaining_ = 7;  // amortize a full batch over eight passes
+      } else if (++deferred_decode_quanta_ < max_deferred) {
+        return true;
+      }
+      // A wait-limit yield below the target buys one speculative pass.
+      // A long burst here can retire early decoders before peers join.
+    }
   }
-  if (!step_arrivals.empty()) {
-    // The prefix cache's rolling snapshots (M7) sit right before the step:
-    // a live request at an aligned committed position keeps its state in
-    // its rolling slot (the close-time entry's source) — every rank at the
-    // same quantum, since the position is journaled state.
-    rolling_snapshots();
-    step_batch(step_arrivals);
-    progressed = true;
-  }
+  deferred_decode_quanta_ = 0;
+  if (mixed_stepped_.empty() && step_ready_decoders()) progressed = true;
 
   if (!progressed) {
     // The cold tier (issue #26): a queued request waiting on a restore, or
     // an op whose commit has not landed, is work the next record brings;
     // nothing to do THIS tick is not a deadlock.
-    if (!disk_ops_.empty()) return false;
+    if (admission_paused || !disk_ops_.empty()) return false;
     // No admission, no step, work remaining. With any active request
     // the rotation always yields one, so this is the admission
     // deadlock: the queue cannot fit the pool ever (its head's
@@ -2000,6 +2188,29 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   return true;
 }
 
+bool Scheduler::step_ready_decoders() {
+  std::vector<int> step_arrivals;
+  step_arrivals.reserve(static_cast<size_t>(decode_batch_capacity_));
+  for (int off = 1;
+       off <= static_cast<int>(requests_.size()) &&
+       static_cast<int>(step_arrivals.size()) < decode_batch_capacity_;
+       ++off) {
+    const int i = (cursor_ + off) % static_cast<int>(requests_.size());
+    if (requests_[static_cast<size_t>(i)].state == State::kActive)
+      step_arrivals.push_back(i);
+  }
+  if (!step_arrivals.empty()) {
+    // The prefix cache's rolling snapshots (M7) sit right before the step:
+    // a live request at an aligned committed position keeps its state in
+    // its rolling slot (the close-time entry's source) — every rank at the
+    // same quantum, since the position is journaled state.
+    rolling_snapshots();
+    step_batch(step_arrivals);
+    return true;
+  }
+  return false;
+}
+
 void Scheduler::run_to_completion() {
   while (tick()) {
   }
@@ -2007,10 +2218,14 @@ void Scheduler::run_to_completion() {
 
 Scheduler::Meters Scheduler::meters() const {
   Meters m;
+  m.parks_completed = parks_completed_;
+  m.resumes_completed = resumes_completed_;
   for (const Request& r : requests_) {
+    if (r.state == State::kParked || r.state == State::kRestoring) ++m.parked;
     if (r.state == State::kActive) ++m.active;
     else if (r.state == State::kPrefilling) { ++m.active; ++m.prefilling; }
     else if (r.state == State::kQueued) ++m.queued;
+    else if (r.state != State::kTerminal) ++m.active;
     m.record_tokens +=
         static_cast<int64_t>(r.spec.prompt.size() + r.generated.size());
   }
@@ -2088,7 +2303,7 @@ Scheduler::Meters Scheduler::meters() const {
   return m;
 }
 
-void Scheduler::rolling_snapshots() {
+void Scheduler::rolling_snapshots(const std::vector<int>* mixed_decoders) {
   if (!cache_.enabled()) return;
   const int64_t align = std::max<int64_t>(1, prefix_info_.align);
   // Blocks the hops armed in this pass will take inside the step, after
@@ -2097,6 +2312,8 @@ void Scheduler::rolling_snapshots() {
   for (size_t i = 0; i < requests_.size(); ++i) {  // arrival order
     Request& r = requests_[i];
     if (r.state != State::kActive || !cache_on(r)) continue;
+    if (mixed_decoders && std::find(mixed_decoders->begin(), mixed_decoders->end(), static_cast<int>(i)) ==
+                          mixed_decoders->end()) continue;
     if (!engine_->prefix_snapshot_ready(r.slot)) continue;
     if (std::find(mixed_stepped_.begin(), mixed_stepped_.end(), static_cast<int>(i)) != mixed_stepped_.end()) continue;
     // Committed tokens: the prompt plus every generated token but the last
@@ -2106,12 +2323,12 @@ void Scheduler::rolling_snapshots() {
     if (committed <= 0) continue;
     if (committed % align != 0) {
       const int64_t distance = align - committed % align;
-      if (distance > prefix_info_.max_hop_distance) continue;
+      if (distance > prefix_info_.max_hop_distance || (mixed_decoders && !engine_->mixed_step_can_hop())) continue;
       const int64_t hop = committed + distance;
       if (hop <= r.attach_position || hop == r.rolling_position) continue;
       if (hop < policy_.prefix_min_tokens) continue;  // below the entry floor
       if (r.rolling_slot < 0) {
-        const int slot = acquire_arena_slot(r.spec.id);
+        const int slot = snapshot_slot(r, hop);
         if (slot < 0) {
           ++cache_.stats().skipped_no_slot;
           continue;
@@ -2119,7 +2336,7 @@ void Scheduler::rolling_snapshots() {
         r.rolling_slot = slot;
       }
       const bool needs_block = snapshot_needs_block(hop, r.rolling_position);
-      if (needs_block && !ensure_free_blocks(1 + armed_blocks, r.spec.id)) {
+      if (needs_block && !ensure_snapshot_blocks(1 + armed_blocks, r, hop)) {
         ++cache_.stats().skipped_no_block;
         continue;
       }
@@ -2134,7 +2351,7 @@ void Scheduler::rolling_snapshots() {
     if (committed <= r.attach_position) continue;
     if (committed < policy_.prefix_min_tokens) continue;  // below the entry floor
     if (r.rolling_slot < 0) {
-      const int slot = acquire_arena_slot(r.spec.id);
+      const int slot = snapshot_slot(r, committed);
       if (slot < 0) {
         ++cache_.stats().skipped_no_slot;
         continue;
@@ -2142,7 +2359,7 @@ void Scheduler::rolling_snapshots() {
       r.rolling_slot = slot;
     }
     if (snapshot_needs_block(committed, r.rolling_position) &&
-        !ensure_free_blocks(1 + armed_blocks, r.spec.id)) {
+        !ensure_snapshot_blocks(1 + armed_blocks, r, committed)) {
       ++cache_.stats().skipped_no_block;
       continue;
     }
@@ -2155,10 +2372,48 @@ void Scheduler::rolling_snapshots() {
   }
 }
 
-int Scheduler::acquire_arena_slot(const std::string& id) {
+PrefixRetention Scheduler::retention_at(const Request& r, int64_t position, bool eos) const {
+  PrefixRetention meta;
+  const int64_t align = cache_.config().align;
+  const int64_t n = static_cast<int64_t>(r.spec.prompt.size());
+  if (r.spec.first_user >= 0 && position == r.spec.first_user / align * align)
+    meta.boundary = PrefixBoundary::kSystem;
+  // A historical EOS can itself end the prefix or occur before the next
+  // aligned cut. Include only the adjacent cut, never a distant last save.
+  for (int64_t i = std::max<int64_t>(0, position - 1); !eos && i < std::min(n, position + align); ++i)
+    eos = is_eos(r.spec.prompt[i]);
+  if (eos) meta.boundary = PrefixBoundary::kEos;
+  if (r.turn && (position >= n || (!r.cuts.empty() && position >= r.cuts.back())))
+    meta.turns.emplace(r.thread, r.turn);
+  return meta;
+}
+
+void Scheduler::promote_existing(const Request& r, int64_t position, int64_t next, const PrefixRetention& meta) {
+  const auto hash = PrefixCache::with_images(PrefixCache::hash_prefix(r.spec.prompt.data(), position),
+                                             position, r.cache_images);
+  const auto* ids = r.spec.prompt.data();
+  const int e = cache_.find_exact(ids, position, hash, r.cache_images, next);
+  if (e >= 0) cache_.promote(e, meta);
+  if (disk_.enabled()) {
+    const int d = disk_.find_exact(ids, position, hash, r.cache_images, next);
+    if (d >= 0 && disk_.promote(d, meta)) persist_disk_index();
+  }
+}
+
+bool Scheduler::ensure_snapshot_blocks(int64_t need, const Request& r, int64_t position, bool eos) {
+  const auto meta = retention_at(r, position, eos);
+  return ensure_free_blocks(need, r.spec.id, &meta, position);
+}
+
+int Scheduler::snapshot_slot(const Request& r, int64_t position, bool eos) {
+  const auto meta = retention_at(r, position, eos);
+  return acquire_arena_slot(r.spec.id, &meta, position);
+}
+
+int Scheduler::acquire_arena_slot(const std::string& id, const PrefixRetention* incoming, int64_t position) {
   int slot = cache_.take_free_slot();
   if (slot >= 0) return slot;
-  slot = evict_memory_entry();
+  slot = evict_memory_entry(incoming, position);
   if (slot < 0) return -1;
   // The victim's state leaves the engine; the slot is the caller's now.
   engine_->prefix_release(slot);
@@ -2173,6 +2428,16 @@ void Scheduler::free_arena_slot(int slot) {
 
 // An attach inside an entry, at INFO beside the miss it replaces: where the
 // request opened and how deep the entry it opened on stands.
+void Scheduler::note_attach(const Request& r, const PrefixPlan& plan) {
+  const auto& entry = cache_.entry(plan.attach_entry);
+  if (plan.attach_position == entry.position) {
+    const auto meta = retention_at(r, entry.position);
+    cache_.promote(plan.attach_entry, meta);
+    if (entry.disk >= 0 && disk_.promote(entry.disk, meta)) persist_disk_index();
+  }
+  log_prefix_within(r, plan);
+}
+
 void Scheduler::log_prefix_within(const Request& r, const PrefixPlan& plan) const {
   if (plan.attach_entry < 0) return;
   const PrefixCache::Entry& e = cache_.entry(plan.attach_entry);
@@ -2231,9 +2496,9 @@ void Scheduler::log_prefix_miss(const Request& r) const {
 
 // ---- the NVMe cold tier (issue #26) ------------------------------------------
 
-int Scheduler::evict_memory_entry() {
+int Scheduler::evict_memory_entry(const PrefixRetention* incoming, int64_t position) {
   int disk = -1;
-  const int slot = cache_.evict_lru(&disk);
+  const int slot = cache_.evict_lru(&disk, incoming, position);
   if (slot < 0) return -1;
   if (disk >= 0) disk_.on_memory_evicted(disk);
   return slot;
@@ -2255,6 +2520,10 @@ void Scheduler::want_spill(int entry, const std::string& id) {
   if (!disk_.enabled()) return;
   const PrefixCache::Entry& m = cache_.entry(entry);
   if (m.disk >= 0 || m.position < disk_.config().min_tokens) return;
+  if (m.busy) return;
+  // Under park admission, a completed snapshot must survive queueing for
+  // the writer even when all I/O slots are occupied by other agents.
+  if (policy_.mode == AdmissionPolicy::Mode::kParkOnPressure) cache_.set_busy(entry, true);
   disk_wanted_.push_back(DiskWant{entry, m.hash, id});
   // Started here, not at the next tick's top: a busy entry is never
   // evicted, and an entry that waited a tick could be taken by the same
@@ -2272,13 +2541,15 @@ void Scheduler::start_spills() {
     if (want.entry < 0 || want.entry >= cache_.size()) continue;
     const PrefixCache::Entry& m = cache_.entry(want.entry);
     // The record may have died (evicted) or been reused since it asked.
-    if (!m.live || m.hash != want.hash || m.disk >= 0 || m.busy) continue;
+    if (!m.live || m.hash != want.hash || m.disk >= 0) continue;
+    if (policy_.mode == AdmissionPolicy::Mode::kParkOnPressure) cache_.set_busy(want.entry, false);
+    else if (m.busy) continue;
     (void)start_spill(want.entry, want.id);
   }
 }
 
 void Scheduler::start_restores() {
-  if (!disk_.enabled()) return;
+  if (!disk_.enabled() || parking_pending()) return;
   // Every admission path — the one-shot of next_admissible, the chunked
   // begin, the group — reads the queue after this, so a request whose
   // deepest usable state is on disk is already waiting on its restore (or
@@ -2322,14 +2593,14 @@ bool Scheduler::start_spill(int entry, const std::string& id) {
   const SchedulerEngine::DiskBlocks blocks = engine_->disk_entry_blocks(m.slot);
   const DiskCache::SpillPlan plan =
       disk_.begin_spill(m.ids.data(), m.position, m.next_token, m.images, blocks.mtp_position,
-                        blocks.identities, blocks.partial_identity, op, ticks_, entry, m.key);
+                        blocks.identities, blocks.partial_identity, op, ticks_, entry, m.key, m.retention);
   for (const DiskCache::Evicted& v : plan.evicted) {
     if (v.memory >= 0) drop_disk_link(v.memory, v.entry);
     cache_.note(12, static_cast<uint64_t>(v.position), 0);
     emit_prefix(id, "disk_evict", v.position, -1);
   }
   if (!plan.ok) {
-    if (!plan.evicted.empty()) persist_disk_index();
+    if (!plan.evicted.empty() || plan.duplicate) persist_disk_index();
     if (plan.duplicate)
       DGPP_LOG_DEBUG("sched: request '{}' entry at {} tokens is on the NVMe cache already", id, m.position);
     else
@@ -2366,8 +2637,25 @@ bool Scheduler::start_spill(int entry, const std::string& id) {
 }
 
 void Scheduler::persist_disk_index() {
-  if (disk_.enabled() && disk_info_.persist)
-    engine_->disk_persist_index(disk_.serialize(), disk_.content_digests());
+  if (!disk_.enabled() || !disk_info_.persist) return;
+  engine_->disk_persist_index(disk_.serialize(), disk_.content_digests());
+#ifdef __GLIBC__
+  // Old prefix IDs may belong to the startup thread's arena. Reclaim its
+  // free pages after the serialization temporaries have been destroyed.
+  const uint64_t released = disk_.stats().released_id_bytes;
+  if (trim_prefix_heap_ && released - last_trim_released_bytes_ >= (256ULL << 20) &&
+      std::chrono::steady_clock::now() >= next_prefix_trim_) {
+    const auto start = std::chrono::steady_clock::now();
+    const int trimmed = malloc_trim(0);
+    const auto end = std::chrono::steady_clock::now();
+    DGPP_LOG_INFO("prefix heap trim: {} MiB of ID buffers released since last trim, "
+                  "glibc returned pages={}, {:.2f} ms",
+                  (released - last_trim_released_bytes_) >> 20, trimmed,
+                  std::chrono::duration<double, std::milli>(end - start).count());
+    last_trim_released_bytes_ = released;
+    next_prefix_trim_ = end + std::chrono::seconds(30);
+  }
+#endif
 }
 
 bool Scheduler::start_restore(int disk_entry, Request& r) {
@@ -2444,11 +2732,39 @@ void Scheduler::apply_disk_commits(const std::vector<DiskCommit>& commits) {
                                ", which this rank never started — scheduler divergence");
     const DiskOp o = std::move(*it);
     disk_ops_.erase(it);
+    if (o.live_transfer) {
+      const int arrival = slots_.at(static_cast<size_t>(o.slot));
+      Request& r = requests_.at(static_cast<size_t>(arrival));
+      if (r.spec.id != o.id || r.state != (o.restore ? State::kRestoring : State::kParking))
+        throw std::logic_error("live KV commit does not match its owner");
+      if (!c.ok && !o.restore) {
+        disk_.free_private_pages(r.park_pages);
+        r.state = State::kWaitingGrowth;
+        r.park_write_failed = true;
+        DGPP_LOG_WARN("sched: parking write failed for '{}'; its KV remains resident", o.id);
+      } else if (!c.ok) {
+        DGPP_LOG_ERROR("sched: live KV {} failed for request '{}' on a rank", o.restore ? "read" : "write", o.id);
+        retire(arrival, Result::Status::kDone, Result::Reason::kStorageError);
+      } else if (o.restore) {
+        disk_.free_private_pages(r.park_pages);
+        r.state = State::kActive;
+        ++resumes_completed_;
+        emit_prefix(r.spec.id, "resumed", o.position, r.slot);
+      } else {
+        engine_->release_live_blocks(r.slot);
+        r.reserved_tokens = 0;
+        r.state = State::kParked;
+        ++parks_completed_;
+        emit_prefix(r.spec.id, "parked", o.position, r.slot);
+      }
+      continue;
+    }
     if (!o.restore) {
       // A busy entry is never evicted, so the memory record is still the one
       // the spill copied.
       cache_.set_busy(o.memory_entry, false);
       if (c.ok) {
+        disk_.promote(o.disk_entry, cache_.entry(o.memory_entry).retention);
         disk_.commit_spill(o.disk_entry);
         // The entry's content on this rank's slab, bound into the index so
         // an adoption after a crash keeps it only while its pages still
@@ -2472,7 +2788,7 @@ void Scheduler::apply_disk_commits(const std::vector<DiskCommit>& commits) {
       if (r.restore_op == o.op) r.restore_op = 0;
     if (c.ok) {
       const DiskCache::Entry& de = disk_.entry(o.disk_entry);
-      const int e = cache_.insert(de.ids.data(), de.position, o.slot, ticks_, de.images, de.next_token, de.key);
+      const int e = cache_.insert(de.ids.data(), de.position, o.slot, ticks_, de.images, de.next_token, de.key, de.retention);
       if (e < 0) {
         // The memory index holds an identical entry already (a cold prefill
         // took it while the restore ran): the read copy is surplus.

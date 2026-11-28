@@ -320,17 +320,22 @@ class SiteEnvTest(unittest.TestCase):
 
     def test_deployment_execution_environment_reaches_both_ranks(self):
         cfg = json.loads(self.config.read_text())
-        cfg["environment"] = {"DGPP_EXPERT_CHUNK_DIRECT": "1", "DGPP_EXPERT_READY_WORKER": "2"}
+        flags = {"DGPP_EXPERT_CHUNK_DIRECT": "1", "DGPP_EXPERT_READY_WORKER": "2",
+                 "DGPP_EXL3_DIRECT_PREFILL": "1", "DGPP_EXL3_PAGED_DECODE": "1", "DGPP_EXL3_GLOBAL_LRU": "decode75",
+                 "DGPP_EXL3_PREFILL_SHORT_TILES": "2",
+                 "DGPP_EXL3_BATCH_DRAFT_GRAPH": "0", "DGPP_ENGRAM_DIRECT": "1",
+                 "DGPP_ENGRAM_RESIDENT_SCALES": "packed3", "DGPP_CSA2_BOUNDED_DECODE_ADDRESSES": "1",
+                 "DGPP_DSV41_PAGED_GRAPH_LIMIT": "32", "DGPP_DSV41_BATCH_DRAFT_MIN_DEPTH": "1"}
+        cfg["environment"] = flags
         self.config.write_text(json.dumps(cfg))
         resolved = site_env.resolve_config(self.config, self.values())
         self.assertNotIn("environment", resolved)
         for node in resolved["node_env"]:
-            self.assertEqual(node["DGPP_EXPERT_CHUNK_DIRECT"], "1")
-            self.assertEqual(node["DGPP_EXPERT_READY_WORKER"], "2")
+            for key, value in flags.items():
+                self.assertEqual(node[key], value)
         staged = site_env.server_config(resolved)
         for node in staged["node_env"]:
-            self.assertNotIn("DGPP_EXPERT_CHUNK_DIRECT", node)
-            self.assertNotIn("DGPP_EXPERT_READY_WORKER", node)
+            self.assertTrue(flags.keys().isdisjoint(node))
         overridden = site_env.resolve_config(self.config, self.values(DGPP_EXPERT_CHUNK_DIRECT="0"))
         self.assertTrue(all(n["DGPP_EXPERT_CHUNK_DIRECT"] == "0" for n in overridden["node_env"]))
 
@@ -352,7 +357,8 @@ class SiteEnvTest(unittest.TestCase):
 
     def test_deployment_execution_environment_is_applied_by_launcher(self):
         cfg = json.loads(self.config.read_text())
-        cfg["environment"] = {"DGPP_EXPERT_CHUNK_DIRECT": "1", "DGPP_EXPERT_READY_WORKER": "2"}
+        cfg["environment"] = {"DGPP_EXPERT_CHUNK_DIRECT": "1", "DGPP_EXPERT_READY_WORKER": "2",
+                              "DGPP_ENGRAM_PACKED_DIR": "/models/engram-packed"}
         self.config.write_text(json.dumps(cfg))
         module = runpy.run_path(str(ROOT / "scripts/dgpp-cluster"))
         args = argparse.Namespace(config=str(self.config), log_dir=str(self.root / "logs"), knobs="")
@@ -364,12 +370,14 @@ class SiteEnvTest(unittest.TestCase):
                 cluster.boot_head()
                 self.assertEqual(launch.call_args.args[4]["DGPP_EXPERT_READY_WORKER"], "2")
                 self.assertEqual(launch.call_args.args[4]["DGPP_EXPERT_CHUNK_DIRECT"], "1")
+                self.assertEqual(launch.call_args.args[4]["DGPP_ENGRAM_PACKED_DIR"], "/models/engram-packed")
             with patch.object(module["subprocess"], "run") as remote:
                 remote.return_value.returncode = 0
                 cluster.spawn_peer(1, "peer1")
                 command = shlex.split(remote.call_args.args[0][-1])
                 self.assertIn("DGPP_EXPERT_READY_WORKER=2", command)
                 self.assertIn("DGPP_EXPERT_CHUNK_DIRECT=1", command)
+                self.assertIn("DGPP_ENGRAM_PACKED_DIR=/models/engram-packed", command)
 
     def test_deployment_execution_environment_rejects_unknown_and_invalid_values(self):
         cfg = json.loads(self.config.read_text())
@@ -377,7 +385,8 @@ class SiteEnvTest(unittest.TestCase):
                     {"DGPP_EXPERT_READY_WORKER": "3"}, {"DGPP_EXPERT_CHUNK_DIRECT": True},
                     {"DGPP_EAGER_PICK_TRANSPORT": "1"}, {"DGPP_DSV41_PICK_PREFETCH_MIB": "65"},
                     {"DGPP_MEMORY_HEADROOM_MIB": "1023"}, {"DGPP_MEMORY_HEADROOM_MIB": "16385"},
-                    {"DGPP_MEMORY_HEADROOM_MIB": "3072junk"}, {"DGPP_MEMORY_HEADROOM_MIB": True}, []):
+                    {"DGPP_MEMORY_HEADROOM_MIB": "3072junk"}, {"DGPP_MEMORY_HEADROOM_MIB": True},
+                    {"DGPP_ENGRAM_PACKED_DIR": "/models/$(command)"}, {"DGPP_ENGRAM_PACKED_DIR": "relative"}, []):
             with self.subTest(environment=env):
                 cfg["environment"] = env
                 self.config.write_text(json.dumps(cfg))

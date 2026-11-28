@@ -67,7 +67,9 @@ std::vector<ChunkLayout> layouts(const StoreIdentity& id) {
 std::vector<StoreRecord> plan(const StoreIdentity& id, const std::vector<RecordKey>& keys, uint64_t* file_bytes) {
   if (keys.empty() || keys.size() > (static_cast<uint64_t>(std::numeric_limits<off_t>::max()) - kPage) / kEntry)
     error("invalid record count");
-  const auto chunks = layouts(id);
+  if (id.native_mx && std::all_of(id.checkpoint_sha256.begin(), id.checkpoint_sha256.end(), [](uint8_t v) { return v == 0; }))
+    error("a complete source identity is required");
+  const auto chunks = id.native_mx ? std::vector{native_mx_record(id)} : layouts(id);
   uint64_t offset = aligned(add(kPage, keys.size() * kEntry));
   std::set<std::tuple<uint32_t, uint32_t, uint32_t, bool>> seen;
   std::vector<StoreRecord> records;
@@ -102,7 +104,7 @@ std::vector<uint8_t> index_bytes(const std::vector<StoreRecord>& records) {
 std::array<uint8_t, kPage> header(const StoreIdentity& id, size_t records, uint64_t file_bytes, uint64_t index_hash) {
   std::array<uint8_t, kPage> h{};
   std::copy(kMagic.begin(), kMagic.end(), h.begin());
-  put(h, 8, kVersion, 4);
+  put(h, 8, id.native_mx ? 2 : kVersion, 4);
   put(h, 12, id.format == Format::kMxfp4 ? 0 : 1, 4);
   put(h, 16, id.rank, 4);
   put(h, 20, id.world, 4);
@@ -121,6 +123,40 @@ std::filesystem::path parent(const std::string& path) {
   return p.empty() ? std::filesystem::path(".") : p;
 }
 }  // namespace
+
+ChunkLayout native_mx_record(const StoreIdentity& id) {
+  if (id.format != Format::kMxfp4 || !id.world || !id.chunk_intermediate ||
+      id.chunk_intermediate != id.intermediate / id.world || id.hidden % 64 || id.chunk_intermediate % 64 ||
+      id.hidden > static_cast<uint64_t>(std::numeric_limits<int>::max() / 2) / id.chunk_intermediate)
+    error("native MX records require a complete 64-aligned MXFP4 expert shard");
+  const auto full = partition(id.hidden, id.intermediate, id.world, id.rank, id.chunk_intermediate, id.format).at(0);
+  ChunkLayout layout{};
+  layout.intermediate_begin = full.intermediate_begin;
+  layout.intermediate_size = full.intermediate_size;
+  layout.useful_bytes = 3 * (full.gate.payload_bytes + full.gate.scales_bytes / 2);
+  layout.allocation_bytes = layout.useful_bytes;
+  layout.record_bytes = aligned(layout.allocation_bytes);
+  return layout;
+}
+
+ExpertStore ExpertStore::open_repack_source(const std::string& path) {
+  std::array<uint8_t, kPage> h{};
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) error("cannot open repack source");
+  try { read_all(fd, h, 0); } catch (...) { ::close(fd); throw; }
+  ::close(fd);
+  if (!std::equal(kMagic.begin(), kMagic.end(), h.begin()) || get(h, 8, 4) != kVersion ||
+      get(h, 12, 4) != 0 || get(h, 104) != hash(std::span<const uint8_t>(h).first(104)))
+    error("repacking requires a canonical MXFP4 source");
+  StoreIdentity id;
+  id.rank = get(h, 16, 4);
+  id.world = get(h, 20, 4);
+  id.hidden = get(h, 24);
+  id.intermediate = get(h, 32);
+  id.chunk_intermediate = get(h, 40);
+  std::copy_n(h.begin()+64, 32, id.checkpoint_sha256.begin());
+  return ExpertStore(path, id, get(h, 48), IoMode::kBuffered);
+}
 
 ExpertStoreBuilder::ExpertStoreBuilder(std::string path, StoreIdentity identity, std::vector<RecordKey> keys)
     : path_(std::move(path)), identity_(identity), written_(keys.size(), false) {
@@ -218,7 +254,7 @@ ExpertStore::ExpertStore(const std::string& path, const StoreIdentity& expected,
       error("invalid image file");
     std::array<uint8_t, kPage> h{};
     read_all(metadata, h, 0);
-    if (!std::equal(kMagic.begin(), kMagic.end(), h.begin()) || get(h, 8, 4) != kVersion ||
+    if (!std::equal(kMagic.begin(), kMagic.end(), h.begin()) || get(h, 8, 4) != (expected.native_mx ? 2u : kVersion) ||
         get(h, 104) != hash(std::span<const uint8_t>(h).first(104)) ||
         get(h, 48) != expected_records || get(h, 56) != static_cast<uint64_t>(st.st_size) ||
         !expected_records || expected_records > (static_cast<uint64_t>(st.st_size) - kPage) / kEntry)
@@ -275,7 +311,7 @@ ExpertStore::~ExpertStore() {
 }
 bool ExpertStore::can_split(size_t index) const {
   const auto& layout = records_.at(index).layout;
-  return identity_.format == Format::kMxfp4 && !verify_record_checksums_ &&
+  return !identity_.native_mx && identity_.format == Format::kMxfp4 && !verify_record_checksums_ &&
       layout.down.payload_offset > 0 && layout.down.payload_offset % kPage == 0;
 }
 void ExpertStore::read(size_t index, std::span<uint8_t> destination, ExpertProjection projection) const {

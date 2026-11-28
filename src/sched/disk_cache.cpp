@@ -47,6 +47,8 @@ bool DiskCache::consistent(std::string* why) const {
     ++used;
     return true;
   };
+  for (int64_t p = 0; p < cfg_.pages; ++p)
+    if (used_[static_cast<size_t>(p)] == 2 && !take(p, "private live KV")) return false;
   for (size_t i = 0; i < entries_.size(); ++i) {
     const Entry& e = entries_[i];
     if (!e.live) continue;
@@ -188,6 +190,27 @@ void DiskCache::give_page(int64_t page) {
   --used_pages_;
 }
 
+std::vector<int64_t> DiskCache::take_private_pages(int64_t count) {
+  std::vector<int64_t> pages;
+  if (count <= 0 || count > free_pages()) return pages;
+  pages.reserve(static_cast<size_t>(count));
+  for (int64_t i = 0; i < count; ++i) {
+    const int64_t page = take_page();
+    used_.at(static_cast<size_t>(page)) = 2;
+    pages.push_back(page);
+  }
+  return pages;
+}
+
+void DiskCache::free_private_pages(std::vector<int64_t>& pages) {
+  for (const int64_t page : pages) {
+    if (used_.at(static_cast<size_t>(page)) != 2)
+      throw std::logic_error("DiskCache: releasing a non-private page");
+    give_page(page);
+  }
+  pages.clear();
+}
+
 int64_t DiskCache::take_run(int64_t n) {
   // First fit from the top: blobs and blocks grow toward each other.
   int64_t run = 0;
@@ -269,6 +292,7 @@ void DiskCache::kill_entry(int entry) {
   e.blob_page = -1;
   e.memory = -1;
   e.key.clear();
+  stats_.released_id_bytes += e.ids.capacity() * sizeof(int64_t);
   std::vector<int64_t>().swap(e.ids);
   PrefixCache::Images().swap(e.images);
 }
@@ -279,7 +303,7 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
                                             const PrefixCache::Images& images, int64_t mtp_position,
                                             const std::vector<uint64_t>& identities,
                                             uint64_t partial_identity, uint64_t op, uint64_t now,
-                                            int memory_entry, const std::string& key) {
+                                            int memory_entry, const std::string& key, const PrefixRetention& retention) {
   SpillPlan plan;
   if (!enabled()) return plan;
   if (position <= 0) throw std::invalid_argument("DiskCache: empty entry");
@@ -291,7 +315,8 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
     throw std::invalid_argument("DiskCache: the partial block's identity does not match the position");
   const uint64_t h =
       PrefixCache::with_images(PrefixCache::hash_prefix(ids, position), position, images);
-  if (find_exact(ids, position, h, images, next_token) >= 0) {  // already on disk
+  if (const int other = find_exact(ids, position, h, images, next_token); other >= 0) {
+    promote(other, retention);
     plan.duplicate = true;
     return plan;
   }
@@ -332,7 +357,7 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
     Evicted victim;
     int memory = -1;
     // The victim's position is read before the eviction kills the record.
-    const int candidate = lru_victim();
+    const int candidate = lru_victim(&retention, position);
     if (candidate < 0) {
       undo_shares();
       ++stats_.spill_skipped;
@@ -340,7 +365,9 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
     }
     victim.entry = candidate;
     victim.position = entries_[static_cast<size_t>(candidate)].position;
-    if (evict_lru(&memory) != candidate) throw std::logic_error("DiskCache: the eviction chose another victim");
+    memory = entries_[candidate].memory;
+    ++stats_.evictions;
+    kill_entry(candidate);
     victim.memory = memory;
     plan.evicted.push_back(victim);
   }
@@ -359,6 +386,7 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
   e.last_use = now;
   e.live = true;
   e.key = key;
+  e.retention = retention;
   plan.pages.assign(static_cast<size_t>(n_full), -1);
   for (int64_t i = 0; i < n_full; ++i) {
     const int b = shared[static_cast<size_t>(i)];
@@ -406,7 +434,11 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
 // ---- across restarts ------------------------------------------------------------
 
 namespace {
-constexpr char kIndexMagic[8] = {'D', 'G', 'P', 'P', 'N', 'V', 'X', '1'};
+constexpr char kIndexMagic[8] = {'D', 'G', 'P', 'P', 'N', 'V', 'X', '2'};
+bool index_magic(const std::vector<uint8_t>& bytes) {
+  return bytes.size() >= 8 && std::memcmp(bytes.data(), kIndexMagic, 7) == 0 &&
+         (bytes[7] == '1' || bytes[7] == '2');
+}
 constexpr uint64_t kAdoptedIdentity = uint64_t{1} << 63;  // no live block carries the top bit
 
 void put_u64(std::vector<uint8_t>* out, uint64_t v) {
@@ -482,6 +514,7 @@ std::vector<uint8_t> DiskCache::serialize() const {
     r.blob_page = e.blob_page;
     r.ids_pages = static_cast<uint32_t>(e.ids_pages);
     r.key = e.key;
+    r.retention = e.retention;
     for (const int b : e.blocks) r.block_pages.push_back(blocks_[static_cast<size_t>(b)].page);
     r.partial_page = e.partial >= 0 ? blocks_[static_cast<size_t>(e.partial)].page : -1;
     records.push_back(std::move(r));
@@ -535,13 +568,19 @@ std::vector<uint8_t> DiskCache::write(const Header& h, const std::vector<Record>
     put_u32(&out, static_cast<uint32_t>(r.block_pages.size()));
     for (const int64_t p : r.block_pages) put_i64(&out, p);
     put_i64(&out, r.partial_page);
+    put_u32(&out, static_cast<uint32_t>(r.retention.boundary));
+    put_u32(&out, static_cast<uint32_t>(r.retention.turns.size()));
+    for (const auto& [thread, turn] : r.retention.turns) {
+      put_u64(&out, thread);
+      put_u64(&out, turn);
+    }
   }
   return out;
 }
 
 bool DiskCache::parse(const std::vector<uint8_t>& bytes, Header* header, std::vector<Record>* records) {
   records->clear();
-  if (bytes.size() < 8 || std::memcmp(bytes.data(), kIndexMagic, 8) != 0) return false;
+  if (!index_magic(bytes)) return false;
   Reader r{bytes};
   r.at = 8;
   header->pages = r.u64();
@@ -563,6 +602,16 @@ bool DiskCache::parse(const std::vector<uint8_t>& bytes, Header* header, std::ve
     if (r.bad || static_cast<size_t>(n_blocks) > (bytes.size() - r.at) / 8) return false;
     for (uint32_t i = 0; i < n_blocks && !r.bad; ++i) rec.block_pages.push_back(r.i64());
     rec.partial_page = r.i64();
+    if (bytes[7] == '2') {
+      const uint32_t kind = r.u32(), owners = r.u32();
+      if (r.bad || kind > static_cast<uint32_t>(PrefixBoundary::kEos) ||
+          owners > (bytes.size() - r.at) / 16) return false;
+      rec.retention.boundary = static_cast<PrefixBoundary>(kind);
+      for (uint32_t i = 0; i < owners; ++i) {
+        const auto thread = r.u64(), turn = r.u64();
+        if (!turn || turn >= INT64_MAX || !rec.retention.turns.emplace(thread, turn).second) return false;
+      }
+    }
     if (r.bad) return false;
     records->push_back(std::move(rec));
   }
@@ -582,7 +631,7 @@ DiskCache::Adopted DiskCache::restore(
   Header h;
   std::vector<Record> records;
   const bool whole = parse(bytes, &h, &records);
-  if (bytes.size() < 8 || std::memcmp(bytes.data(), kIndexMagic, 8) != 0) {
+  if (!index_magic(bytes)) {
     out.error = "not an index";
     return out;
   }
@@ -597,6 +646,7 @@ DiskCache::Adopted DiskCache::restore(
                 std::to_string(h.block_tokens) + "-token blocks)";
     return out;
   }
+  std::vector<uint8_t> raw;  // Reuse the page-padded read buffer across adopted entries.
   std::map<int64_t, int> by_page;  // block records already rebuilt, by their page
   const auto in_range = [&](int64_t p) { return p >= 0 && p < cfg_.pages; };
   for (size_t n = 0; n < records.size(); ++n) {
@@ -635,7 +685,7 @@ DiskCache::Adopted DiskCache::restore(
       ok = in_range(partial_page) && !used_[static_cast<size_t>(partial_page)] && claim(partial_page);
     std::vector<int64_t> ids;
     if (ok) {
-      std::vector<uint8_t> raw(static_cast<size_t>(ids_pages) * cfg_.page_bytes);
+      raw.resize(static_cast<size_t>(ids_pages) * cfg_.page_bytes);
       ok = read_pages(blob_page + cfg_.blob_pages, static_cast<int64_t>(ids_pages), raw.data());
       if (ok) {
         ids.resize(static_cast<size_t>(position));
@@ -656,6 +706,7 @@ DiskCache::Adopted DiskCache::restore(
     e.ids_pages = static_cast<int>(ids_pages);
     e.state = State::kResident;
     e.key = rec.key;
+    e.retention = rec.retention;
     e.content = digests != nullptr && n < digests->size() ? (*digests)[n] : 0;
     e.last_use = 0;  // older than anything this run makes; the serialized order breaks ties
     e.live = true;
@@ -794,25 +845,9 @@ bool DiskCache::pins_protect() const {
   return pinned * 100 <= static_cast<int64_t>(cfg_.pin_max_pct) * cfg_.pages;
 }
 
-int DiskCache::lru_victim() const {
-  // The least recently used resident unpinned entry; a pinned one only
-  // when every resident entry is pinned — or when the pinned entries hold
-  // more of the slab than the cap allows, where a pin protects nothing.
-  const bool protect = pins_protect();
-  int victim = -1;
-  for (size_t i = 0; i < entries_.size(); ++i) {
-    const Entry& e = entries_[i];
-    if (!e.live || e.state != State::kResident) continue;
-    if (victim < 0) {
-      victim = static_cast<int>(i);
-      continue;
-    }
-    const Entry& v = entries_[static_cast<size_t>(victim)];
-    const bool pinned = protect && !e.key.empty(), victim_pinned = protect && !v.key.empty();
-    if ((victim_pinned && !pinned) || (pinned == victim_pinned && e.last_use < v.last_use))
-      victim = static_cast<int>(i);
-  }
-  return victim;
+int DiskCache::lru_victim(const PrefixRetention* incoming, int64_t position) const {
+  return prefix_victim(entries_, [](const Entry& e) { return e.state == State::kResident; },
+                       pins_protect(), incoming, position);
 }
 
 int DiskCache::evict_lru(int* memory) {

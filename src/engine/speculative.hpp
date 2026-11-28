@@ -58,6 +58,27 @@ inline SpecVerdict judge_verify(const std::vector<int64_t>& fed,
   return v;
 }
 
+// The drafter can propose any token. Draw once from the ordinary target
+// distribution on each reached row. A disagreement ends the block before
+// the next row can consume RNG or advance the request's grammar.
+template<class Draw>
+SpecVerdict judge_sampled_rows(const DecodeOutputs& out, const std::vector<int64_t>& fed, Draw&& draw) {
+  const size_t cols = out.lm_vocab_count;
+  if (fed.empty() || out.lm_vocab_count <= 0 || out.logits.size() != cols * fed.size())
+    throw std::invalid_argument("sampled verification needs one full local vocabulary slice per row");
+  DecodeOutputs row;
+  row.lm_vocab_begin = out.lm_vocab_begin;
+  row.lm_vocab_count = out.lm_vocab_count;
+  std::vector<int32_t> draws(fed.size(), -1);
+  for (size_t r = 0; r < fed.size(); ++r) {
+    const auto begin = out.logits.begin() + r * cols;
+    row.logits.assign(begin, begin + cols);
+    draws[r] = draw(row);
+    if (r + 1 < fed.size() && draws[r] != fed[r + 1]) break;
+  }
+  return judge_verify(fed, draws);
+}
+
 // The sampled verify of a block proposal (a drafter's drafts are point
 // masses: the DFlash2 walk runs at temperature 0), row by row — the sampled
 // MTP step's rule (sampler.hpp's spec_reference): row t accepts the draft

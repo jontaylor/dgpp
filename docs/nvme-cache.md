@@ -21,6 +21,17 @@ Enable it with a top-level `nvme_cache` block in the deployment:
 The [configuration reference](configuration.md#nvme-cache) lists every key.
 Every long-context template in `deploy/` carries the block, off.
 
+## Host memory after index adoption
+
+With glibc, set `DGPP_PREFIX_HEAP_TRIM=1` on the serving ranks to trial
+returning free host heap pages to Linux. DGPP trims after processing a
+persisted index during startup. During serving it trims at an index write
+after at least 256 MiB of prefix token-ID buffers have been freed since
+the previous trim, with a 30-second minimum interval. The serving trim is
+synchronous and logs its duration. The byte threshold measures freed
+buffers. Actual resident memory reclaimed depends on fragmentation and
+page size. The default leaves trimming to glibc.
+
 ## Storage placement and containers
 
 Startup and `--memory-plan` report the absolute resolved cache directory,
@@ -85,6 +96,53 @@ opened descriptor before truncation or preallocation. Placement refusals
 preserve existing local cache files. This is a startup check, not a monitor
 for mount changes during serving or a transaction across ranks.
 
+## Shared storage and live request parking
+
+On TP2 the streaming MXFP4 deployment uses
+`/mnt/models/prefix-cache/deepseek-ai/DeepSeek-V4.1-Flash-1017/{hostname}`.
+Each rank expands the hostname before checking the mount and opens its own
+binding directory there. The default settings require direct I/O. Capacity is per rank. Two 64 GiB slabs
+consume up to 128 GiB per binding on a shared filesystem. Startup requests native
+preallocation. Filesystems without that operation use a sparse slab whose
+allocated size grows as pages are written. A capacity error during a native
+allocation fails startup. On a sparse slab, a later write can run out of space.
+Adjacent pages in
+a staging slice transfer together and retain individual checksums.
+
+Each slab has one owning host and service account. Use a hostname-specific
+directory on shared storage, and run manual and managed launches for that
+slab under the same account and local runtime namespace. DGPP acquires an
+exclusive local lock before inspecting the cache index and holds it through
+shutdown cleanup. The startup log gives the PID file. Its boot-local directory is
+`/dev/shm/dgpp-<uid>/`, also exposed as `/run/user/<uid>/dgpp/` when
+that runtime name is available. Its name derives from the canonical slab path, so
+different ports and symlink aliases on the same host share the lock.
+After a crash the kernel releases the lock and the next owner overwrites the
+old PID. Leave the PID file in place. When upgrading from NAS slab locking,
+stop every old writer for that cache before starting the new build.
+
+With `engine.admission: "park"` on eager DeepSeek V4.1, admission reserves
+the prompt plus a growth window, capped by the requested output budget.
+A decoder that needs more KV first reclaims evictable prefix state. Under
+pressure the scheduler can spill its committed KV blocks, including a
+partial last block, to private pages in the slab. Both ranks acknowledge
+the transfer before the scheduler releases the live block tables. The
+slot retains the pending token, sampling and grammar state, draft state,
+rings and compressor tails. Other runnable slots continue. New arrivals
+wait while a suspension is outstanding. Resuming reserves a window, reads
+the pages into the new table and waits for both ranks before decoding.
+
+Reusable conversation prefixes survive a compatible service restart.
+A suspended live stream needs the same running processes and client
+connection. Configure SSE pings and allow idle streams through the proxy.
+Pressure, client cancellation and a storage failure have separate outcomes.
+When a write fails the original KV stays resident. An unrecoverable storage
+failure is reported to the affected client as `kv_storage_error`.
+The scheduler metrics expose `parked`, `parks_completed` and
+`resumes_completed`. The NAS and local slabs use the same
+[per-thread and boundary priorities](prefix-cache.md#which-snapshots-survive-pressure)
+as the memory arena. Private parked pages stay allocated until resume or retirement.
+
 ## What it keeps and what it pays
 
 An entry on disk is complete: the snapshot blob with the recurrent, ring and
@@ -113,9 +171,9 @@ each slice to or from the slab with direct I/O. Between requests a spill runs
 at the NVMe's rate. Beside a long prefill it paces at the prefill's ticks,
 and a decode in flight does not slow measurably at any slice size.
 
-Retention on disk is least-recently-used within `capacity_gib`. The slab
-never grows past it: a spill that finds no room after evicting every unused
-entry is skipped. A memory entry stays attachable while its copy is written,
+Disk eviction follows the [snapshot priority order](prefix-cache.md#which-snapshots-survive-pressure)
+within `capacity_gib`. A spill that cannot fit after reclaiming eligible
+entries is skipped. A memory entry stays attachable while its copy is written,
 an entry being written or read is never evicted, and at most `max_ops`
 operations are in flight.
 
@@ -179,7 +237,7 @@ the original inputs to its binding, so matching byte counts cannot establish
 that assertion. Changes to weights, RoPE, quantization, tensor-parallel layout
 or state layout can make a cache incompatible even at the same size.
 
-The file formats, geometry, page checksums, exclusive slab lock and agreement
+The file formats, geometry, page checksums, local ownership check and agreement
 across ranks remain enforced. A missing binding, incompatible index or
 geometry, or disagreement across ranks refuses startup without clearing the
 selected cache. Existing checks still prune stale or unreadable entries;
@@ -195,18 +253,19 @@ ranks then compare their candidates at the warm handshake and adopt only
 when every rank holds the same one. Otherwise automatic selection starts
 fresh and explicit reuse refuses startup, so
 the world never runs with an index that differs by rank. Adopted entries
-keep their pins, rank older than anything the new run makes, and restore
+keep their pins, boundary class and thread submission order. Within a class
+their LRU stamps precede new activity. Indexes written before semantic
+retention keep their pins and acquire new priorities as matching requests
+arrive. Adopted snapshots restore
 exactly as before. One world holds a slab, and a second process under the
 same binding is refused at startup.
 
 ## Pins
 
 A request's `prompt_cache_key` pins the entries it creates or attaches to,
-in memory and on disk. Retention takes unpinned entries first, so an agent
-session's documents survive a burst of other work. Pins protect while the
+in memory and on disk. Within the same retention class, unpinned entries give way first. Pins protect while the
 pinned entries hold at most `engine.prefix_pin_max_pct` of the arena's slots
-and of the slab's pages. Past that share plain least-recently-used order
-applies, so one client's keys cannot push everyone else out. The key never
+and of the slab's pages. Past that share least-recently-used order applies within the class, so one client's keys cannot push everyone else out. The key never
 changes matching, which stays by exact token prefix.
 
 ## Bounds and failure modes

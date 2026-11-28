@@ -299,6 +299,7 @@ class GenerationService : public HttpHandler,
   // sleep when false; the pending-admission queue is drained first, so
   // arrivals always make the next pass productive).
   bool engine_pass(const PreTickHook& pre_tick = nullptr);
+  void wait_for_admission(std::chrono::milliseconds timeout);
   // The NVMe cold tier's hooks (issue #26), rank 0 of a fabric: `source`
   // returns the commits ready for this pass (the world's verdicts the
   // collector has assembled) and `sink` takes this rank's own completions
@@ -399,7 +400,7 @@ class GenerationService : public HttpHandler,
     prom::Histogram prompt_tokens{prom::token_buckets()};
     prom::Histogram generation_tokens{prom::token_buckets()};
     // Retired requests by scheduler reason (Scheduler::Result::Reason).
-    static constexpr int kReasons = 6;
+    static constexpr int kReasons = 7;
     uint64_t finished[kReasons] = {};
   };
   Stats stats() const;
@@ -568,6 +569,7 @@ class GenerationService : public HttpHandler,
   void pump_preparations();
   void respond_unavailable(HttpResponseWriter&);
   void stop_preparation();
+  void finish_preparation();
   bool reserve_preparation_bytes(size_t bytes);
   bool reserve_prepared_payload(PreparedRequest&, size_t bytes);
   void prepare_chat_completions(const HttpRequest& req, PreparedRequest& w);
@@ -680,6 +682,7 @@ class GenerationService : public HttpHandler,
   void on_admit(const std::string& id, int slot) override;
   // The prompt's structural boundaries: every position (>= 1) holding one
   // of the frontend's boundary tokens.
+  void retention_identity(const HttpRequest& req, sched::SchedulerRequest& sr, bool chat) const;
   std::vector<int64_t> prompt_boundaries(const std::vector<int64_t>& prompt) const;
 
   // idle()'s record pump: flushes deltas, finishes done records.
@@ -744,6 +747,7 @@ class GenerationService : public HttpHandler,
   bool failed_ = false;      // fail_engine() happened
   std::string failure_;      // its reason (the clients' message carries it)
   mutable std::mutex mutex_;
+  std::condition_variable admission_cv_;
 
   // HTTP-thread-only counters guarded by std::atomic where cross-thread.
   std::atomic<uint64_t> next_tag_{(static_cast<uint64_t>(std::random_device{}()) << 32) ^

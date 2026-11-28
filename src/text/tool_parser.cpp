@@ -177,7 +177,7 @@ void ToolCallParser::abort_block(std::vector<Event>* out) {
     Event ev;
     ev.kind = Event::Kind::kContent;
     ev.text = std::move(text);
-    annotate_block(&ev, false);
+    annotate_block(&ev);
     out->push_back(std::move(ev));
   }
   state_ = State::kContent;
@@ -193,28 +193,11 @@ void ToolCallParser::slice_tokens(Event* ev, const std::vector<Event::TokenSpan>
                             std::min(span.end, end) - begin});
 }
 
-void ToolCallParser::annotate_block(Event* ev, bool dsml) const {
+void ToolCallParser::annotate_block(Event* ev) const {
   if (!options_.track_tokens) return;
-  // Malformed blocks become literal content, including their delimiters.
-  // Reconstruct the same suffix decodes to retain each generated token's
-  // byte range; this uncommon path runs only when logprobs were requested.
-  size_t offset = dsml ? dsml_held_.size()
-                       : raw_has_prefix_ ? 0 : options_.forced_prefix_text.size();
-  if (dsml) ev->tokens = dsml_held_tokens_;
-  std::vector<int64_t> segment;
-  size_t decoded = 0;
+  size_t offset = raw_has_prefix_ ? 0 : options_.forced_prefix_text.size();
   for (size_t i = 0; i < raw_.size(); ++i) {
-    size_t bytes = 0;
-    if (dsml && is_marker(raw_[i], markers_.dsml)) {
-      bytes = markers_.dsml.text.size();
-      segment.clear();
-      decoded = 0;
-    } else {
-      segment.push_back(raw_[i]);
-      const size_t length = decode_(segment).size();
-      bytes = length > decoded ? length - decoded : 0;
-      decoded = length;
-    }
+    const size_t bytes = decode_({raw_[i]}).size();
     if (bytes) ev->tokens.push_back({raw_indices_[i], offset, offset + bytes});
     offset += bytes;
   }
@@ -571,17 +554,22 @@ bool ToolCallParser::parse_minimax_block(const std::string& text, std::vector<Ca
   return reader.end() && !calls->empty();
 }
 
-void ToolCallParser::minimax_flush(size_t bytes, std::vector<Event>* out) {
+void ToolCallParser::emit_content_prefix(Run& run, size_t bytes, std::vector<Event>* out) {
   if (!bytes) return;
-  Event event;
-  event.kind = Event::Kind::kContent;
-  event.text = minimax_run_.text.substr(0, bytes);
-  slice_tokens(&event, minimax_run_.tokens, 0, bytes);
-  out->push_back(std::move(event));
-  Event tail;
-  slice_tokens(&tail, minimax_run_.tokens, bytes, minimax_run_.text.size());
-  minimax_run_.text.erase(0, bytes);
-  minimax_run_.tokens = std::move(tail.tokens);
+  Event ev;
+  ev.kind = Event::Kind::kContent;
+  if (bytes == run.text.size()) {
+    ev.text.swap(run.text);
+    ev.tokens.swap(run.tokens);
+  } else {
+    ev.text = run.text.substr(0, bytes);
+    slice_tokens(&ev, run.tokens, 0, bytes);
+    Event tail;
+    slice_tokens(&tail, run.tokens, bytes, run.text.size());
+    run.text.erase(0, bytes);
+    run.tokens = std::move(tail.tokens);
+  }
+  out->push_back(std::move(ev));
 }
 
 void ToolCallParser::minimax_append(int64_t id, std::vector<Event>* out) {
@@ -599,23 +587,23 @@ void ToolCallParser::minimax_append(int64_t id, std::vector<Event>* out) {
         while (held &&
                minimax_run_.text.compare(minimax_run_.text.size() - held, held, open, 0, held))
           --held;
-        minimax_flush(minimax_run_.text.size() - held, out);
+        emit_content_prefix(minimax_run_, minimax_run_.text.size() - held, out);
         return;
       }
-      minimax_flush(found, out);
+      emit_content_prefix(minimax_run_, found, out);
       state_ = State::kToolCall;
     }
     const auto end = minimax_run_.text.find(close, open.size());
     const auto nested = minimax_run_.text.find(open, open.size());
     if (nested != std::string::npos && (end == std::string::npos || nested < end)) {
-      minimax_flush(nested, out);
+      emit_content_prefix(minimax_run_, nested, out);
       continue;
     }
     if (end == std::string::npos) return;
     const size_t bytes = end + close.size();
     std::vector<Call> calls;
     if (!parse_minimax_block(minimax_run_.text.substr(0, bytes), &calls)) {
-      minimax_flush(bytes, out);
+      emit_content_prefix(minimax_run_, bytes, out);
     } else {
       for (auto& call : calls) {
         Event event;
@@ -705,90 +693,29 @@ Stop read_until(const std::string& text, size_t index, const std::vector<const c
 }
 }  // namespace
 
-void ToolCallParser::dsml_flush_held(std::vector<Event>* out) {
-  // Everything past the emitted length is content (the held prefix was
-  // not a block after all — or the generation ended on it).
-  if (run_.text.size() > dsml_emitted_) {
-    Event ev;
-    ev.kind = Event::Kind::kContent;
-    ev.text.assign(run_.text, dsml_emitted_, std::string::npos);
-    slice_tokens(&ev, run_.tokens, dsml_emitted_, run_.text.size());
-    out->push_back(std::move(ev));
-    dsml_emitted_ = run_.text.size();
-  }
+void ToolCallParser::append_dsml_token(int64_t id) {
+  const size_t begin = run_.text.size();
+  if (is_marker(id, markers_.dsml)) run_.text += kDsmlText;
+  else run_.text += decode_({id});
+  if (options_.track_tokens && run_.text.size() > begin)
+    run_.tokens.push_back({current_token_, begin, run_.text.size()});
 }
 
 void ToolCallParser::dsml_content_append(int64_t id, std::vector<Event>* out) {
   if (is_marker(id, markers_.dsml)) {
-    // The tag token after "<": the block opens; the content run keeps what
-    // stood before the held prefix, the prefix rides into the block (the
-    // reference cuts the content before its "\n\n<").
     if (!run_.text.empty() && run_.text.back() == '<') {
-      const size_t held = dsml_held_suffix(run_.text);
-      dsml_held_ = run_.text.substr(run_.text.size() - held);
-      Event provenance;
-      slice_tokens(&provenance, run_.tokens, run_.text.size() - held, run_.text.size());
-      dsml_held_tokens_ = std::move(provenance.tokens);
-      enter_dsml_block();
-      raw_.push_back(id);
-      raw_indices_.push_back(current_token_);
-      return;
+      // The held prefix is already at the start of the new block.
+      state_ = State::kToolCall;
+      append_dsml_token(id);
+    } else {
+      emit_content_prefix(run_, run_.text.size(), out);
+      append_dsml_token(id);
+      emit_content_prefix(run_, run_.text.size(), out);
     }
-    // A tag token without its "<": literal text of the run — but the
-    // service's decode skips it (a special token), so the run's decode
-    // would drop it: flush the held prefix and print the tag verbatim.
-    dsml_flush_held(out);
-    Event ev;
-    ev.kind = Event::Kind::kContent;
-    ev.text = kDsmlText;
-    if (options_.track_tokens) ev.tokens.push_back({current_token_, 0, ev.text.size()});
-    out->push_back(std::move(ev));
-    run_.text += decode_({id});  // the production decoder skips this tag
-    dsml_emitted_ = run_.text.size();
     return;
   }
-  const size_t begin = run_.text.size();
-  run_.text += decode_({id});
-  if (options_.track_tokens && run_.text.size() > begin)
-    run_.tokens.push_back({current_token_, begin, run_.text.size()});
-  const size_t held = dsml_held_suffix(run_.text);
-  const size_t emit_to = run_.text.size() - held;
-  if (emit_to > dsml_emitted_) {
-    Event ev;
-    ev.kind = Event::Kind::kContent;
-    ev.text.assign(run_.text, dsml_emitted_, emit_to - dsml_emitted_);
-    slice_tokens(&ev, run_.tokens, dsml_emitted_, emit_to);
-    out->push_back(std::move(ev));
-    dsml_emitted_ = emit_to;
-  }
-}
-
-void ToolCallParser::enter_dsml_block() {
-  state_ = State::kToolCall;
-  raw_.clear();
-  raw_indices_.clear();
-  raw_has_prefix_ = true;
-  dsml_calls_.clear();
-  run_ = Run{};
-  dsml_emitted_ = 0;
-}
-
-// The block's text with the tag token restored: the service's decode
-// skips it, so the runs between the tag ids decode separately.
-std::string ToolCallParser::dsml_block_text() const {
-  std::string text = dsml_held_;
-  std::vector<int64_t> segment;
-  for (const int64_t id : raw_) {
-    if (is_marker(id, markers_.dsml)) {
-      if (!segment.empty()) text += decode_(segment);
-      segment.clear();
-      text += kDsmlText;
-    } else {
-      segment.push_back(id);
-    }
-  }
-  if (!segment.empty()) text += decode_(segment);
-  return text;
+  append_dsml_token(id);
+  emit_content_prefix(run_, run_.text.size() - dsml_held_suffix(run_.text), out);
 }
 
 bool ToolCallParser::dsml_block_closed(const std::string& text) const {
@@ -904,25 +831,11 @@ void ToolCallParser::complete_dsml_block(std::vector<Event>* out) {
   dsml_calls_.clear();
   state_ = State::kContent;
   run_ = Run{};
-  raw_.clear();
-  dsml_held_.clear();
-  dsml_emitted_ = 0;
 }
 
 void ToolCallParser::abort_dsml_block(std::vector<Event>* out) {
-  const std::string text = dsml_block_text();
-  if (!text.empty()) {
-    Event ev;
-    ev.kind = Event::Kind::kContent;
-    ev.text = text;
-    annotate_block(&ev, true);
-    out->push_back(std::move(ev));
-  }
+  emit_content_prefix(run_, run_.text.size(), out);
   state_ = State::kContent;
-  run_ = Run{};
-  raw_.clear();
-  dsml_held_.clear();
-  dsml_emitted_ = 0;
 }
 
 void ToolCallParser::complete_block(std::vector<Event>* out) {
@@ -1013,12 +926,9 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
     return;
   }
   if (markers_.tool_format() == ToolFormat::kDsml) {
-    // The DSML block buffers its ids until its closing text; parsed then.
-    raw_.push_back(id);
-    raw_indices_.push_back(current_token_);
-    const std::string text = dsml_block_text();
-    if (!dsml_block_closed(text)) return;
-    if (parse_dsml_block(text)) complete_dsml_block(out);
+    append_dsml_token(id);
+    if (!dsml_block_closed(run_.text)) return;
+    if (parse_dsml_block(run_.text)) complete_dsml_block(out);
     else abort_dsml_block(out);
     return;
   }
@@ -1140,13 +1050,13 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
 
 void ToolCallParser::finish(std::vector<Event>* out) {
   if (markers_.minimax_namespace.available()) {
-    minimax_flush(minimax_run_.text.size(), out);
+    emit_content_prefix(minimax_run_, minimax_run_.text.size(), out);
     state_ = State::kContent;
     return;
   }
   if (markers_.tool_format() == ToolFormat::kDsml) {
     if (state_ == State::kToolCall) abort_dsml_block(out);
-    else if (state_ == State::kContent) dsml_flush_held(out);
+    else if (state_ == State::kContent) emit_content_prefix(run_, run_.text.size(), out);
     return;
   }
   if (state_ == State::kToolCall) abort_block(out);

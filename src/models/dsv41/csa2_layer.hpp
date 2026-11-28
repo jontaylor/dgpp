@@ -373,9 +373,9 @@ class Csa2Layer {
   float* m_main_ = nullptr;       // [ws_slots, lh]
   float* l_main_ = nullptr;
   float* c_main_ = nullptr;       // [ws_slots, lh, 512]
-  float* m_win_ = nullptr;        // [ws_win_rows, lh]
+  float* m_win_ = nullptr;        // [window partial slots, lh]
   float* l_win_ = nullptr;
-  float* c_win_ = nullptr;        // [ws_win_rows, lh, 512]
+  float* c_win_ = nullptr;        // [window partial slots, lh, 512]
   // The decode split groups' partials (kernels/dsa.hpp kAttnSplitGroup):
   // one per group of eight splits, per source, and the groups' tickets.
   float* m_grp_main_ = nullptr;   // [ws_slots / 8, lh]

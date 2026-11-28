@@ -113,7 +113,10 @@ class Dsv41EngramLayer {
   void* exl3_ws_ = nullptr;
   size_t exl3_ws_bytes_ = 0;
   struct StageArgs;
+  static void stage_tables(StageArgs* args, int first, int end);
   static void stage_callback(void* user);
+  static void stage_first_callback(void* user);
+  static void stage_remaining_callback(void* user);
 
   Dsv41TextConfig cfg_;
   const Dsv41EngramTables& tables_;
@@ -153,7 +156,7 @@ class Dsv41EngramLayer {
   int32_t* d_pre_ctx_ = nullptr;     // [4] pad_class: the prefix rows hash from nothing
   int32_t* pre_ids_ = nullptr;       // pinned, device-mapped [max_tokens + 4, layers, entries]
   uint8_t* pre_staged_ = nullptr;    // pinned [layers][max_tokens, rows_local, row_bytes]
-  cudaEvent_t pre_fork_ = nullptr, pre_join_ = nullptr;
+  cudaEvent_t pre_fork_ = nullptr, pre_first_ready_ = nullptr, pre_join_ = nullptr;
   const int64_t* pre_host_ids_ = nullptr;
   int pre_rows_ = 0;
   int64_t pre_pos0_ = -1;

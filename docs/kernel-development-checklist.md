@@ -93,6 +93,10 @@ while known baseline optimizations are missing.
 - [ ] **Preserve weight reuse in grid ordering.** Our first compact scheduler
   changed traversal order and weakened locality. Keep token tiles as the fast
   index within an expert where that benefits the consumer.
+- [ ] **Count live token positions on the actual MMA operand.** At four rows,
+  an m16n8 instruction can cover eight output channels with tokens in A or
+  sixteen with tokens in B. Include fragment conversion, scale access, copy
+  size, accumulator rearrangement and the next consumer when timing a swap.
 - [ ] **Skip empty work inside partially occupied tiles.** Avoid MMA on empty
   m16 slabs, not just out-of-range stores. The replay had 24,576 assignments
   but 39,296 padded rows; skipping empty slabs cut that to 27,424 live slab rows.
@@ -147,6 +151,11 @@ while known baseline optimizations are missing.
 - [ ] **Confirm dispatch on both ranks.** Check the actual kernel selected,
   supported shapes and fallbacks. Ensure new switches reach both ranks through
   the launcher and are accepted by the deployment-config parser.
+- [ ] **Exercise the port as agents join and finish.** Compare the largest
+  packed batch with the per-request verification limit. Run enough distinct
+  shapes to fill the graph cache, then revisit an evicted shape. Check which
+  weights the prefetch reads, how a cold expert reaches its slot on fallback,
+  and whether a promotion during prefill is visible on the next decode replay.
 
 ## Compare fairly, then select for serving
 
@@ -172,6 +181,10 @@ while known baseline optimizations are missing.
 - [ ] **Separate decode speed from acceptance changes.** Record accepted drafts
   and pass counts. Changed continuations can raise tok/s without making the
   verification kernel any faster. Report prefill and engine-only decode separately.
+- [ ] **Check which GPU image ships.** For external AOT kernels, record the
+  export options and object hash and match its embedded GPU image in the
+  linked server. Two packed b12x builds exported identical host symbols while
+  using different copy pipelines and FP4 decoders.
 - [ ] **Complete a real tool round trip.** Short capped continuations are
   throughput probes, not quality checks. Give the final answer enough tokens
   and use the intended tool policy: do not retain a forced tool call while

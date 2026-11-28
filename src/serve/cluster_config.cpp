@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "common/bf16_residency.hpp"
+#include "common/spec_limits.hpp"
 #include "kernels/latent_format.hpp"
 #include "loaders/minijson.hpp"
 #include "text/word_cache.hpp"
@@ -487,7 +488,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "lookup_nmin") e.lookup_nmin = static_cast<int>(integer(x, ek, what, 1, 64));
         else if (p.key == "lookup_nstrong") e.lookup_nstrong = static_cast<int>(integer(x, ek, what, 1, 64));
         else if (p.key == "lookup_agree") e.lookup_agree = static_cast<int>(integer(x, ek, what, 0, 16));
-        else if (p.key == "lookup_tail") e.lookup_tail = static_cast<int>(integer(x, ek, what, 0, 7));
+        else if (p.key == "lookup_tail") e.lookup_tail = static_cast<int>(integer(x, ek, what, 0, kMaxEagerVerifyRows - 1));
         else if (p.key == "sampling_candidates") e.sampling_candidates = static_cast<int>(integer(x, ek, what, 1, 256));
         else if (p.key == "repetition_penalty" || p.key == "frequency_penalty" ||
                  p.key == "presence_penalty") {
@@ -515,8 +516,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "prefix_partial_hits") e.prefix_partial_hits = boolean(x, ek, what);
         else if (p.key == "admission") {
           e.admission = text(x, ek, what);
-          if (e.admission != "full" && e.admission != "grow")
-            fail(what, "'" + ek + "' must be \"full\" or \"grow\"");
+          if (e.admission != "full" && e.admission != "grow" && e.admission != "park")
+            fail(what, "'" + ek + "' must be \"full\", \"grow\" or \"park\"");
         } else if (p.key == "admission_window") e.admission_window = static_cast<int>(integer(x, ek, what, 1, 1 << 30));
         else if (p.key == "prefill_budget_tokens") e.prefill_budget_tokens = static_cast<int>(integer(x, ek, what, -1, 1 << 30));
         else if (p.key == "model_alias") e.model_alias = text(p.value, ek, what);
@@ -528,6 +529,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "prefill_cost_recovery_pct") e.prefill_latency.recovery_pct = static_cast<int>(integer(x, ek, what, 1, 100));
         else if (p.key == "prefill_initial_tokens") e.prefill_latency.initial_tokens = static_cast<int>(integer(x, ek, what, 1, 1 << 30));
         else if (p.key == "prefill_idle_floor_tokens") e.prefill_latency.idle_floor_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 30));
+        else if (p.key == "prefill_first_quanta") e.prefill_latency.prefill_first_quanta = static_cast<int>(integer(x, ek, what, 0, 16));
         else if (p.key == "prefill_early_admission") e.prefill_early_admission = boolean(x, ek, what);
         else if (p.key == "bulk_pace_gbps") e.bulk_pace_gbps = number(x, ek, what);
         else if (p.key == "bulk_inflight") e.bulk_inflight = static_cast<int>(integer(x, ek, what, -1, 1 << 20));

@@ -74,6 +74,13 @@ struct MhcSinglePass {
   bool one_round_norm = false;
 };
 
+// DeepSeek V4.1 small-row decode. Both streams must see the same input
+// streams and pre_in. Join the coefficient stream before the residual update.
+void launch_mhc_split_decode(const uint16_t* streams, const GlmMhcWeights& w, const GlmMhcConfig& cfg,
+                             const MhcSinglePass& sp, const uint16_t* ln, float ln_eps, uint16_t* normed,
+                             uint16_t* post, uint16_t* comb, float* logits, int* counters, int tokens,
+                             cudaStream_t main_stream, cudaStream_t coefficient_stream);
+
 bool launch_mhc_compute_normed(const uint16_t* streams, const GlmMhcWeights& w,
                                const GlmMhcConfig& cfg, uint16_t* collapsed,
                                uint16_t* post, uint16_t* comb,
@@ -107,7 +114,7 @@ void launch_mhc_comb(const float* logits_scratch, const GlmMhcWeights& w,
 void launch_mhc_stream_update_f32(const float* post, const float* comb,
                                   const uint16_t* sublayer_out, const uint16_t* streams_in,
                                   uint16_t* streams_out, const GlmMhcConfig& cfg, int tokens,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, bool vectorize = false);
 
 // The weighted collapse with the sublayer's RMSNorm (the single-pass
 // form's head input: hc_pre(streams, pre) then the norm): collapsed

@@ -30,6 +30,10 @@ class TcpConn {
   // SO_RCVTIMEO/SO_SNDTIMEO: read/write return false once exceeded.
   void set_io_deadline_ms(int ms);
 
+  // Bound a blocking receive. The optional NAPI polling budget applies to
+  // this socket only and leaves the send timeout intact.
+  void set_receive_wait(int timeout_ms, int busy_us);
+
   // Exact-length helpers; false on timeout, peer close, or error.
   bool write_all(const void* data, size_t len);
   bool write_all_bounded(const void* data, size_t len, int timeout_ms);

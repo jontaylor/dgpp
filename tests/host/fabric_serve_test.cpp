@@ -509,6 +509,8 @@ void test_journal_codec() {
     r.boundaries = {3, 6};
     r.no_cache = true;
     r.cache_key = "agent-7";
+    r.first_user = 3;
+    r.thread_key = "thread-9";
     ev.submits.push_back(r);
     ev.has_prefix_digest = true;
     ev.prefix_digest = 18446744073709551557ull;  // above int64: the string form
@@ -523,6 +525,7 @@ void test_journal_codec() {
             "codec: cache fields on the wire: " + line);
     const dgpp::serve::JournalRecord b2 = dgpp::serve::decode_journal_line(line);
     require(b2.submits.size() == 1 && b2.submits[0].boundaries == r.boundaries &&
+                b2.submits[0].first_user == 3 && b2.submits[0].thread_key == "thread-9" &&
                 b2.submits[0].no_cache && b2.submits[0].cache_key == "agent-7" && b2.has_prefix_digest &&
                 b2.prefix_digest == ev.prefix_digest && b2.has_op_digest &&
                 b2.op_digest == ev.op_digest,
@@ -539,11 +542,13 @@ void test_journal_codec() {
         dgpp::serve::encode_journal_warm(dgpp::sched::AdmissionPolicy{}, 0));
     require(warm0.warm && warm0.prefix_slots == 0, "codec: warm record without a cache");
     dgpp::sched::AdmissionPolicy chunk_policy;
+    chunk_policy.mode = dgpp::sched::AdmissionPolicy::Mode::kParkOnPressure;
     chunk_policy.prefill_budget_tokens = 256;
     chunk_policy.prefill_idle_budget_tokens = 2048;
     chunk_policy.decode_gap_target_ms = 300;
     chunk_policy.first_token_target_ms = 1500;
     chunk_policy.prefill_latency = {20, 4, 50, 512};
+    chunk_policy.prefill_latency.prefill_first_quanta = 2;
     chunk_policy.prefill_budget_automatic = true;
     chunk_policy.prefill_early_admission = true;
     const auto chunk_warm = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_warm(chunk_policy));
@@ -631,6 +636,7 @@ void test_journal_codec() {
     ws.decode_gap_target_ms = 300;
     ws.first_token_target_ms = 1500;
     ws.prefill_latency = {20, 4, 50, 512};
+    ws.prefill_latency.prefill_first_quanta = 2;
     ws.prefill_early_admission = true;
     ws.prefix_min_tokens = 1024;
     ws.prefix_head_snapshots = true;
@@ -2125,6 +2131,21 @@ DGPP_TEST(journal_research_binary_deadline_and_truncation) {
     require(refused && std::chrono::steady_clock::now() - begin < std::chrono::seconds(2),
             "truncated or stalled reply must fail within its deadline");
   }
+}
+
+DGPP_TEST(journal_active_receive_observes_stop_timeout_and_later_tick) {
+  dgpp::serve::JournalWriter writer(0);
+  dgpp::serve::JournalReader peer("127.0.0.1", writer.port(), 5000, 1);
+  writer.accept_peers(2, 5000);
+  peer.configure_active_receive(0);
+  std::string line;
+  const auto start = std::chrono::steady_clock::now();
+  require(!peer.read_line([&] {
+    return std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(100);
+  }, &line, true), "stop callback interrupts the active receive");
+  writer.broadcast("next");
+  require(peer.read_line([] { return false; }, &line, true) && line == "next",
+          "receive timeout leaves the next tick intact");
 }
 
 DGPP_TEST(journal_return_path_carries_peer_status_lines) {

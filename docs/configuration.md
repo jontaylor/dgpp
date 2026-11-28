@@ -226,8 +226,8 @@ the others. Startup checks the combined memory plan before loading the model.
 | `engine.default_max_tokens` | Answer-token budget when a request omits `max_tokens`. Clients can set their own value. Under `full` admission, the prompt plus this budget must fit the context allowance or the request is rejected. Templates generally use much larger defaults to allow long answers and reasoning. | 256 tokens |
 | `engine.queue_limit` | Maximum requests waiting for a slot or memory. Further arrivals receive HTTP 503 `overloaded`. A larger queue absorbs bursts but allows longer waits without adding processing capacity. | 64 |
 | `engine.max_connections` | Maximum open HTTP connections on rank 0, including idle connections and streams. Excess connections receive HTTP 503. Size this separately from active request slots. | 64 |
-| `engine.admission` | When context memory is reserved. `full` reserves the prompt plus requested answer budget before starting: an agent client that asks for 32K tokens per call (opencode) pins prompt plus 32K per live session, about 160K tokens for five sessions, whatever the answers use, and that reservation rather than the prompts is what evicts idle sessions' cached prefixes from a pool sized for the prompts. `grow` reserves less initially and expands during generation; if space runs out, the youngest request is stopped. `grow` can fit more work at once, with a risk of interrupting requests. A larger pool (`kv_dtype: "fp8"` doubles the tokens per byte on the families that support it; keep `prefill_attention: "fp8"` with it where the family supports that, or the default bf16 arithmetic widens every code first and prefill slows) or a smaller client output cap are the other ways out. | `full` |
-| `engine.admission_window` | Number of answer tokens reserved at a time under `grow`; must be positive. Larger increments reserve more unused space but need fewer reservation updates. Has no effect with `full`. | 256 tokens |
+| `engine.admission` | When context memory is reserved. `full` reserves the prompt plus requested answer budget before starting: an agent client that asks for 32K tokens per call (opencode) pins prompt plus 32K per live session, about 160K tokens for five sessions, whatever the answers use, and that reservation rather than the prompts is what evicts idle sessions' cached prefixes from a pool sized for the prompts. `grow` reserves less initially and expands during generation; if space runs out, the youngest request is stopped. `grow` can fit more work at once, with a risk of interrupting requests. `park` uses incremental reservations on eager DeepSeek V4.1 and suspends live KV to the configured disk tier under pressure. Suspended requests resume before new admissions. A larger pool (`kv_dtype: "fp8"` doubles the tokens per byte on the families that support it; keep `prefill_attention: "fp8"` with it where the family supports that, or the default bf16 arithmetic widens every code first and prefill slows) or a smaller client output cap are the other ways out. | `full` |
+| `engine.admission_window` | Number of answer tokens reserved at a time under `grow` or `park`; must be positive. Larger increments reserve more unused space but need fewer reservation updates. Has no effect with `full`. | 256 tokens |
 | `engine.kv_dtype` | Precision of cached model state. Lower precision saves memory but can change answers; weights are unaffected. GLM-5.3 supports `bf16`, `fp8` and `fp4` for its latent cache; its index cache stays FP8. MiMo and Flint support `bf16` and `fp8`. Qwen3.8-27B supports `fp8` on both releases: the Full layers' K/V as e4m3 codes at the mixed NVFP4 release's shipped cache scales, or at unit scales on the FP8 release, which ships none (the codes are the e4m3 rounding of K and V, the common scale-free fp8 cache; 2026-10-18, measured at the bf16 cache's floor in the [FP8 model card](model_cards/Qwen3.8-27B-FP8.md)); half the Full layers' pool bytes, decode at 256K 16 % faster. Qwen3.8-Flash-Next supports `bf16` and per-token/head scaled `fp8`; GLM-4.7 keeps BF16 caches, and DeepSeek uses its architecture's own formats. | `bf16` |
 
 For example, a shared pool of 32768 tokens can cover two requests reserving
@@ -281,7 +281,7 @@ how retention works.
 | Key | What it controls and what to expect | Default |
 |---|---|---|
 | `nvme_cache.enabled` | Turns the cold tier on. Requires `engine.prefix_cache_gib` above 0 (the tier holds what the arena evicts) and a positive `capacity_gib`. Rank 0's value is applied on every rank. | false |
-| `nvme_cache.path` | Directory for the slab files, created at startup if missing. Choose one on every node's local NVMe. Each rank keeps `<path>/<binding>/rank<N>.slab` on its own node, where the automatic binding names the build version, the checkpoint, the deployment's effective settings and the slab geometry, with the index and the page checksums beside it. Another model or configuration served from the same node gets its own binding directory. Startup names other bindings' slabs left in the directory and their size. Remove them to reclaim the disk. | `~/dgpp/nvme-cache` |
+| `nvme_cache.path` | Directory for the slab files, created at startup if missing. Use a local disk or a mounted shared filesystem. An optional `{hostname}` component expands to the rank node's hostname. Each rank keeps `<path>/<binding>/rank<N>.slab` on its own node, where the automatic binding names the build version, the checkpoint, the deployment's effective settings and the slab geometry, with the index and the page checksums beside it. Another model or configuration served from the same node gets its own binding directory. Startup names other bindings' slabs left in the directory and their size. Remove them to reclaim the disk. | `~/dgpp/nvme-cache` |
 | `nvme_cache.required_mount` | Optional absolute mountpoint that must contain the cache on each rank. Existing symlinks are resolved; a directory without a mount, a different containing mount, or unavailable mount metadata refuses startup before cache creation. A nested mount is different storage and must be named explicitly. Empty disables the assertion. This verifies placement in the process's mount namespace, not the device or physical NVMe backing. See [container storage](nvme-cache.md#storage-placement-and-containers). | empty |
 | `nvme_cache.capacity_gib` | Size of each rank's slab in GiB. Retention evicts the least recently used entries so the slab never grows past it. Must hold at least one entry at the request context limit plus its snapshot (startup names the number) and must fit the filesystem's free space beside a 1 GiB reserve. Every rank runs rank 0's value. | 0 |
 | `nvme_cache.min_tokens` | The shortest entry worth keeping cold, in prompt tokens. Shorter entries stay memory-only. `0` keeps every entry memory keeps, which `engine.prefix_min_tokens` already floors. | 0 |
@@ -326,9 +326,15 @@ for examples and measurement guidance.
 | `engine.prefill_latency_headroom_pct` | Percentage of the time allowance left unused to absorb timing variation, from 0 to 50. More headroom selects smaller chunks and reduces the chance of missing a target, at a throughput cost. | 15% |
 | `engine.prefill_growth_factor` | Maximum increase in chunk size relative to measured work, from 2 to 4. Larger values try bigger chunks sooner but can overshoot the latency target. | 2 |
 | `engine.prefill_cost_recovery_pct` | Weight given to a newly observed lower cost, from 1 to 100. Larger values grow work sooner after conditions improve; smaller values recover cautiously. Higher observed costs take effect immediately. | 25% |
+| `engine.prefill_first_quanta` | In budgeted prefill, 1–16 gives unfinished prompts up to this many prefill quanta before a waiting decoder receives an ordinary decode pass. At eight ready requests (or the engine’s smaller decode capacity) decode starts after the current quantum and serves up to eight round-robin passes before readers get another turn. Smaller batches receive a single pass at the wait limit. With only readers or only decoders the scheduler runs the available work immediately. The wait bound counts quanta and varies in wall time with prompt length and I/O. Zero selects the ordinary scheduling policy. | `0` |
 | `engine.prefill_early_admission` | Allow queued text to join ongoing prefill and share execution with generation. This can reduce arrival waits. Omitted resolves from the engine's support for mixed work; all serving families support it. `false` admits queued requests using only the budget left after advancing ongoing prefill. A zero prefill budget processes admissions without budgeted interleaving regardless. | Automatic; enabled on supported serving engines |
 | `engine.admission_gather_ms` | How long an idle engine waits after the first arrival to collect a burst, from 0 to 1000 ms. A short wait can make requests start together and improve batching, while adding that delay to a lone arrival. Applies only with no queued or running work. `0` starts immediately. | 3 ms |
 | `engine.prefill_group` | Process compatible prompts that have no cached state together. This can improve throughput when requests arrive in a burst. `false` processes them separately, avoiding numerical changes that very short prompts can see when grouping selects a different matrix computation. | true |
+
+On prepared TP2 EXL3 deployments, setting both prefill budgets to
+positive values also bounds the forward workspace by the idle budget.
+It retains room for an aligned sliding-window tail. Explicit smaller
+chunks trade prefill throughput for a smaller GPU allocation.
 
 Automatic chunk sizes also follow the model's efficient processing sizes where
 possible. Their actual size may therefore differ from the requested starting
@@ -429,6 +435,53 @@ same bounded cache, reconstructed-expert scratch and pinned I/O staging.
 Required fields are `policy`, `budget_bytes` (the total per-rank expert
 subsystem budget) and `image_directory` (local indexed expert images).
 
+Prepared TP2 EXL3 shards use the rank-local `dgpp_exl3_resident.json`
+placement. Keep `engine.decode_graph` false and omit
+`engine.expert_streaming` for this layout. In the deployment's
+`environment`, set `DGPP_EXL3_DIRECT_PREFILL=1` and
+`DGPP_EXL3_PAGED_DECODE=1` for direct reads and graph replay inside
+the eager scheduler. [EXL3 execution and measurements](model_cards/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw.md#graph-replay-and-direct-expert-reads-during-tp2-decode)
+
+With `DGPP_ENGRAM_DIRECT=1`, `DGPP_ENGRAM_RESIDENT_SCALES=1` reserves
+3 GiB per rank for Engram's scale planes. The `packed3` setting reserves
+1.125 GiB per rank and stores eight scale bytes as three bytes per row.
+It validates every exponent at startup and reconstructs the original
+bytes on cache misses. It requires eight E8M0 scales per row in the
+range 122 through 129.
+
+An optional SSD layout keeps
+both parts of each Engram row together in 4 KiB blocks. On each rank,
+run `python3 tools/dsv41_pack_engram_rows.py SOURCE OUTPUT --rank R --world W`
+against the local Engram source snapshot and set
+`DGPP_ENGRAM_PACKED_DIR` to that rank's output directory. The loader
+verifies the local source identity, tensor geometry and rank ranges.
+Use `DGPP_ENGRAM_DIRECT=1` and leave scale residency off with this layout.
+
+`DGPP_ENGRAM_ROW_CACHE_LOG2` sets the base-2 logarithm of the number of
+direct-cache slots per Engram table. It accepts 18 through 21 and defaults
+to 18. The memory plan includes the selected row, tag and victim storage.
+On EXL3 TP2 with two 136-byte tables, setting 20 adds about 0.21 GiB per rank.
+
+For MXFP4 whole-expert streaming with the b12x packed-scale reader, run
+`expert_repack_mx /path/to/rank.experts` on each rank's existing local image.
+The converter writes a sibling `.experts.native-mx` file and publishes it
+after all experts have been written. It uses the serving GPU's weight packer
+and checks that every E8M0 scale is in the lossless 112–127 range. Set
+`engine.expert_streaming.native_mx_image` to `true` to read the prepared
+image. Keep `chunk_intermediate` at the source image's setting for filename
+resolution. A native record contains the complete rank-local expert and
+each pinned I/O buffer holds one such record. On the 1017 TP2 checkpoint,
+15 buffers reserve 130.55 MiB per rank. The old 256 chunk buffers reserve
+128 MiB. Both reservations support the same 11,704 fully resident experts
+at the tested serving budget.
+
+On integrated GPUs, `engine.expert_streaming.mapped_native_decode` allows
+a missed decode expert to execute directly from its native-image I/O buffer.
+An admitted expert is then copied once into its resident cache slot. The
+reader holds the buffer until both GPU execution and the retention copy
+finish. Waves that exceed the available staging capacity use the ordinary
+copy path. This option requires `native_mx_image` and defaults to `false`.
+
 The NVFP4 two-node throughput template uses 16 I/O buffers, four read workers
 and queue depth 16. This wider demand-read window substantially reduces file
 waiting when experts miss; the staging pool is charged within `budget_bytes`.
@@ -507,6 +560,11 @@ graphs are enabled. The default is `0`.
 access to the GPU before starting the shared expert. The shared FP8
 projections still run on their side stream alongside the routed expert
 reads and execution. The default starts the two branches together.
+
+`DGPP_B12X_SIX_ROW_BLOCKS` selects the persistent grid for six-row,
+packed-scale MXFP4 b12x calls that execute both expert projections.
+The default is 32 blocks. Setting it to `40` leaves the four-row grid
+at 32 and permits a serving comparison on the wider verification shape.
 
 For partially accepted eager verification blocks, `DGPP_DSV41_FUSED_ROLLBACK=1`
 restores the accepted row's compressor tails, Engram history and device
@@ -660,9 +718,16 @@ run to run. These controls do not change the client's sampling settings.
 Greedy-output comparisons still need the same validated execution shape,
 as described above.
 
+The eager DeepSeek V4.1 serving path supports DSpark with positive
+temperature, including tool-constrained chat. DSpark proposes tokens greedily.
+The target samples each reached row with the request's temperature, top-p,
+seed and current grammar. The first mismatch emits the target's token and
+ends verification for that request. Requests with logprobs, logit bias or
+nonneutral repetition, frequency or presence penalties use ordinary decoding.
+
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.mtp` | Enable native MTP drafting and verification. Can reduce generation time but uses draft state and extra computation. Requires `decode_graph: true`; cannot be combined with `dflash_model`. | false |
+| `engine.mtp` | Enable native MTP drafting and verification. Can reduce generation time but uses draft state and extra computation. Supported on the graph engine and on eager DeepSeek V4.1. Mutually exclusive with `dflash_model`. | false |
 | `engine.mtp_depth` | Native draft tokens per step: 1–5 for MTP chains; MiniMax requires its bundled seven-proposal DSpark block. More drafts can produce more accepted tokens per pass, but use extra verification rows and can waste work. Values above 1 require MTP. DeepSeek templates set their supported block depth explicitly: V4.1 uses 4 and V4 uses 5. | 1; when omitted with DeepSeek or MiniMax, use the checkpoint's DSpark block size |
 | `engine.mtp_draft` | Draft choice for sampled requests. `sampled` draws from the draft distribution; `greedy` proposes its most likely token. Both use exact verification but can have different acceptance rates. `auto` selects greedy for DeepSeek-V4-Flash and DeepSeek-V4.1-Flash (their DSpark block's argmax out-proposes a draw from it, and only greedy slots take the scheduled verify depth) and sampled for other native families. DFlash2 uses sampled for `auto`. Greedy client requests are unaffected. | `auto` |
 | `engine.mtp_draft_temperature` | Draft sampling temperature as a multiple of the client's temperature, greater than 0 and at most 4. Lower values make proposals more concentrated; higher values spread them out. This changes draft acceptance, not the target output distribution. Applies to sampled MTP and DFlash2 proposals. | 1.0 |
@@ -778,6 +843,31 @@ a specific bottleneck.
 | `engine.l2_prefetch_boundary_rate` | Prefetch intensity while overlapping inter-node communication: `off`, `light` or `full`. `light` streams from 16 blocks with 2 loads in flight each (~80 % of the DRAM rate, no measurable effect on the kernels beside it); `full` from 16 blocks with 8 loads in flight (the DRAM rate; a latency chain beside it runs ~3 % longer). | `light` |
 | `engine.l2_prefetch_layer_rate` | Prefetch intensity inside attention layers: `off`, `light` or `full` (the same two forms as the boundary rate). Higher intensity can reduce later waits while slowing the small computations running beside it. | `light` |
 | `engine.l2_prefetch_merge` | Combine adjacent prefetch ranges into fewer launches, reducing launch and graph overhead; a hole of up to 2 MiB between two ranges is bridged only when both lie in one allocation (since 2026-10-19: the hole between two allocations is unmapped, and the load-form kernel read it). Disable when comparing prefetch behavior. | true |
+
+For DeepSeek V4.1 paged target decode, `DGPP_DSV41_FFN_LOOKAHEAD=3`
+prefetches the router matrix and bias on the L2 side stream before the
+attention output projection `wo_b`. A second window warms the mHC and
+normalization weights after `wo_b`. The shared expert reads its weights
+as it executes. The router can start as soon as its normalized input is
+ready. Value `4` puts the first layer’s router at graph entry before the
+first attention window and releases subsequent routers before `wo_a`.
+Value `5` opens a single FFN window after `wo_b` and its reduction on
+every target layer. It requests the router matrix and bias first, then
+the mHC and normalization weights, then the selected shared projections.
+With the light `ranges` form and merging enabled, these spans fit in
+one kernel launch. Each warp visits the spans in that order.
+In modes `3` through `5`, `DGPP_DSV41_SHARED_PREFETCH_PROJECTIONS`
+sets how many shared FP8 projections follow the normalization weights.
+Values `0`, `1`, `2` and `3` warm none, gate, gate and
+up, or all three projections, respectively. The default is `0`.
+With `DGPP_DSV41_FFN_LOOKAHEAD=6`, layer zero prefetches its full router
+at graph entry. Other target layers prefetch a contiguous BF16 router
+prefix after `wo_b`. `DGPP_DSV41_ROUTER_PREFETCH_KIB` selects 0–3840
+KiB in 256 KiB increments (default 3840). The bias follows a complete
+matrix. The optional shared projections follow the prefix after `wo_b`
+on all layers. The mHC and normalization weights are read on demand.
+Values `0`, `1` and `2` of `DGPP_DSV41_FFN_LOOKAHEAD` use the combined FFN weight window after
+`wo_b`, before `wo_a` and before `wo_b`, respectively.
 
 ## Transport and logging
 

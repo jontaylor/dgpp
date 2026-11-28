@@ -39,7 +39,8 @@ __global__ void quantize_tiles(const uint16_t* x, size_t stride, int k, uint8_t*
 template <bool Paired = false, class Out>
 void launch(const uint8_t* a, const uint8_t* as, const MoeSegment* segs, int count, int rows,
             const MoeExpertView* views, int which, Out* out, size_t stride, int n, int k,
-            cudaStream_t stream, const int32_t* map, uint8_t* scales = nullptr, float limit = 0.f) {
+            cudaStream_t stream, const int32_t* map, uint8_t* scales = nullptr, float limit = 0.f,
+            MoeTile* tiles = nullptr, int32_t* tile_count = nullptr, int capacity = 0) {
   if (!a || !as || !segs || !views || !out || count < 1 || rows < 1 || n < 64 || n % 64 || k < 64 ||
       k % 64 || stride < size_t(n) || which < 0 || which > 2)
     throw std::invalid_argument("native MXFP4 expert geometry");
@@ -56,11 +57,14 @@ void launch(const uint8_t* a, const uint8_t* as, const MoeSegment* segs, int cou
     return !v || v[0] != '0';
   }();
   auto run = [&]<int M, int S>() {
-    if (skip)
+    if (skip) {
+      const int list_capacity = M == 128 && std::is_same_v<Out, float> ? capacity : 0;
+      if (list_capacity) launch_moe_tile_list(segs, count, M, tiles, tile_count, stream);
       mx4native::run<Out, M, 128, true, true, true, S, true, false, 27, true, Paired>(
-          a, as, out, rows, count, n, k, stream, segs, views, which, map, nullptr, nullptr, 0,
+          a, as, out, rows, count, n, k, stream, segs, views, which, map,
+          list_capacity ? tiles : nullptr, list_capacity ? tile_count : nullptr, list_capacity,
           stride, scales, limit);
-    else
+    } else
       mx4native::run<Out, M, 128, true, true, true, S, true, false, 24, true, Paired>(
           a, as, out, rows, count, n, k, stream, segs, views, which, map, nullptr, nullptr, 0,
           stride, scales, limit);
@@ -124,7 +128,7 @@ void launch_moe_mxfp4_native_bf16(const uint8_t* a, const uint8_t* as, const Moe
 void launch_moe_mxfp4_native_f32(const uint8_t* a, const uint8_t* as, const MoeSegment* s,
                                  int count, int rows, const MoeExpertView* v, int which, float* out,
                                  size_t stride, int n, int k, cudaStream_t stream,
-                                 const int32_t* map) {
-  launch(a, as, s, count, rows, v, which, out, stride, n, k, stream, map);
+                                 const int32_t* map, MoeTile* tiles, int32_t* tile_count, int capacity) {
+  launch(a, as, s, count, rows, v, which, out, stride, n, k, stream, map, nullptr, 0.f, tiles, tile_count, capacity);
 }
 }  // namespace dgpp

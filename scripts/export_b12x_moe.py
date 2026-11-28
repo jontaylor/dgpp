@@ -34,7 +34,15 @@ parser.add_argument('--reuse-route-offset', action='store_true',
                     help='Resolve each activation row once per output tile and reuse its address along K')
 parser.add_argument('--down-prefetch-tiles', type=int, choices=(0, 1, 4, 8), default=0,
                     help='At the gate/up barrier, prefetch the first K tiles of each block’s selected down projection')
+parser.add_argument('--decode-routing', choices=('grouped', 'paired', 'direct'), default='grouped',
+                    help='Export a separate MX nibble AOT for adjacent eight-row tiles or direct top-k IDs')
+parser.add_argument('--paired-pipeline-stages', choices=(2, 3, 4, 5), type=int,
+                    help='Asynchronous copy depth of the 16-row reader (defaults to the projection depth capped at four)')
 args = parser.parse_args()
+if args.paired_pipeline_stages and args.decode_routing != 'paired':
+ raise ValueError('paired pipeline depth requires paired routing')
+if args.decode_routing != 'grouped' and (args.format != 'mxfp4-nibble' or args.split_projections):
+ raise ValueError('alternate decode routing needs unsplit MX nibble weights')
 if args.split_projections and args.format != 'mxfp4-nibble':
  raise ValueError('split projection export requires mxfp4-nibble')
 nibble_scales = args.format == 'mxfp4-nibble'
@@ -43,6 +51,7 @@ if args.nibble_decoder != 'standard' and not nibble_scales:
 is_mx = args.format != 'nvfp4'
 symbol = 'dgpp_b12x_mxfp4_fp32' if is_mx else 'dgpp_b12x_raw_fp32'
 if nibble_scales: symbol = 'dgpp_b12x_mxfp4_nibble_fp32'
+if args.decode_routing != 'grouped': symbol += '_' + args.decode_routing
 args.output.mkdir(parents=True, exist_ok=True)
 
 import torch
@@ -157,6 +166,8 @@ for method in cls.body:
   new = old.replace(guard, 'True')
  elif method.name=='__cache_key__':
   version = "dgpp_mx_nibble_fp32_v1" if nibble_scales else "dgpp_native_fp32_v4"
+  if args.decode_routing != 'grouped': version += '_' + args.decode_routing
+  if args.paired_pipeline_stages: version += '_pair_stages_' + str(args.paired_pipeline_stages)
   if args.stream_weight_codes: version += "_stream_b"
   if args.weight_lookahead_tiles: version += f"_b_lookahead_{args.weight_lookahead_tiles}"
   if args.warp_route_load: version += "_warp_routes"
@@ -273,6 +284,9 @@ for method in cls.body:
   packed = 'if cutlass.const_expr(self.weight_layout == "packed"):\n                cp_async4_shared_global('
   if new.count(packed) != 1: raise RuntimeError('unsupported b12x packed-weight copy')
   new = new.replace(packed, packed.replace('cp_async4_shared_global', 'copy_streaming_weight'))
+ if args.decode_routing == 'paired':
+  from b12x_paired_tiles import pair_method
+  new = pair_method(method, new, args.paired_pipeline_stages)
  if new!=old:edits.append((method_begin-class_begin,method_end-class_begin,new))
 for a,b,new in sorted(edits,reverse=True):body[a:b]=[new]
 path=args.output / 'raw_fp32_kernel_class.py'
@@ -332,7 +346,8 @@ path=args.output / 'raw_fp32_compile.py';path.write_text(body+'\n')
 exec(compile(path.read_text(),str(path),'exec'),kernel.__dict__)
 props=torch.cuda.get_device_properties(0)
 def export(name):
- compiled=kernel.compile_w4a16_fused_moe(size_m=64,hidden_size=5120,intermediate_size=1152,num_experts=384,top_k=6,
+ compiled=kernel.compile_w4a16_fused_moe(size_m=6 if args.decode_routing == 'direct' else 64,
+ direct_topk_routes=args.decode_routing == 'direct',hidden_size=5120,intermediate_size=1152,num_experts=384,top_k=6,
  activation='silu',apply_router_weight_on_input=False,zero_fc2_output=False,moe_block_size=8,max_m_blocks=384,
  element_dtype='bf16',sms=48,max_shared_mem=props.shared_memory_per_block_optin,swiglu_limit=10.,
  weight_layout='packed',scale_format='e8m0_k32' if is_mx else 'e4m3_k16',w13_layout='packed',force_tile_config=(128,128,64,256),
