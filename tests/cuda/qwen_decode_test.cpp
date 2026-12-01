@@ -518,7 +518,7 @@ int run_fixture(const std::string& dir, bool fp8_head = false) {
     spill.slot = 0;
     spill.blob_page = 0;
     spill.partial_page = tier->blob_pages();
-    spill.ids.assign(A.begin(), A.begin() + 12);
+    spill.ids = dgpp::sched::PrefixTokenStore{}.intern(std::span(A).first(12));
     spill.ids_page = tier->blob_pages() + 1;
     spill.ids_pages = 1;
     tier->spill_begin(spill);
@@ -685,9 +685,10 @@ int run_fixture(const std::string& dir, bool fp8_head = false) {
       auto t3 = std::make_unique<dgpp::NvmeTier<QwenModel>>(&m, &arena, reuse);
       require(t3->candidate_index() == index && t3->candidate_digest() != "0" && t3->adopted_digests() == index_digests,
               "persist: the index comes back for the binding, its content digest with it");
-      std::vector<int64_t> ids_back(t3->page_bytes() / sizeof(int64_t));
-      require(t3->read_pages(ps.ids_page, 1, ids_back.data()) && std::equal(A.begin(), A.begin() + 12, ids_back.begin()),
-              "persist: the ids run reads back bitwise");
+      dgpp::sched::DiskCache disk({t3->pages(), t3->page_bytes(), t3->blob_pages(), m.kv_block_tokens()});
+      const auto adopted = t3->restore_index(disk);
+      require(adopted && adopted->entries == 1 && disk.entry(0).ids.matches(std::span(A).first(12)) &&
+                  !t3->restore_index(disk), "validated IDs are transferred once");
       t3->adopt(true);
       dgpp::sched::SchedulerEngine::DiskRestore pr = rs;  // into slot 1, from the retained pages
       pr.op = 5;
@@ -922,9 +923,19 @@ int run_fixture(const std::string& dir, bool fp8_head = false) {
           auto t = std::make_unique<Tier>(&m, &arena, pc);
           require(records_of(t->candidate_index()) == 1 && t->adopted_digests().size() == 1,
                   "content: a clean restart offers the entry");
-          std::vector<int64_t> ids_back(t->page_bytes() / sizeof(int64_t));
-          require(t->read_pages(cspill.ids_page, 1, ids_back.data()) && std::equal(A.begin(), A.begin() + 12, ids_back.begin()),
-                  "content: the ids kept at open serve the adoption");
+          const auto legacy_key = t->candidate_digest();
+          t->adopt(true);
+          t.reset();
+          require(file_bytes(index_file).at(7) == '3', "agreed legacy index upgraded atomically");
+          auto compact = pc;
+          compact.io_hook = [](bool write, int64_t) { return write ? 0 : -EIO; };
+          t = std::make_unique<Tier>(&m, &arena, compact);
+          require(t->candidate_digest() == legacy_key && t->stats().bytes_read == 0,
+                  "compact restart agrees with legacy rank and reads zero slab pages");
+          dgpp::sched::DiskCache disk({t->pages(), t->page_bytes(), t->blob_pages(), m.kv_block_tokens()});
+          const auto adopted = t->restore_index(disk);
+          require(adopted && adopted->entries == 1 && disk.entry(0).ids.matches(std::span(A).first(12)) &&
+                      !t->restore_index(disk), "validated IDs are transferred once");
           t.reset();
         }
         // (c) The hazard: a later run reused the entry's partial page — new

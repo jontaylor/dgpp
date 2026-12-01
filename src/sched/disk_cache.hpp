@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -48,10 +49,11 @@ class DiskCache {
     // pinned entry is as evictable as any other (one tenant cannot pin
     // the whole tier against everyone else). 100: pins always protect.
     int pin_max_pct = 50;
+    bool packed_ids = false;  // new spills publish IDs in the index dictionary
   };
   enum class State : int { kSpilling = 0, kResident = 1, kRestoring = 2 };
   struct Entry {
-    std::vector<int64_t> ids;
+    PrefixTokens ids;
     PrefixCache::Images images;
     int64_t position = 0;
     int64_t next_token = -1;   // the MTP lookahead constraint (-1: none)
@@ -90,7 +92,6 @@ class DiskCache {
     int64_t restored = 0;
     int64_t restore_failed = 0;
     int64_t evictions = 0;      // disk entries evicted for room
-    uint64_t released_id_bytes = 0;  // Host token-ID capacity freed when entries die.
     int64_t pages_written = 0;  // block and blob pages spills wrote
     int64_t blocks_shared = 0;  // blocks a spill found already on disk
     int64_t pages_read = 0;     // pages restores read
@@ -122,7 +123,7 @@ class DiskCache {
   };
 
   DiskCache() = default;
-  explicit DiskCache(const Config& cfg);
+  explicit DiskCache(const Config& cfg, PrefixTokenStore tokens = {});
 
   bool enabled() const { return cfg_.pages > 0; }
   const Config& config() const { return cfg_; }
@@ -152,12 +153,13 @@ class DiskCache {
   // ---- across restarts ----------------------------------------------------
   // The committed index as bytes: every resident entry (a spill still in
   // flight is left out, as is one with image inputs) by position, pages,
-  // key and lookahead, in least-recently-used order — the token ids stay
-  // in the slab. The tier keeps these beside the slab.
+  // key and lookahead, in least-recently-used order. token_checkpoint()
+  // captures their exact IDs in the same order.
   std::vector<uint8_t> serialize() const;
   // The entries serialize() carries, in its order, by their content digest
   // (rank-local; 0 for an entry committed without one).
   std::vector<uint64_t> content_digests() const;
+  PrefixTokenCheckpoint token_checkpoint() const;
   // An entry's pages in digest order: the blob's run (the blob, then the
   // ids behind it), the full blocks' records, the partial block's record.
   std::vector<int64_t> entry_pages(int entry) const;
@@ -180,6 +182,12 @@ class DiskCache {
   };
   static bool parse(const std::vector<uint8_t>& bytes, Header* header, std::vector<Record>* records);
   static std::vector<uint8_t> write(const Header& header, const std::vector<Record>& records);
+  // Rank-independent identity of one checked snapshot, including its exact token IDs.
+  // Weight/KV shards and their content digests are rank-local.
+  static std::string entry_fingerprint(const Header& header, const Record& record, const PrefixTokens& ids);
+  static constexpr size_t fingerprint_chars = 64;  // hex SHA-256
+  static void select_records(std::vector<uint8_t>& index, std::vector<uint64_t>& digests,
+                             const std::vector<size_t>& ordered);
   static std::vector<int64_t> record_pages(const Record& record, int64_t blob_pages);
   // Adopts such bytes into an empty index whose geometry matches theirs:
   // each entry's ids are read from its run through `read_pages` (false:
@@ -206,6 +214,10 @@ class DiskCache {
   int find_exact(const int64_t* ids, int64_t n, uint64_t hash, const PrefixCache::Images& images,
                  int64_t next_token) const;
 
+  Adopted restore_tokens(const std::vector<uint8_t>& bytes,
+                         const std::function<PrefixTokens(size_t index, const Record&)>& take,
+                         const std::vector<uint64_t>* digests = nullptr);
+
   // ---- spills ----------------------------------------------------------
   // Plans an entry over ids[0..position) whose full blocks have the given
   // identities (`partial_identity` 0 when the position is block-aligned):
@@ -215,6 +227,11 @@ class DiskCache {
   // outcome. Not ok (and nothing changed) when the slab cannot hold it
   // even empty, or when an identical entry is already on disk.
   SpillPlan begin_spill(const int64_t* ids, int64_t position, int64_t next_token,
+                        const PrefixCache::Images& images, int64_t mtp_position,
+                        const std::vector<uint64_t>& identities, uint64_t partial_identity,
+                        uint64_t op, uint64_t now, int memory_entry, const std::string& key = "",
+                        const PrefixRetention& retention = {});
+  SpillPlan begin_spill(const PrefixTokens& ids, int64_t next_token,
                         const PrefixCache::Images& images, int64_t mtp_position,
                         const std::vector<uint64_t>& identities, uint64_t partial_identity,
                         uint64_t op, uint64_t now, int memory_entry, const std::string& key = "",
@@ -262,6 +279,10 @@ class DiskCache {
   void kill_entry(int entry);
   int64_t free_pages() const { return cfg_.pages - used_pages_; }
 
+  template<class Ids>
+  int find_exact_ids(const Ids& ids, int64_t n, uint64_t hash, const PrefixCache::Images& images,
+                     int64_t next_token) const;
+  PrefixTokenStore tokens_;
   Config cfg_;
   std::vector<Entry> entries_;
   std::vector<Block> blocks_;

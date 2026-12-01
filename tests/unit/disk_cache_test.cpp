@@ -10,6 +10,7 @@
 
 #include "common/test.hpp"
 #include "sched/disk_cache.hpp"
+#include "sched/nvme_index.hpp"
 
 namespace {
 
@@ -369,6 +370,28 @@ DGPP_TEST(disk_cache_index_codec_round_trips_prunes_and_carries_content) {
   require(DiskCache::parse(bytes, &h, &records), "parses again");
   const std::vector<DiskCache::Record> kept{records[0], records[2]};
   const std::vector<uint64_t> kept_digests{digests[0], digests[2]};
+  // A peer can persist a different record order and different KV shard
+  // checksums. Reorder both together and restore the selected prefixes.
+  auto peer_index = DiskCache::write(h, {records[2], records[1], records[0]});
+  std::vector<uint64_t> peer_digests{902, 901, 900};
+  DiskCache::select_records(peer_index, peer_digests, {2, 0});
+  require(peer_index == DiskCache::write(h, kept) && peer_digests == std::vector<uint64_t>{900, 902},
+          "common records have identical metadata and their original local shard digests");
+  DiskCache peer(config(20));
+  const auto restored = peer.restore(peer_index, read, &peer_digests);
+  require(restored.entries == 2 && restored.dropped == 0 && peer.consistent() &&
+          peer.entry(0).content == 900 && peer.entry(1).content == 902, "both local shards restore");
+  dgpp::sched::PrefixTokenStore token_store;
+  const std::vector<int64_t> ids(8, 1);
+  const auto first = DiskCache::entry_fingerprint(h, records[0], token_store.intern(ids));
+  auto other_ids = ids;
+  ++other_ids.back();
+  require(DiskCache::entry_fingerprint(h, records[0], token_store.intern(other_ids)) != first, "different token IDs cannot match");
+  auto changed = records[0];
+  ++changed.partial_page;
+  require(DiskCache::entry_fingerprint(h, changed, token_store.intern(ids)) != first, "different physical layout cannot match");
+  DiskCache::select_records(peer_index, peer_digests, {});
+  require(peer_index == DiskCache::write(h, {}) && peer_digests.empty(), "empty selection preserves the header");
   DiskCache pruned(config(20));
   const auto b = pruned.restore(DiskCache::write(h, kept), read, &kept_digests);
   require(b.entries == 2 && b.dropped == 0 && pruned.live_entries() == 2, "the pruned candidate adopts the kept entries");
@@ -480,4 +503,97 @@ DGPP_TEST(disk_retention_legacy_index_still_adopts) {
   });
   require(adopted.entries == 1 && fresh.entry(0).key == "legacy" &&
           fresh.entry(0).retention.turns.empty(), "legacy records keep pins and exact identity");
+}
+
+DGPP_TEST(prefix_ids_share_blocks_across_tiers_and_outlive_eviction_during_a_spill) {
+  using namespace dgpp::sched;
+  PrefixTokenStore store;
+  PrefixCache hot({.slots = 2}, store);
+  DiskCache cold(config(64, 1, 0), store);
+  auto a = counted(257);
+  for (auto& id : a) id += INT64_MAX - 512;
+  auto b = a;
+  b[256] = -7;
+  const int first = hot.insert(a.data(), a.size(), hot.take_free_slot(), 1);
+  const int second = hot.insert(b.data(), b.size(), hot.take_free_slot(), 2);
+  require(store.live_blocks() == 4, "two common full blocks and two different one-ID tails");
+  require(hot.entry(first).ids.common_prefix(b) == 256, "shared prefix ends at the tail");
+  auto changed = b;
+  changed[133] = 0;
+  require(hot.entry(second).ids.common_prefix(changed) == 133, "partial match inside the second block");
+
+  const auto plan = cold.begin_spill(hot.entry(first).ids, -1, {}, 0, {}, 0, 1, 1, first);
+  require(plan.ok && store.live_blocks() == 4, "spilling reuses the same IDs");
+  auto pending = cold.entry(plan.entry).ids;
+  cold.abort_spill(plan.entry);
+  require(hot.evict_lru() >= 0 && hot.evict_lru() >= 0 && store.live_blocks() == 3,
+          "pending spill owns exactly the surviving prefix");
+  std::vector<int64_t> slice(130);
+  pending.copy_to(127, slice);
+  require(std::equal(slice.begin(), slice.end(), a.begin() + 127), "spill slice crosses both block boundaries");
+  require(pending.matches(PrefixTokenStore{}.intern(a)) && !pending.matches(b),
+          "comparison is exact across independent stores and full-width signed IDs");
+  pending = {};
+  require(store.live_blocks() == 0 && store.released_bytes() >= 4 * sizeof(int64_t), "last owner releases blocks");
+
+  auto repeated = counted(128);
+  const auto run = repeated;
+  repeated.insert(repeated.end(), run.begin(), run.end());
+  auto snapshot = store.intern(repeated);
+  require(store.live_blocks() == 1 && snapshot.matches(repeated), "freed slots support repeated blocks in one snapshot");
+  snapshot = {};
+  require(store.live_blocks() == 0, "both references released");
+}
+
+DGPP_TEST(disk_packed_index_reopens_without_id_pages_and_survives_worker_slot_reuse) {
+  using namespace dgpp::sched;
+  PrefixTokenStore store;
+  auto cfg = config(64, 2, 128);
+  cfg.packed_ids = true;
+  DiskCache disk(cfg, store);
+  auto a = counted(257);
+  a.front() = INT64_MIN;
+  auto b = a;
+  b.back() = INT64_MAX;
+  for (const auto* ids : {&a, &b}) {
+    auto plan = disk.begin_spill(ids->data(), 257, -1, {}, 0, identities(2, 4), 9, 1, 1, -1);
+    require(plan.ok && plan.ids_pages == 0, "new persistent spills allocate no plaintext ID run");
+    disk.commit_spill(plan.entry);
+    disk.set_content(plan.entry, 100 + plan.entry);
+  }
+  const auto metadata = disk.serialize();
+  const auto digests = disk.content_digests();
+  auto image = disk.token_checkpoint();
+  while (disk.evict_lru() >= 0) {}
+  require(store.live_blocks() == 0, "worker snapshot does not pin scheduler slots");
+  auto reused = store.intern(counted(1024, -900));
+  const auto file = write_nvme_index("binding", metadata, digests, &image);
+  std::vector<uint8_t> records, packed;
+  std::vector<uint64_t> local;
+  require(!parse_nvme_index(file, "wrong-binding", &records, &local), "wrong binding refused");
+  for (const auto offset : {size_t(9), file.size()/2, file.size()-1}) {
+    auto bad = file;
+    bad[offset] ^= 1;
+    require(!parse_nvme_index(bad, "binding", &records, &local), "corrupted checkpoint refused");
+    bad.resize(offset);
+    require(!parse_nvme_index(bad, "binding", &records, &local), "partial checkpoint refused");
+  }
+  require(parse_nvme_index(file, "binding", &records, &local, &packed) && metadata == records && local == digests,
+          "record geometry and rank-local digests round trip");
+  PrefixTokenStore fresh_store;
+  std::vector<PrefixTokens> rows;
+  auto bad_refs = packed;
+  std::fill(bad_refs.end()-4, bad_refs.end(), 0xff);
+  require(!fresh_store.read_checkpoint(bad_refs, 2, rows) && fresh_store.live_blocks() == 0,
+          "invalid reference releases previously decoded rows and blocks");
+  require(fresh_store.read_checkpoint(packed, 2, rows) && fresh_store.live_blocks() == 4,
+          "restore shares two full blocks and distinguishes the two partial tails");
+  DiskCache fresh(cfg, fresh_store);
+  const auto adopted = fresh.restore_tokens(records, [&](size_t i, const DiskCache::Record&) {
+    return std::move(rows.at(i));
+  }, &local);
+  require(adopted.entries == 2 && !adopted.dropped && fresh.consistent() &&
+          fresh.entry(0).ids.matches(a) && fresh.entry(1).ids.matches(b) &&
+          fresh.find_exact(b.data(), b.size(), PrefixCache::hash_prefix(b.data(), b.size()), {}, -1) == 1,
+          "exact lookup after restart, including the saved lookup hash");
 }

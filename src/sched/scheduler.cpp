@@ -16,6 +16,7 @@
 #endif
 
 #include "common/log.hpp"
+#include "common/process_memory.hpp"
 
 namespace dgpp::sched {
 
@@ -110,7 +111,7 @@ Scheduler::Scheduler(SchedulerEngine* engine,
   pc.align = std::max<int64_t>(1, prefix_info_.align);
   pc.pin_max_pct = policy_.prefix_pin_max_pct;
   pc.chunk_tokens = std::max<int64_t>(1, prefix_info_.chunk_tokens);
-  cache_ = PrefixCache(pc);
+  cache_ = PrefixCache(pc, engine_->prefix_token_store());
   if (policy_.window_tokens < 1)
     throw std::invalid_argument(
         "Scheduler: the admission window must be at least one token");
@@ -167,26 +168,23 @@ Scheduler::Scheduler(SchedulerEngine* engine,
     if (disk_info_.max_ops < 1) throw std::invalid_argument("Scheduler: the cold tier's op bound must be >= 1");
     DiskCache::Config dc;
     dc.pages = disk_info_.pages;
+    dc.packed_ids = disk_info_.packed_ids;
     dc.page_bytes = disk_info_.page_bytes;
     dc.blob_pages = disk_info_.blob_pages;
     dc.block_tokens = std::max<int64_t>(0, prefix_info_.block_tokens);
     dc.min_tokens = std::max<int64_t>(0, disk_info_.min_tokens);
     dc.pin_max_pct = policy_.prefix_pin_max_pct;
-    disk_ = DiskCache(dc);
+    disk_ = DiskCache(dc, engine_->prefix_token_store());
     // A previous run's index the world adopted: its entries, with their
-    // ids read back from the slab, become resident before the first tick
+    // validated IDs, become resident before the first tick
     // — the same bytes on every rank, so the same index.
     if (disk_info_.persist) {
 #ifdef __GLIBC__
       const char* trim = std::getenv("DGPP_PREFIX_HEAP_TRIM");
       trim_prefix_heap_ = trim && std::string_view(trim) == "1";
 #endif
-      const std::vector<uint8_t> adopted = engine_->disk_adopted_index();
-      if (!adopted.empty()) {
-        const std::vector<uint64_t> digests = engine_->disk_adopted_digests();
-        const DiskCache::Adopted a = disk_.restore(
-            adopted, [this](int64_t page, int64_t count, void* dst) { return engine_->disk_read_pages(page, count, dst); },
-            &digests);
+      if (auto adopted = engine_->disk_restore_index(disk_)) {
+        const auto& a = *adopted;
         if (!a.error.empty())
           DGPP_LOG_WARN("sched: NVMe cache: the previous run's index was not adopted: {}", a.error);
         else
@@ -196,13 +194,18 @@ Scheduler::Scheduler(SchedulerEngine* engine,
           for (const auto& owner : disk_.entry(index).retention.turns)
             retention_turn_ = std::max(retention_turn_, owner.second);
         if (a.dropped > 0 || !a.error.empty()) persist_disk_index();  // the file says what memory holds
-      }
 #ifdef __GLIBC__
-      if (trim_prefix_heap_ && !adopted.empty()) {
-        malloc_trim(0);
+        const auto before = process_memory_snapshot();
+        const bool trimmed = malloc_trim(0) != 0;
+        const auto after = process_memory_snapshot();
+        DGPP_LOG_INFO("prefix adoption: {} unique token blocks, heap pages released={}, "
+                      "RSS {} -> {} MiB, host available {} -> {} MiB",
+                      engine_->prefix_token_store().live_blocks(), trimmed, before.rss >> 20, after.rss >> 20,
+                      before.node_available >> 20, after.node_available >> 20);
+        last_trim_released_bytes_ = engine_->prefix_token_store().released_bytes();
         next_prefix_trim_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-      }
 #endif
+      }
     }
   }
 }
@@ -2592,7 +2595,7 @@ bool Scheduler::start_spill(int entry, const std::string& id) {
   const uint64_t op = next_disk_op_;
   const SchedulerEngine::DiskBlocks blocks = engine_->disk_entry_blocks(m.slot);
   const DiskCache::SpillPlan plan =
-      disk_.begin_spill(m.ids.data(), m.position, m.next_token, m.images, blocks.mtp_position,
+      disk_.begin_spill(m.ids, m.next_token, m.images, blocks.mtp_position,
                         blocks.identities, blocks.partial_identity, op, ticks_, entry, m.key, m.retention);
   for (const DiskCache::Evicted& v : plan.evicted) {
     if (v.memory >= 0) drop_disk_link(v.memory, v.entry);
@@ -2616,9 +2619,9 @@ bool Scheduler::start_spill(int entry, const std::string& id) {
   req.blob_page = plan.blob_page;
   req.pages = plan.pages;
   req.partial_page = plan.partial_page;
-  req.ids = m.ids;
+  if (!disk_info_.packed_ids) req.ids = m.ids;
   req.ids_page = plan.ids_page;
-  req.ids_pages = plan.ids_pages;
+  req.ids_pages = disk_info_.packed_ids ? 0 : plan.ids_pages;
   engine_->disk_spill_begin(req);
   cache_.set_busy(entry, true);
   DiskOp o;
@@ -2638,11 +2641,12 @@ bool Scheduler::start_spill(int entry, const std::string& id) {
 
 void Scheduler::persist_disk_index() {
   if (!disk_.enabled() || !disk_info_.persist) return;
-  engine_->disk_persist_index(disk_.serialize(), disk_.content_digests());
+  engine_->disk_persist_index(disk_.serialize(), disk_.content_digests(),
+                              disk_info_.packed_ids ? std::optional(disk_.token_checkpoint()) : std::nullopt);
 #ifdef __GLIBC__
   // Old prefix IDs may belong to the startup thread's arena. Reclaim its
   // free pages after the serialization temporaries have been destroyed.
-  const uint64_t released = disk_.stats().released_id_bytes;
+  const uint64_t released = engine_->prefix_token_store().released_bytes();
   if (trim_prefix_heap_ && released - last_trim_released_bytes_ >= (256ULL << 20) &&
       std::chrono::steady_clock::now() >= next_prefix_trim_) {
     const auto start = std::chrono::steady_clock::now();
@@ -2788,7 +2792,7 @@ void Scheduler::apply_disk_commits(const std::vector<DiskCommit>& commits) {
       if (r.restore_op == o.op) r.restore_op = 0;
     if (c.ok) {
       const DiskCache::Entry& de = disk_.entry(o.disk_entry);
-      const int e = cache_.insert(de.ids.data(), de.position, o.slot, ticks_, de.images, de.next_token, de.key, de.retention);
+      const int e = cache_.insert(de.ids, o.slot, ticks_, de.images, de.next_token, de.key, de.retention);
       if (e < 0) {
         // The memory index holds an identical entry already (a cold prefill
         // took it while the restore ran): the read copy is surplus.

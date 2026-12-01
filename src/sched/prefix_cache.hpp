@@ -21,6 +21,7 @@
 
 #include "common/image_input.hpp"
 #include "sched/prefix_retention.hpp"
+#include "sched/prefix_tokens.hpp"
 
 namespace dgpp::sched {
 
@@ -42,7 +43,7 @@ class PrefixCache {
     int pin_max_pct = 50;
   };
   struct Entry {
-    std::vector<int64_t> ids;   // the first `position` ids of the sequence
+    PrefixTokens ids;   // the first `position` ids of the sequence
     Images images;             // immutable pixels shared across matching entries
     int64_t position = 0;
     int64_t next_token = -1;    // MTP prefill consumed ids[position]; -1: no lookahead constraint
@@ -81,7 +82,7 @@ class PrefixCache {
   };
 
   PrefixCache() = default;
-  explicit PrefixCache(const Config& cfg);
+  explicit PrefixCache(const Config& cfg, PrefixTokenStore tokens = {});
 
   bool enabled() const { return cfg_.slots > 0; }
   const Config& config() const { return cfg_; }
@@ -188,6 +189,9 @@ class PrefixCache {
   int insert(const int64_t* ids, int64_t position, int slot, uint64_t now,
              const Images& images = {}, int64_t next_token = -1, const std::string& key = "",
              const PrefixRetention& retention = {});
+  int insert(const PrefixTokens& ids, int slot, uint64_t now,
+             const Images& images = {}, int64_t next_token = -1, const std::string& key = "",
+             const PrefixRetention& retention = {});
   bool promote(int index, const PrefixRetention& retention) { return entries_.at(index).retention.merge(retention); }
   const Entry& entry(int index) const { return entries_.at(static_cast<size_t>(index)); }
   int size() const { return static_cast<int>(entries_.size()); }  // records, live or dead
@@ -214,6 +218,10 @@ class PrefixCache {
   uint64_t digest() const { return digest_; }
 
  private:
+  template<class Ids>
+  int find_exact_ids(const Ids& ids, int64_t n, uint64_t hash, const PrefixCache::Images& images,
+                     int64_t next_token) const;
+  PrefixTokenStore tokens_;
   Config cfg_;
   std::vector<Entry> entries_;
   std::vector<Ghost> ghosts_;  // a ring of kGhosts

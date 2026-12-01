@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -2059,6 +2060,82 @@ DGPP_TEST(journal_warm_record_carries_the_disk_adoption) {
   const auto without = dgpp::serve::decode_journal_line(
       dgpp::serve::encode_journal_warm(dgpp::sched::AdmissionPolicy{}, 4, "cfg", false));
   require(without.warm && !without.disk_adopt, "absent: the slabs start fresh");
+}
+
+DGPP_TEST(journal_disk_reconciliation_uses_only_matching_valid_candidates) {
+  using namespace dgpp::serve;
+  const std::string domain(64, 'a'), a = domain + ":" + std::string(64, 'b');
+  const std::string b = domain + ":" + std::string(64, 'c');
+  require(compare_disk_candidates(a, {{1, a}, {2, a}}) == DiskAgreement::Identical, "clean restart");
+  require(compare_disk_candidates(a, {{1, b}, {2, a}}) == DiskAgreement::Intersect, "one divergent peer");
+  require(compare_disk_candidates(a, {{1, b}, {2, "0"}}) == DiskAgreement::Fresh, "missing peer candidate");
+  require(compare_disk_candidates("0", {{1, b}}) == DiskAgreement::Fresh, "missing leader candidate");
+  require(compare_disk_candidates(a, {{1, std::string(64, 'd') + b.substr(64)}}) == DiskAgreement::Fresh,
+          "incompatible geometry or binding cannot be intersected");
+  const auto empty = decode_journal_line(encode_journal_warm({}, 4, "cfg", true, 0));
+  require(empty.disk_adopt && empty.reconcile_entries == 0, "valid empty intersection");
+}
+
+DGPP_TEST(journal_disk_reconciliation_keeps_common_entries_in_leader_order) {
+  using namespace dgpp::serve;
+  // Cross the manifest chunk boundary with the incident's 859/860 shape.
+  std::vector<std::string> leader;
+  for (int i = 0; i < 859; ++i) leader.push_back(std::format("{:064x}", i));
+  auto extra = leader;
+  extra.push_back(std::string(64, 'a'));
+  std::reverse(extra.begin(), extra.end());
+
+  JournalWriter writer(0);
+  JournalReader peer("127.0.0.1", writer.port(), 5000, 1);
+  writer.accept_peers(2, 5000);
+  const auto check = [&](const std::vector<std::string>& local, const std::vector<std::string>& expected) {
+    std::vector<size_t> peer_rows;
+    std::exception_ptr peer_error;
+    std::jthread thread([&] {
+      try {
+        peer.send_ready(std::string(32, 'x') + "|" + std::string(64, 'b') + ":" + std::string(64, 'a'));
+        int64_t n = -1;
+        bool adopt = false;
+        require(wait_journal_warm(&peer, [] { return false; }, nullptr, nullptr, nullptr, &adopt, &n)
+                && adopt && n == static_cast<int64_t>(leader.size()), "warm record selects reconciliation");
+        peer_rows = intersect_disk_entries(nullptr, &peer, local, n, 5000);
+      } catch (...) { peer_error = std::current_exception(); }
+    });
+    std::vector<std::pair<int, std::string>> notes;
+    require(writer.wait_peers_ready(5000, [] { return false; }, &notes) && notes.size() == 1,
+            "full recipe and candidate stamp fit the readiness exchange");
+    writer.broadcast(encode_journal_warm({}, 0, "cfg", true, leader.size()));
+    const auto leader_rows = intersect_disk_entries(&writer, nullptr, leader, leader.size(), 5000);
+    thread.join();
+    if (peer_error) std::rethrow_exception(peer_error);
+    require(leader_rows.size() == expected.size() && peer_rows.size() == expected.size(), "common count");
+    for (size_t i = 0; i < expected.size(); ++i)
+      require(leader.at(leader_rows[i]) == expected[i] && local.at(peer_rows[i]) == expected[i],
+              "both ranks select the same record in leader order");
+  };
+  check(extra, leader);
+  check({leader.front(), leader.back(), std::string(64, 'e')}, {leader.front(), leader.back()});
+  check({std::string(64, 'f')}, {});
+  check({}, {});
+  leader.clear();
+  check(extra, {});
+}
+
+DGPP_TEST(journal_disk_reconciliation_needs_every_shard_of_a_prefix) {
+  using namespace dgpp::serve;
+  const std::string a(64, 'a'), b(64, 'b'), c(64, 'c');
+  const std::vector<std::string> leader{c, a, b}, left{a, b}, right{b, c};
+  JournalWriter writer(0);
+  JournalReader first("127.0.0.1", writer.port(), 5000, 1), second("127.0.0.1", writer.port(), 5000, 2);
+  writer.accept_peers(3, 5000);
+  auto run = [&](JournalReader& peer, const std::vector<std::string>& local) {
+    return intersect_disk_entries(nullptr, &peer, local, leader.size(), 5000);
+  };
+  auto one = std::async(std::launch::async, run, std::ref(first), std::cref(left));
+  auto two = std::async(std::launch::async, run, std::ref(second), std::cref(right));
+  require(intersect_disk_entries(&writer, nullptr, leader, leader.size(), 5000) == std::vector<size_t>{2} &&
+          one.get() == std::vector<size_t>{1} && two.get() == std::vector<size_t>{0},
+          "only prefix B has all three shards");
 }
 
 DGPP_TEST(journal_disk_commit_collector_waits_for_every_rank) {

@@ -63,6 +63,6 @@ NvmeCachePlan plan_nvme_cache(const std::string& path, double capacity_gib, int 
                               size_t blob_bytes, int64_t block_tokens, int64_t context_limit,
                               bool create_directory = true, size_t reserve_bytes = kNvmeCacheReserveBytes,
                               const std::string& binding = "", size_t chunk_bytes = 0,
-                              const std::string& required_mount = "", bool allow_buffered = false);
+                              const std::string& required_mount = "", bool allow_buffered = false, bool packed_ids = false);
 
 }  // namespace dgpp::serve

@@ -618,7 +618,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
   void disk_enable(const sched::SchedulerEngine::DiskEnable& enable) override {
     if (tier_) throw std::logic_error("generation engine: the cold tier is already open");
     if (arena_.slots() <= 0) throw std::invalid_argument("generation engine: the cold tier needs a prefix arena");
-    tier_ = std::make_unique<NvmeTier<Model>>(model_, &arena_, enable);
+    tier_ = std::make_unique<NvmeTier<Model>>(model_, &arena_, enable, this->prefix_token_store());
   }
   sched::SchedulerEngine::DiskInfo disk_info() const override {
     return tier_ ? tier_->info() : sched::SchedulerEngine::DiskInfo{};
@@ -644,22 +644,24 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
   sched::SchedulerEngine::DiskEngineStats disk_engine_stats() const override {
     return tier_ ? tier_->stats() : sched::SchedulerEngine::DiskEngineStats{};
   }
-  std::vector<uint8_t> disk_adopted_index() const override {
-    return tier_ ? tier_->candidate_index() : std::vector<uint8_t>{};
+  std::optional<sched::DiskCache::Adopted> disk_restore_index(sched::DiskCache& disk) override {
+    return tier_ ? tier_->restore_index(disk) : std::nullopt;
   }
-  bool disk_read_pages(int64_t page, int64_t count, void* dst) override {
-    return tier_ && tier_->read_pages(page, count, dst);
-  }
-  void disk_persist_index(const std::vector<uint8_t>& bytes, const std::vector<uint64_t>& digests) override {
-    if (tier_) tier_->persist_index(bytes, digests);
+  void disk_persist_index(std::vector<uint8_t> bytes, std::vector<uint64_t> digests,
+                          std::optional<sched::PrefixTokenCheckpoint> ids) override {
+    if (tier_) tier_->persist_index(std::move(bytes), std::move(digests), std::move(ids));
   }
   uint64_t disk_pages_digest(const std::vector<int64_t>& pages, uint64_t position) const override {
     return tier_ ? tier_->pages_digest(pages, position) : 0;
   }
-  std::vector<uint64_t> disk_adopted_digests() const override {
-    return tier_ ? tier_->adopted_digests() : std::vector<uint64_t>{};
-  }
   std::string disk_candidate_digest() const override { return tier_ ? tier_->candidate_digest() : "0"; }
+  std::span<const std::string> disk_candidate_keys() const override {
+    return tier_ ? std::span<const std::string>(tier_->candidate_keys()) : std::span<const std::string>{};
+  }
+  void disk_select_candidate(const std::vector<size_t>& ordered) override {
+    if (!tier_) throw std::logic_error("engine has no persistent prefix candidate");
+    tier_->select_candidate(ordered);
+  }
   void disk_adopt(bool keep) override {
     if (tier_) tier_->adopt(keep);
   }

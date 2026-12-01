@@ -309,16 +309,15 @@ class FakeEngine : public SchedulerEngine {
   }
   int index_writes() const { return index_writes_; }
   const std::vector<uint8_t>& persisted_index() const { return index_; }
-  std::vector<uint8_t> disk_adopted_index() const override { return adopted_; }
-  bool disk_read_pages(int64_t page, int64_t count, void* dst) override {
-    const auto it = disk_store_.find(page);
-    if (it == disk_store_.end()) return false;
-    const size_t bytes = static_cast<size_t>(count) * 4096;
-    std::memset(dst, 0, bytes);
-    std::memcpy(dst, it->second.data(), std::min(bytes, it->second.size() * sizeof(int64_t)));
-    return true;
+  std::optional<dgpp::sched::DiskCache::Adopted> disk_restore_index(dgpp::sched::DiskCache& disk) override {
+    if (adopted_.empty()) return std::nullopt;
+    return disk.restore_tokens(adopted_, [&](size_t, const dgpp::sched::DiskCache::Record& record) {
+      const auto it = disk_store_.find(record.blob_page + disk.config().blob_pages);
+      return it == disk_store_.end() ? dgpp::sched::PrefixTokens{} : prefix_token_store().intern(it->second);
+    }, &adopted_digests_);
   }
-  void disk_persist_index(const std::vector<uint8_t>& bytes, const std::vector<uint64_t>& digests) override {
+  void disk_persist_index(std::vector<uint8_t> bytes, std::vector<uint64_t> digests,
+                          std::optional<dgpp::sched::PrefixTokenCheckpoint>) override {
     index_ = bytes;
     index_digests_ = digests;
     ++index_writes_;
@@ -341,7 +340,6 @@ class FakeEngine : public SchedulerEngine {
     }
     return h;
   }
-  std::vector<uint64_t> disk_adopted_digests() const override { return adopted_digests_; }
   const std::vector<uint64_t>& persisted_digests() const { return index_digests_; }
   std::string disk_candidate_digest() const override { return adopted_.empty() ? "0" : "candidate"; }
   dgpp::sched::SchedulerEngine::DiskBlocks disk_entry_blocks(int slot) const override {
@@ -372,7 +370,11 @@ class FakeEngine : public SchedulerEngine {
   void disk_spill_begin(const dgpp::sched::SchedulerEngine::DiskSpill& sp) override {
     require(pinned_.count(sp.slot) != 0, "fake: spill of an empty arena slot");
     ops_.push_back("DS:" + std::to_string(sp.op) + ":" + std::to_string(sp.slot));
-    if (!sp.ids.empty()) disk_store_[sp.ids_page] = sp.ids;
+    if (sp.ids.size()) {
+      auto& ids = disk_store_[sp.ids_page];
+      ids.resize(sp.ids.size());
+      sp.ids.copy_to(0, ids);
+    }
     for (int64_t q = 0; q < disk_blob_pages_ + sp.ids_pages; ++q) ++fake_crc_[sp.blob_page + q];
     for (const int64_t p : sp.pages)
       if (p >= 0) ++fake_crc_[p];

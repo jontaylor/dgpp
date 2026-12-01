@@ -152,6 +152,33 @@ DGPP_TEST(nvme_cache_reuse_adopts_previous_build_without_rewriting_cache) {
   require(read(f.index_path) == before && read(f.plan.slab) == slab, "reuse leaves the old files intact");
 }
 
+DGPP_TEST(nvme_cache_reuse_preflights_packed_entries_and_empty_indexes) {
+  Fixture f;
+  auto cfg = f.config;
+  cfg.packed_ids = true;
+  DiskCache cache(cfg);
+  const auto save = [&] {
+    const auto rows = cache.token_checkpoint();
+    write(f.index_path, dgpp::sched::write_nvme_index(f.binding, cache.serialize(), cache.content_digests(), &rows));
+  };
+  save();
+  require(f.check().empty(), "empty V3 index retains its binding and geometry");
+  const auto spill = cache.begin_spill(f.prompt.data(), 8, 18, {}, 0, {100, 101}, 0, 1, 1, 0);
+  require(spill.ok && spill.ids_pages == 0, "packed paged spill");
+  cache.commit_spill(spill.entry);
+  save();
+  const auto good = read(f.index_path);
+  require(f.check().empty() && read(f.index_path) == good, "preflight accepts packed index without writing");
+  auto damaged = good;
+  damaged.back() ^= 1;
+  write(f.index_path, damaged);
+  f.refused_without_writes();
+  const auto plan = dgpp::serve::plan_nvme_cache(f.root.string(), f.gib, 0, 4096, 4096, 4, 8,
+                                                false, 0, f.binding, 0, "", true, true);
+  require(plan.error.empty() && plan.minimum_bytes + plan.page_bytes == f.plan.minimum_bytes,
+          "paged persistent layout omits the legacy ID run from the admission minimum");
+}
+
 DGPP_TEST(nvme_cache_automatic_binding_keeps_legacy_formula) {
   // Literal input to the previous inline binding expression, including its
   // decimal geometry spelling; introducing the option must not alter it.

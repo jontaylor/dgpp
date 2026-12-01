@@ -59,10 +59,12 @@ struct LogitBias {
 class SchedulerEngine {
  public:
   virtual ~SchedulerEngine() = default;
+  const PrefixTokenStore& prefix_token_store() const { return prefix_tokens_; }
 
   const std::shared_ptr<PrefillMonitor>& prefill_monitor() const { return prefill_monitor_; }
 
  private:
+  PrefixTokenStore prefix_tokens_;
   std::shared_ptr<PrefillMonitor> prefill_monitor_ = std::make_shared<PrefillMonitor>();
 
  public:
@@ -438,6 +440,7 @@ class SchedulerEngine {
     int max_ops = 4;          // spills and restores started but not committed
     bool persist = false;     // the slab outlives the process (its index is kept beside it)
     int op_timeout_s = 0;     // an op without progress this long fails (0: never)
+    bool packed_ids = false;
   };
   virtual DiskInfo disk_info() const { return {}; }
   // Opens the tier: the slab file (created, sized to the capacity), the
@@ -501,7 +504,7 @@ class SchedulerEngine {
     int64_t partial_page = -1;
     // The entry's token ids, to the run of `ids_pages` pages at `ids_page`
     // (right behind the blob): the slab describes its entries itself.
-    std::vector<int64_t> ids;
+    PrefixTokens ids;
     int64_t ids_page = -1;
     int ids_pages = 0;
   };
@@ -554,23 +557,17 @@ class SchedulerEngine {
   };
   virtual DiskEngineStats disk_engine_stats() const { return {}; }
   // ---- across restarts (nvme_cache.persist) ------------------------------
-  // The previous run's index the world adopted (empty: none), read at the
-  // scheduler's construction; each adopted entry's token ids come back
-  // through disk_read_pages (count pages from page into dst, CRC-checked).
-  virtual std::vector<uint8_t> disk_adopted_index() const { return {}; }
-  virtual bool disk_read_pages(int64_t page, int64_t count, void* dst) {
-    (void)page;
-    (void)count;
-    (void)dst;
-    return false;
-  }
+  // Transfer the agreed restart candidate and release its scratch before listening.
+  virtual std::optional<DiskCache::Adopted> disk_restore_index(DiskCache&) { return std::nullopt; }
   // The committed index after every change, for the tier to keep beside
   // the slab.
   // ... with the entries' content digests in the index's order (this
   // rank's: the digest of its pages' checksums at commit).
-  virtual void disk_persist_index(const std::vector<uint8_t>& bytes, const std::vector<uint64_t>& digests) {
+  virtual void disk_persist_index(std::vector<uint8_t> bytes, std::vector<uint64_t> digests,
+                                  std::optional<PrefixTokenCheckpoint> tokens) {
     (void)bytes;
     (void)digests;
+    (void)tokens;
   }
   // This rank's digest of the pages' checksums as they stand (the index
   // binds an entry to its content with it; 0: no tier).
@@ -579,12 +576,14 @@ class SchedulerEngine {
     (void)position;
     return 0;
   }
-  // The adopted index's content digests, in its order.
-  virtual std::vector<uint64_t> disk_adopted_digests() const { return {}; }
   // The warm handshake: this rank's candidate index digest ("0": none),
   // and the world's verdict — keep the candidate for adoption or start
   // the slab fresh.
   virtual std::string disk_candidate_digest() const { return "0"; }
+  virtual std::span<const std::string> disk_candidate_keys() const { return {}; }
+  virtual void disk_select_candidate(const std::vector<size_t>&) {
+    throw std::logic_error("engine has no persistent prefix candidate");
+  }
   virtual void disk_adopt(bool keep) { (void)keep; }
 };
 

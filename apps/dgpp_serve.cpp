@@ -3833,7 +3833,7 @@ int main(int argc, char** argv) {
                                                /*create_directory=*/!memory_plan_only && nvme_cache_reuse_binding.empty(),
                                                static_cast<size_t>(nvme_cache_reserve_gib * 1024.0 * 1024.0 * 1024.0),
                                                nvme_binding, kNvmeChunkBytes,
-                                               nvme_cache_required_mount, nvme_cache_allow_buffered);
+                                               nvme_cache_required_mount, nvme_cache_allow_buffered, nvme_cache_persist);
       if (nvme_plan.error.empty() && !nvme_cache_reuse_binding.empty()) {
         nvme_plan.error = dgpp::serve::check_nvme_cache_reuse(nvme_plan, nvme_binding, rank, block_tokens);
         if (nvme_plan.error.empty())
@@ -4163,8 +4163,8 @@ int main(int argc, char** argv) {
           // before launching collectives, whose deadlines bound execution,
           // not disk I/O on a peer. Apply the same hold to graph and eager serving.
           // The readiness lines carry each rank's NVMe cache candidate (the
-          // previous run's index digest): rank 0 adopts only when every
-          // rank holds the same one, and says so on the warm record.
+          // binding, geometry and ordered entry fingerprints). The warm record
+          // selects whole-index adoption or per-entry agreement before capture.
           const bool persisted = nvme_cache && nvme_cache_persist;
           const std::string graph_recipe = prepared_exl3 ? dsv41->model->exl3_graph_recipe() : std::string{};
           if (rank == 0) {
@@ -4181,35 +4181,42 @@ int main(int argc, char** argv) {
                 if (split != std::string::npos) note.erase(0, split + 1);
               }
               bool adopt = false;
+              int64_t reconcile_entries = -1;
               if (persisted) {
-                const std::string own = eng->disk_candidate_digest();
-                adopt = own != "0";
-                for (const auto& [peer, note] : notes)
-                  if (note != own) {
-                    if (adopt)
-                      DGPP_LOG_INFO("rank 0: NVMe cache: rank {}'s previous index ({}) is not rank 0's ({})", peer,
-                                    note.empty() ? "none" : note, own);
-                    adopt = false;
-                  }
-                DGPP_LOG_INFO("rank 0: NVMe cache: {}",
-                              adopt ? "every rank holds the same previous index; the world adopts it"
-                                    : (nvme_cache_reuse_binding.empty()
-                                           ? "no previous index every rank holds; the slabs start fresh"
-                                           : "no previous index every rank holds; explicit reuse refused"));
-                eng->disk_adopt(adopt);
+                const auto agreement = dgpp::serve::compare_disk_candidates(eng->disk_candidate_digest(), notes);
+                adopt = agreement != dgpp::serve::DiskAgreement::Fresh;
+                if (agreement == dgpp::serve::DiskAgreement::Intersect) {
+                  reconcile_entries = static_cast<int64_t>(eng->disk_candidate_keys().size());
+                  DGPP_LOG_INFO("rank 0: NVMe cache: comparing checked prefix entries across ranks");
+                } else if (adopt) {
+                  DGPP_LOG_INFO("rank 0: NVMe cache: every rank holds the same previous index; the world adopts it");
+                } else {
+                  DGPP_LOG_INFO("rank 0: NVMe cache: no compatible index on every rank; {}",
+                                nvme_cache_reuse_binding.empty() ? "the slabs start fresh" : "explicit reuse refused");
+                }
+                if (reconcile_entries < 0) eng->disk_adopt(adopt);
               }
               journal->broadcast(dgpp::serve::encode_journal_warm(
-                  knobs.admission, prefix_slots, config_digest, adopt));
+                  knobs.admission, prefix_slots, config_digest, adopt, reconcile_entries));
+              if (reconcile_entries >= 0)
+                eng->disk_select_candidate(dgpp::serve::intersect_disk_entries(
+                    &*journal, nullptr, eng->disk_candidate_keys(), reconcile_entries, rendezvous_timeout_ms));
             }
             return true;
           }
           const std::string cache_note = persisted ? eng->disk_candidate_digest() : std::string{};
           reader->send_ready(graph_recipe.empty() ? cache_note : graph_recipe + "|" + cache_note);
           bool adopt = false;
+          int64_t reconcile_entries = -1;
           const bool ok = dgpp::serve::wait_journal_warm(
               &*reader, [rank] { return peer_should_stop(rank); },
-              &peer_policy, &peer_prefix_slots, &rank0_config, &adopt);
-          if (ok && persisted) eng->disk_adopt(adopt);
+              &peer_policy, &peer_prefix_slots, &rank0_config, &adopt, &reconcile_entries);
+          if (ok && persisted) {
+            if (reconcile_entries < 0) eng->disk_adopt(adopt);
+            else
+              eng->disk_select_candidate(dgpp::serve::intersect_disk_entries(
+                  nullptr, &*reader, eng->disk_candidate_keys(), reconcile_entries, rendezvous_timeout_ms));
+          }
           return ok;
         };
         if (decode_graph) {

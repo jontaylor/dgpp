@@ -1,7 +1,11 @@
 #include "sched/disk_cache.hpp"
 
+#include "adapters/sha256.hpp"
+
 #include <algorithm>
+#include <bit>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -22,7 +26,7 @@ size_t image_count(const PrefixCache::Images& images, int64_t position) {
 }
 }  // namespace
 
-DiskCache::DiskCache(const Config& cfg) : cfg_(cfg) {
+DiskCache::DiskCache(const Config& cfg, PrefixTokenStore tokens) : tokens_(std::move(tokens)), cfg_(cfg) {
   if (cfg_.pages < 0) throw std::invalid_argument("DiskCache: negative pages");
   if (cfg_.pages > 0 && cfg_.page_bytes == 0) throw std::invalid_argument("DiskCache: zero page bytes");
   if (cfg_.blob_pages < 1) throw std::invalid_argument("DiskCache: a blob spans at least one page");
@@ -55,7 +59,8 @@ bool DiskCache::consistent(std::string* why) const {
     const std::string what = "entry " + std::to_string(i);
     if (e.position <= 0) return fail(what + ": empty");
     if (static_cast<int64_t>(e.ids.size()) != e.position) return fail(what + ": ids do not cover the position");
-    if (e.ids_pages != ids_pages_for(e.position)) return fail(what + ": ids pages differ from the position's");
+    if (!(cfg_.packed_ids && cfg_.block_tokens > 0 && e.ids_pages == 0) && e.ids_pages != ids_pages_for(e.position))
+      return fail(what + ": ids pages differ from the position's");
     if (e.blob_page < 0) return fail(what + ": no blob run");
     for (int64_t q = e.blob_page; q < e.blob_page + cfg_.blob_pages + e.ids_pages; ++q)
       if (!take(q, what + " run")) return false;
@@ -107,8 +112,9 @@ bool DiskCache::consistent(std::string* why) const {
 
 int DiskCache::ids_pages_for(int64_t position) const {
   if (cfg_.page_bytes == 0 || position <= 0) return 0;
-  const size_t bytes = static_cast<size_t>(position) * sizeof(int64_t);
-  return static_cast<int>((bytes + cfg_.page_bytes - 1) / cfg_.page_bytes);
+  if (static_cast<uint64_t>(position) > SIZE_MAX / sizeof(int64_t)) return -1;
+  const size_t count = 1 + (static_cast<size_t>(position) * sizeof(int64_t) - 1) / cfg_.page_bytes;
+  return count > std::numeric_limits<int>::max() ? -1 : static_cast<int>(count);
 }
 
 int DiskCache::live_entries() const {
@@ -138,13 +144,20 @@ std::vector<int> DiskCache::live() const {
 
 int DiskCache::find_exact(const int64_t* ids, int64_t n, uint64_t hash, const PrefixCache::Images& images,
                           int64_t next_token) const {
+  if (n <= 0) return -1;
+  return find_exact_ids(std::span(ids, static_cast<size_t>(n)), n, hash, images, next_token);
+}
+
+template<class Ids>
+int DiskCache::find_exact_ids(const Ids& ids, int64_t n, uint64_t hash, const PrefixCache::Images& images,
+                          int64_t next_token) const {
   const auto range = by_hash_.equal_range(hash);
   int best = -1;
   for (auto it = range.first; it != range.second; ++it) {
     const Entry& e = entries_[static_cast<size_t>(it->second)];
     if (!e.live || e.position != n) continue;
     if (e.next_token >= 0 && e.next_token != next_token) continue;
-    if (!std::equal(e.ids.begin(), e.ids.end(), ids)) continue;
+    if (!e.ids.matches(ids)) continue;
     const size_t count = image_count(images, n);
     if (e.images.size() != count ||
         !std::equal(e.images.begin(), e.images.end(), images.begin(), same_image_key))
@@ -292,8 +305,7 @@ void DiskCache::kill_entry(int entry) {
   e.blob_page = -1;
   e.memory = -1;
   e.key.clear();
-  stats_.released_id_bytes += e.ids.capacity() * sizeof(int64_t);
-  std::vector<int64_t>().swap(e.ids);
+  e.ids = {};
   PrefixCache::Images().swap(e.images);
 }
 
@@ -304,6 +316,18 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
                                             const std::vector<uint64_t>& identities,
                                             uint64_t partial_identity, uint64_t op, uint64_t now,
                                             int memory_entry, const std::string& key, const PrefixRetention& retention) {
+  if (!enabled()) return {};
+  if (position <= 0) throw std::invalid_argument("DiskCache: empty entry");
+  return begin_spill(tokens_.intern({ids, static_cast<size_t>(position)}), next_token, images, mtp_position,
+                     identities, partial_identity, op, now, memory_entry, key, retention);
+}
+
+DiskCache::SpillPlan DiskCache::begin_spill(const PrefixTokens& ids, int64_t next_token,
+                                            const PrefixCache::Images& images, int64_t mtp_position,
+                                            const std::vector<uint64_t>& identities,
+                                            uint64_t partial_identity, uint64_t op, uint64_t now,
+                                            int memory_entry, const std::string& key, const PrefixRetention& retention) {
+  const int64_t position = static_cast<int64_t>(ids.size());
   SpillPlan plan;
   if (!enabled()) return plan;
   if (position <= 0) throw std::invalid_argument("DiskCache: empty entry");
@@ -314,8 +338,8 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
   if (partial != (partial_identity != 0))
     throw std::invalid_argument("DiskCache: the partial block's identity does not match the position");
   const uint64_t h =
-      PrefixCache::with_images(PrefixCache::hash_prefix(ids, position), position, images);
-  if (const int other = find_exact(ids, position, h, images, next_token); other >= 0) {
+      PrefixCache::with_images(ids.hash(), position, images);
+  if (const int other = find_exact_ids(ids, position, h, images, next_token); other >= 0) {
     promote(other, retention);
     plan.duplicate = true;
     return plan;
@@ -337,9 +361,9 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
     for (const int b : shared)
       if (b >= 0) release_block(b);
   };
-  // The blob's run carries the token ids behind it (the slab outlives
-  // the process; the index beside it names only pages).
-  const int ids_pages = ids_pages_for(position);
+  // Blob-only families have no KV records to bound the size of the token
+  // directory. Keep their logical ID allowance even when the run is unwritten.
+  const int ids_pages = cfg_.packed_ids && cfg_.block_tokens > 0 ? 0 : ids_pages_for(position);
   const int64_t run = cfg_.blob_pages + ids_pages;
   if (new_pages + run > cfg_.pages) {
     undo_shares();
@@ -372,7 +396,7 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
     plan.evicted.push_back(victim);
   }
   Entry e;
-  e.ids.assign(ids, ids + position);
+  e.ids = ids;
   e.images.assign(images.begin(), images.begin() + image_count(images, position));
   e.position = position;
   e.next_token = next_token;
@@ -448,6 +472,36 @@ void put_i64(std::vector<uint8_t>* out, int64_t v) { put_u64(out, static_cast<ui
 void put_u32(std::vector<uint8_t>* out, uint32_t v) {
   for (int i = 0; i < 4; ++i) out->push_back(static_cast<uint8_t>(v >> (8 * i)));
 }
+void append_header(std::vector<uint8_t>& out, const DiskCache::Header& h, size_t count) {
+  out.insert(out.end(), kIndexMagic, kIndexMagic + 8);
+  put_u64(&out, h.pages);
+  put_u64(&out, h.page_bytes);
+  put_u64(&out, h.blob_pages);
+  put_u64(&out, h.block_tokens);
+  put_u32(&out, static_cast<uint32_t>(count));
+}
+void append_record(std::vector<uint8_t>& out, const DiskCache::Record& r) {
+  put_i64(&out, r.position);
+  put_i64(&out, r.next_token);
+  put_i64(&out, r.mtp_position);
+  put_i64(&out, r.blob_page);
+  put_u32(&out, r.ids_pages);
+  put_u32(&out, static_cast<uint32_t>(r.key.size()));
+  out.insert(out.end(), r.key.begin(), r.key.end());
+  put_u32(&out, static_cast<uint32_t>(r.block_pages.size()));
+  static_assert(std::endian::native == std::endian::little);
+  if (!r.block_pages.empty()) {
+    const auto* data = reinterpret_cast<const uint8_t*>(r.block_pages.data());
+    out.insert(out.end(), data, data + r.block_pages.size() * sizeof(int64_t));
+  }
+  put_i64(&out, r.partial_page);
+  put_u32(&out, static_cast<uint32_t>(r.retention.boundary));
+  put_u32(&out, static_cast<uint32_t>(r.retention.turns.size()));
+  for (const auto& [thread, turn] : r.retention.turns) {
+    put_u64(&out, thread);
+    put_u64(&out, turn);
+  }
+}
 struct Reader {
   const std::vector<uint8_t>& b;
   size_t at = 0;
@@ -504,10 +558,22 @@ std::vector<uint8_t> DiskCache::serialize() const {
   h.page_bytes = cfg_.page_bytes;
   h.blob_pages = static_cast<uint64_t>(cfg_.blob_pages);
   h.block_tokens = static_cast<uint64_t>(cfg_.block_tokens);
-  std::vector<Record> records;
-  for (const int i : serialized_order()) {
-    const Entry& e = entries_[static_cast<size_t>(i)];
-    Record r;
+  const auto order = serialized_order();
+  std::vector<uint8_t> out;
+  append_header(out, h, order.size());
+  // Size the worker handoff once. Only the current row needs a temporary page map.
+  size_t bytes = out.size();
+  for (const int i : order) {
+    const Entry& e = entries_[i];
+    constexpr size_t fixed = 5 * sizeof(int64_t) + 5 * sizeof(uint32_t);
+    bytes += fixed + e.key.size() + e.blocks.size() * sizeof(int64_t) + e.retention.turns.size() * 2 * sizeof(uint64_t);
+  }
+  out.reserve(bytes);
+  Record r;
+  for (const int i : order) {
+    const Entry& e = entries_[i];
+    r.block_pages.clear();
+    r.block_pages.reserve(e.blocks.size());
     r.position = e.position;
     r.next_token = e.next_token;
     r.mtp_position = e.mtp_position;
@@ -517,15 +583,21 @@ std::vector<uint8_t> DiskCache::serialize() const {
     r.retention = e.retention;
     for (const int b : e.blocks) r.block_pages.push_back(blocks_[static_cast<size_t>(b)].page);
     r.partial_page = e.partial >= 0 ? blocks_[static_cast<size_t>(e.partial)].page : -1;
-    records.push_back(std::move(r));
+    append_record(out, r);
   }
-  return write(h, records);
+  return out;
 }
 
 std::vector<uint64_t> DiskCache::content_digests() const {
   std::vector<uint64_t> out;
   for (const int i : serialized_order()) out.push_back(entries_[static_cast<size_t>(i)].content);
   return out;
+}
+
+PrefixTokenCheckpoint DiskCache::token_checkpoint() const {
+  std::vector<PrefixTokens> ordered;
+  for (int i : serialized_order()) ordered.push_back(entries_[i].ids);
+  return tokens_.checkpoint(ordered);
 }
 
 std::vector<int64_t> DiskCache::entry_pages(int entry) const {
@@ -551,31 +623,38 @@ std::vector<int64_t> DiskCache::record_pages(const Record& r, int64_t blob_pages
 
 std::vector<uint8_t> DiskCache::write(const Header& h, const std::vector<Record>& records) {
   std::vector<uint8_t> out;
-  out.insert(out.end(), kIndexMagic, kIndexMagic + 8);
-  put_u64(&out, h.pages);
-  put_u64(&out, h.page_bytes);
-  put_u64(&out, h.blob_pages);
-  put_u64(&out, h.block_tokens);
-  put_u32(&out, static_cast<uint32_t>(records.size()));
-  for (const Record& r : records) {
-    put_i64(&out, r.position);
-    put_i64(&out, r.next_token);
-    put_i64(&out, r.mtp_position);
-    put_i64(&out, r.blob_page);
-    put_u32(&out, r.ids_pages);
-    put_u32(&out, static_cast<uint32_t>(r.key.size()));
-    out.insert(out.end(), r.key.begin(), r.key.end());
-    put_u32(&out, static_cast<uint32_t>(r.block_pages.size()));
-    for (const int64_t p : r.block_pages) put_i64(&out, p);
-    put_i64(&out, r.partial_page);
-    put_u32(&out, static_cast<uint32_t>(r.retention.boundary));
-    put_u32(&out, static_cast<uint32_t>(r.retention.turns.size()));
-    for (const auto& [thread, turn] : r.retention.turns) {
-      put_u64(&out, thread);
-      put_u64(&out, turn);
-    }
-  }
+  append_header(out, h, records.size());
+  for (const auto& record : records) append_record(out, record);
   return out;
+}
+
+std::string DiskCache::entry_fingerprint(const Header& header, const Record& record, const PrefixTokens& ids) {
+  std::vector<uint8_t> metadata;
+  append_header(metadata, header, 1);
+  append_record(metadata, record);
+  adapters::Sha256 hash;
+  hash.update(metadata.data(), metadata.size());
+  hash.update(ids.content_digest());
+  return hash.finish();
+}
+
+void DiskCache::select_records(std::vector<uint8_t>& index, std::vector<uint64_t>& digests,
+                               const std::vector<size_t>& ordered) {
+  Header header;
+  std::vector<Record> records;
+  if (!parse(index, &header, &records) || records.size() != digests.size())
+    throw std::logic_error("NVMe cache: invalid local candidate for reconciliation");
+  std::vector<Record> retained;
+  std::vector<uint64_t> local_digests;
+  std::vector<bool> used(records.size());
+  for (const size_t i : ordered) {
+    if (i >= records.size() || used[i]) throw std::logic_error("NVMe cache: invalid entry selection");
+    used[i] = true;
+    retained.push_back(std::move(records[i]));
+    local_digests.push_back(digests[i]);
+  }
+  index = write(header, retained);
+  digests = std::move(local_digests);
 }
 
 bool DiskCache::parse(const std::vector<uint8_t>& bytes, Header* header, std::vector<Record>* records) {
@@ -600,7 +679,10 @@ bool DiskCache::parse(const std::vector<uint8_t>& bytes, Header* header, std::ve
     // A block count past the bytes left is a corrupted record, not a
     // reservation to make.
     if (r.bad || static_cast<size_t>(n_blocks) > (bytes.size() - r.at) / 8) return false;
-    for (uint32_t i = 0; i < n_blocks && !r.bad; ++i) rec.block_pages.push_back(r.i64());
+    rec.block_pages.resize(n_blocks);
+    const size_t map_bytes = static_cast<size_t>(n_blocks) * sizeof(int64_t);
+    if (map_bytes) std::memcpy(rec.block_pages.data(), bytes.data() + r.at, map_bytes);
+    r.at += map_bytes;
     rec.partial_page = r.i64();
     if (bytes[7] == '2') {
       const uint32_t kind = r.u32(), owners = r.u32();
@@ -621,6 +703,19 @@ bool DiskCache::parse(const std::vector<uint8_t>& bytes, Header* header, std::ve
 DiskCache::Adopted DiskCache::restore(
     const std::vector<uint8_t>& bytes,
     const std::function<bool(int64_t page, int64_t count, void* dst)>& read_pages,
+    const std::vector<uint64_t>* digests) {
+  std::vector<int64_t> raw;
+  return restore_tokens(bytes, [&](size_t, const Record& rec) {
+    if (!rec.ids_pages) return PrefixTokens{};  // dictionary rows use restore_tokens
+    raw.resize((static_cast<size_t>(rec.ids_pages) * cfg_.page_bytes + sizeof(int64_t) - 1) / sizeof(int64_t));
+    if (!read_pages(rec.blob_page + cfg_.blob_pages, rec.ids_pages, raw.data())) return PrefixTokens{};
+    return tokens_.intern({raw.data(), static_cast<size_t>(rec.position)});
+  }, digests);
+}
+
+DiskCache::Adopted DiskCache::restore_tokens(
+    const std::vector<uint8_t>& bytes,
+    const std::function<PrefixTokens(size_t, const Record&)>& take,
     const std::vector<uint64_t>* digests) {
   Adopted out;
   if (!enabled()) {
@@ -646,7 +741,7 @@ DiskCache::Adopted DiskCache::restore(
                 std::to_string(h.block_tokens) + "-token blocks)";
     return out;
   }
-  std::vector<uint8_t> raw;  // Reuse the page-padded read buffer across adopted entries.
+  std::vector<size_t> claimed_by(used_.size());  // 1-based record ordinal; includes rejected records
   std::map<int64_t, int> by_page;  // block records already rebuilt, by their page
   const auto in_range = [&](int64_t p) { return p >= 0 && p < cfg_.pages; };
   for (size_t n = 0; n < records.size(); ++n) {
@@ -662,16 +757,16 @@ DiskCache::Adopted DiskCache::restore(
     const bool partial = cfg_.block_tokens > 0 && position % cfg_.block_tokens != 0;
     const int64_t run = cfg_.blob_pages + static_cast<int64_t>(ids_pages);
     bool ok = position > 0 && static_cast<int64_t>(block_pages.size()) == n_full && partial == (partial_page >= 0) &&
-              static_cast<int>(ids_pages) == ids_pages_for(position) && in_range(blob_page) &&
+              ((cfg_.packed_ids && cfg_.block_tokens > 0 && ids_pages == 0) || static_cast<int64_t>(ids_pages) == ids_pages_for(position)) &&
+              in_range(blob_page) &&
               blob_page + run <= cfg_.pages;
     // The pages this entry claims, against the index so far AND against
     // itself: a corrupted entry may name one page twice (a block page
     // inside its own run, its partial on one of its blocks - the fuzz's
     // find of 2026-10-27).
-    std::vector<int64_t> claimed;
     const auto claim = [&](int64_t q) {
-      if (std::find(claimed.begin(), claimed.end(), q) != claimed.end()) return false;
-      claimed.push_back(q);
+      if (claimed_by[q] == n + 1) return false;
+      claimed_by[q] = n + 1;
       return true;
     };
     for (int64_t q = blob_page; ok && q < blob_page + run; ++q) ok = !used_[static_cast<size_t>(q)] && claim(q);
@@ -683,14 +778,10 @@ DiskCache::Adopted DiskCache::restore(
     }
     if (ok && partial_page >= 0)
       ok = in_range(partial_page) && !used_[static_cast<size_t>(partial_page)] && claim(partial_page);
-    std::vector<int64_t> ids;
+    PrefixTokens ids;
     if (ok) {
-      raw.resize(static_cast<size_t>(ids_pages) * cfg_.page_bytes);
-      ok = read_pages(blob_page + cfg_.blob_pages, static_cast<int64_t>(ids_pages), raw.data());
-      if (ok) {
-        ids.resize(static_cast<size_t>(position));
-        std::memcpy(ids.data(), raw.data(), static_cast<size_t>(position) * sizeof(int64_t));
-      }
+      ids = take(n, rec);
+      ok = ids.size() == static_cast<size_t>(position);
     }
     if (!ok) {
       ++out.dropped;
@@ -701,7 +792,7 @@ DiskCache::Adopted DiskCache::restore(
     e.position = position;
     e.next_token = next_token;
     e.mtp_position = mtp_position;
-    e.hash = PrefixCache::with_images(PrefixCache::hash_prefix(e.ids.data(), position), position, {});
+    e.hash = PrefixCache::with_images(e.ids.hash(), position, {});
     e.blob_page = blob_page;
     e.ids_pages = static_cast<int>(ids_pages);
     e.state = State::kResident;

@@ -1,7 +1,6 @@
 #include "sched/prefix_cache.hpp"
 
 #include <algorithm>
-#include <cstring>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -25,13 +24,7 @@ size_t image_count(const PrefixCache::Images& images, int64_t position) {
 // image the two do not have in common.
 size_t common_prefix(const PrefixCache::Entry& e, const std::vector<int64_t>& prompt,
                      const PrefixCache::Images& images) {
-  const size_t n = std::min(e.ids.size(), prompt.size());
-  // Whole runs first: an arena of entries under one long system prompt
-  // shares tens of thousands of ids with every prompt, entry after entry.
-  constexpr size_t kRun = 256;
-  size_t k = 0;
-  while (k + kRun <= n && std::memcmp(e.ids.data() + k, prompt.data() + k, kRun * sizeof(int64_t)) == 0) k += kRun;
-  while (k < n && e.ids[k] == prompt[k]) ++k;
+  size_t k = e.ids.common_prefix(prompt);
   size_t j = 0;
   while (j < e.images.size() && j < images.size() && same_image_key(e.images[j], images[j])) ++j;
   if (j < e.images.size()) k = std::min(k, static_cast<size_t>(e.images[j].input->offset));
@@ -79,7 +72,7 @@ uint64_t PrefixCache::with_images(uint64_t token_hash, int64_t position, const I
   return h;
 }
 
-PrefixCache::PrefixCache(const Config& cfg) : cfg_(cfg) {
+PrefixCache::PrefixCache(const Config& cfg, PrefixTokenStore tokens) : tokens_(std::move(tokens)), cfg_(cfg) {
   if (cfg_.slots < 0) throw std::invalid_argument("PrefixCache: negative slots");
   if (cfg_.align < 1) throw std::invalid_argument("PrefixCache: align must be >= 1");
   if (cfg_.chunk_tokens < 1)
@@ -134,13 +127,20 @@ uint64_t PrefixCache::hash_prefix(const int64_t* ids, int64_t n, uint64_t seed) 
 
 int PrefixCache::find_exact(const int64_t* ids, int64_t n, uint64_t hash, const Images& images,
                             int64_t next_token) const {
+  if (n <= 0) return -1;
+  return find_exact_ids(std::span(ids, static_cast<size_t>(n)), n, hash, images, next_token);
+}
+
+template<class Ids>
+int PrefixCache::find_exact_ids(const Ids& ids, int64_t n, uint64_t hash, const Images& images,
+                                int64_t next_token) const {
   const auto range = by_hash_.equal_range(hash);
   int best = -1;
   for (auto it = range.first; it != range.second; ++it) {
     const Entry& e = entries_[static_cast<size_t>(it->second)];
     if (!e.live || e.position != n) continue;
     if (e.next_token >= 0 && e.next_token != next_token) continue;
-    if (!std::equal(e.ids.begin(), e.ids.end(), ids)) continue;
+    if (!e.ids.matches(ids)) continue;
     const size_t count = image_count(images, n);
     if (e.images.size() != count ||
         !std::equal(e.images.begin(), e.images.end(), images.begin(), same_image_key)) continue;
@@ -246,8 +246,7 @@ int PrefixCache::evict_lru(int* disk, const PrefixRetention* incoming, int64_t p
   e.live = false;
   e.slot = -1;
   e.key.clear();
-  e.ids.clear();
-  e.ids.shrink_to_fit();
+  e.ids = {};
   Images().swap(e.images);
   ++stats_.evictions;
   Ghost g;
@@ -275,10 +274,18 @@ int PrefixCache::insert(const int64_t* ids, int64_t position, int slot, uint64_t
                         const Images& images, int64_t next_token, const std::string& key,
                         const PrefixRetention& retention) {
   if (position <= 0) throw std::invalid_argument("PrefixCache: empty entry");
+  return insert(tokens_.intern({ids, static_cast<size_t>(position)}), slot, now, images, next_token, key, retention);
+}
+
+int PrefixCache::insert(const PrefixTokens& ids, int slot, uint64_t now,
+                        const Images& images, int64_t next_token, const std::string& key,
+                        const PrefixRetention& retention) {
+  const int64_t position = static_cast<int64_t>(ids.size());
+  if (position <= 0) throw std::invalid_argument("PrefixCache: empty entry");
   if (slot < 0 || slot >= cfg_.slots)
     throw std::out_of_range("PrefixCache: slot out of range");
-  const uint64_t h = with_images(hash_prefix(ids, position), position, images);
-  if (const int other = find_exact(ids, position, h, images, next_token); other >= 0) {
+  const uint64_t h = with_images(ids.hash(), position, images);
+  if (const int other = find_exact_ids(ids, position, h, images, next_token); other >= 0) {
     promote(other, retention);
     ++stats_.duplicates;
     return -1;
@@ -301,7 +308,7 @@ int PrefixCache::insert(const int64_t* ids, int64_t position, int slot, uint64_t
     }
   }
   Entry e;
-  e.ids.assign(ids, ids + position);
+  e.ids = ids;
   e.images.assign(images.begin(), images.begin() + image_count(images, position));
   e.position = position;
   e.next_token = next_token;

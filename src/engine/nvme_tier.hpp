@@ -37,20 +37,12 @@
 // has a scatter in flight; rank 0 journals every rank's verdict as one
 // commit, so a failure on any rank is the same cold miss everywhere.
 //
-// The slab outlives the process (nvme_cache.persist): the token ids go to
-// the slab beside the blob, the page CRCs to rank<N>.crc and the
-// scheduler's index to `index`, all under a directory named by the
-// deployment's binding (checkpoint, settings, slab geometry). A start
-// that finds the three files for its binding offers the index as a
-// candidate; the world adopts it only when every rank's candidate is the
-// same bytes (the warm handshake), else the slab is recreated. The index
-// file also carries, per entry, this rank's digest of the entry's page
-// CRCs when its spill committed: at open every entry is checked against
-// the CRC table as it stands and its ids run is read, and an entry whose
-// pages were reused by a later run that crashed before its index landed,
-// or whose ids are unreadable, is pruned from the candidate — a pruned
-// candidate differs from the other ranks' and the world starts fresh,
-// never with an entry whose checksums pass over someone else's bytes.
+// Persistent entries bind their page mapping to the rank-local CRC table.
+// A crash can leave an old index naming pages reused by a newer spill.
+// At startup each rank removes stale records and the world retains the
+// common fingerprints. V3 holds the exact IDs in an indexed dictionary.
+// V2 requires one checksummed slab read of each legacy ID run to migrate.
+// The actual KV pages are read and checksum-verified on restore.
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -66,7 +58,6 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -89,6 +80,7 @@
 #include "kernels/segment_copy.hpp"
 #include "sched/scheduler.hpp"
 #include "sched/nvme_index.hpp"
+#include "adapters/sha256.hpp"
 
 namespace dgpp {
 
@@ -105,8 +97,8 @@ class NvmeTier {
   static constexpr int kBuffers = 2;
   static size_t staging_bytes(size_t chunk_bytes) { return nvme_tier_staging_bytes(chunk_bytes); }
 
-  NvmeTier(Model* model, PrefixArena<Model>* arena, const Config& cfg)
-      : model_(model), arena_(arena), cfg_(cfg) {
+  NvmeTier(Model* model, PrefixArena<Model>* arena, const Config& cfg, sched::PrefixTokenStore tokens = {})
+      : model_(model), arena_(arena), cfg_(cfg), tokens_(std::move(tokens)) {
     if (model_ == nullptr || arena_ == nullptr) throw std::invalid_argument("NvmeTier: null model or arena");
     if (arena_->slots() <= 0) throw std::invalid_argument("NvmeTier: the prefix arena has no slots");
     if (cfg_.chunk_bytes < kAlign || cfg_.chunk_bytes % kAlign != 0)
@@ -138,13 +130,6 @@ class NvmeTier {
                                   " bytes holds fewer than one blob (" + std::to_string(blob_pages_) +
                                   " pages of " + std::to_string(page_bytes_) + " bytes) and one block");
     per_chunk_ = static_cast<int64_t>(cfg_.chunk_bytes / page_bytes_);
-    // The adoption's read buffer, before open_slab() reads the candidate's
-    // ids runs with it (direct I/O needs the alignment).
-    void* aligned_page = nullptr;
-    if (::posix_memalign(&aligned_page, kAlign, page_bytes_) != 0 || aligned_page == nullptr)
-      throw std::runtime_error("NvmeTier: cannot allocate an aligned page");
-    // open_slab() can refuse a duplicate before this object's destructor runs.
-    aligned_page_.reset(aligned_page);
     owner_.acquire(cfg_.slab_path);
     DGPP_LOG_INFO("rank {}: NVMe cache local PID file {}", cfg_.rank, owner_.pid_file());
     try {
@@ -222,55 +207,62 @@ class NvmeTier {
   const std::vector<uint8_t>& candidate_index() const { return candidate_; }
   std::string candidate_digest() const {
     if (candidate_.empty()) return "0";
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (const uint8_t b : candidate_) {
-      h ^= b;
-      h *= 0x100000001b3ull;
+    adapters::Sha256 hash;
+    for (const auto& key : candidate_keys_) hash.update(key);
+    return candidate_domain_ + ":" + hash.finish();
+  }
+  const std::vector<std::string>& candidate_keys() const { return candidate_keys_; }
+  void select_candidate(const std::vector<size_t>& ordered) {
+    const size_t before = candidate_keys_.size();
+    sched::DiskCache::select_records(candidate_, adopted_digests_, ordered);
+    std::vector<std::string> selected;
+    selected.reserve(ordered.size());
+    std::vector<sched::PrefixTokens> selected_ids;
+    selected_ids.reserve(ordered.size());
+    for (const size_t i : ordered) {
+      selected.push_back(std::move(candidate_keys_[i]));
+      selected_ids.push_back(std::move(adopted_ids_[i]));
     }
-    char buf[17];
-    std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(h));
-    return buf;
+    adopted_ids_ = std::move(selected_ids);
+    candidate_keys_ = std::move(selected);
+    // Before the scheduler or any disk job starts. The existing atomic index
+    // writer preserves the old file if interrupted; the next boot can reconcile again.
+    write_candidate();
+    DGPP_LOG_INFO("rank {}: NVMe cache: retained {} common prefix entries, dropped {} local entries",
+                  cfg_.rank, ordered.size(), before - ordered.size());
   }
   // The world's verdict: keep the candidate for the scheduler to adopt, or
   // start fresh (the slab recreated, the files gone). Before any op.
   void adopt(bool keep) {
-    if (keep || candidate_.empty()) return;
-    candidate_.clear();
-    adopted_digests_.clear();
-    adopted_ids_.clear();
+    if (candidate_.empty()) return;
+    if (keep) {
+      if (candidate_pruned_ || !packed_candidate_) write_candidate();
+      return;
+    }
+    clear_candidate();
     recreate_slab();
     DGPP_LOG_INFO("rank {}: NVMe cache: the world did not agree on the previous index; the slab starts fresh",
                   cfg_.rank);
   }
-  // `count` pages from `page` into `dst` (count x page bytes), each checked
-  // against its CRC: the adoption's reads of the token ids, on the engine
-  // thread with the worker idle. False on any failure.
-  bool read_pages(int64_t page, int64_t count, void* dst) {
-    if (page < 0 || count <= 0 || page + count > pages_) return false;
-    // The ids the open already read and checked (an adopted entry's run).
-    if (const auto it = adopted_ids_.find(page); it != adopted_ids_.end()) {
-      const size_t bytes = static_cast<size_t>(count) * page_bytes_;
-      std::memset(dst, 0, bytes);
-      std::memcpy(dst, it->second.data(), std::min(bytes, it->second.size()));
-      return true;
-    }
-    for (int64_t i = 0; i < count; ++i) {
-      std::string why;
-      if (!read_page(page + i, aligned_page_.get(), &why)) {
-        DGPP_LOG_WARN("rank {}: NVMe cache: an adopted entry's ids run is unreadable ({}); the entry is dropped",
-                      cfg_.rank, why);
-        return false;
-      }
-      std::memcpy(static_cast<uint8_t*>(dst) + static_cast<size_t>(i) * page_bytes_, aligned_page_.get(), page_bytes_);
-    }
-    return true;
+  std::optional<sched::DiskCache::Adopted> restore_index(sched::DiskCache& disk) {
+    if (candidate_.empty()) return std::nullopt;
+    // Consume the validated IDs in the reconciled record order. Destroy
+    // unselected entries and every startup buffer before the scheduler trims.
+    auto adopted = disk.restore_tokens(candidate_, [this](size_t index, const sched::DiskCache::Record&) {
+      return std::move(adopted_ids_.at(index));
+    }, &adopted_digests_);
+    clear_candidate();
+    return adopted;
   }
+
   // The committed index with its entries' content digests, for the worker
   // to write beside the slab (the newest bytes win; a write in progress is
   // followed by another).
-  void persist_index(std::vector<uint8_t> bytes, std::vector<uint64_t> digests) {
+  void persist_index(std::vector<uint8_t> bytes, std::vector<uint64_t> digests,
+                     std::optional<sched::PrefixTokenCheckpoint> ids = std::nullopt) {
     if (!cfg_.persist) return;
     std::lock_guard<std::mutex> lock(mutex_);
+    pending_tokens_ = std::move(ids);
     pending_index_ = std::move(bytes);
     pending_digests_ = std::move(digests);
     has_pending_index_ = true;
@@ -307,6 +299,7 @@ class NvmeTier {
     i.min_tokens = cfg_.min_tokens;
     i.max_ops = cfg_.max_ops;
     i.persist = cfg_.persist;
+    i.packed_ids = cfg_.persist;
     i.op_timeout_s = cfg_.op_timeout_s;
     return i;
   }
@@ -341,9 +334,7 @@ class NvmeTier {
       throw std::invalid_argument("NvmeTier: the spill's pages do not cover the entry's blocks");
     if ((spill.partial_page >= 0) != (meta.partial_block >= 0))
       throw std::invalid_argument("NvmeTier: the spill's partial page does not match the entry");
-    // The token ids' run (the scheduler's index names it; a spill without
-    // ids — a test driving the tier alone — has no run and leaves the slab
-    // nothing to describe the entry by).
+    // Only the legacy spill layout transfers token IDs through the slab.
     const int64_t ids_bytes = static_cast<int64_t>(spill.ids.size()) * static_cast<int64_t>(sizeof(int64_t));
     const int64_t ids_pages = (ids_bytes + static_cast<int64_t>(page_bytes_) - 1) / static_cast<int64_t>(page_bytes_);
     if (ids_pages != spill.ids_pages || (ids_pages > 0 && (spill.ids_page < 0 || spill.ids_page + ids_pages > pages_)))
@@ -421,9 +412,6 @@ class NvmeTier {
   // the running job are enqueued on the model stream; a finished job
   // reports.
   void pump() {
-    // The scheduler adopted the index before the first tick; the ids kept
-    // for it are not needed again.
-    if (!adopted_ids_.empty()) adopted_ids_.clear();
     if (!active_ && !jobs_.empty()) start_job();
     if (!active_) return;
     Job& job = *active_;
@@ -559,7 +547,7 @@ class NvmeTier {
     int slot = -1;
     int64_t blob_page = -1;
     std::vector<std::pair<int32_t, int64_t>> blocks;  // (physical block, page)
-    std::vector<int64_t> ids;  // spill: the entry's token ids, written behind the blob
+    sched::PrefixTokens ids;  // spill: the entry's token ids, written behind the blob
     int64_t ids_page = -1;
     int64_t ids_pages = 0;
     int64_t block_slices = 0;  // ceil(blocks / per_chunk)
@@ -684,7 +672,11 @@ class NvmeTier {
       if (slab_size == static_cast<uintmax_t>(pages_) * page_bytes_ &&
           crc_size == static_cast<uintmax_t>(pages_) * sizeof(uint32_t) && fs::is_regular_file(index_path_, ec)) {
         const std::vector<uint8_t> file = read_file(index_path_);
-        adopt = sched::parse_nvme_index(file, cfg_.binding, &candidate_, &adopted_digests_);
+        std::vector<uint8_t> packed;
+        adopt = sched::parse_nvme_index(file, cfg_.binding, &candidate_, &adopted_digests_, &packed);
+        packed_candidate_ = adopt && !packed.empty();
+        if (packed_candidate_) adopt = tokens_.read_checkpoint(packed, adopted_digests_.size(), adopted_ids_);
+        if (!adopt) clear_candidate();
       }
     }
     if (!adopt && cfg_.require_existing)
@@ -708,8 +700,7 @@ class NvmeTier {
       if (!ok) {
         DGPP_LOG_WARN("rank {}: NVMe cache: the CRC table beside {} is unreadable; {}",
                       cfg_.rank, cfg_.slab_path, cfg_.require_existing ? "explicit reuse refused" : "the slab starts fresh");
-        candidate_.clear();
-        adopted_digests_.clear();
+        clear_candidate();
         recreate_slab();
       } else {
         (void)validate_candidate();  // a candidate that does not describe the slab recreates it
@@ -724,9 +715,25 @@ class NvmeTier {
     }
   }
 
+  void write_candidate() {
+    auto ids = tokens_.checkpoint(adopted_ids_);
+    if (write_index_file(candidate_, adopted_digests_, &ids)) {
+      candidate_pruned_ = false;
+      packed_candidate_ = true;
+    }
+  }
+
+  void clear_candidate() {
+    packed_candidate_ = false;
+    std::vector<uint8_t>().swap(candidate_);
+    std::vector<uint64_t>().swap(adopted_digests_);
+    std::vector<std::string>().swap(candidate_keys_);
+    std::vector<sched::PrefixTokens>().swap(adopted_ids_);
+  }
+
   // The candidate against the slab as it stands: an entry stays only when
   // its pages' CRCs still fold to the digest its commit recorded and its
-  // ids run reads back (checked, and kept for the scheduler's adoption);
+  // token row is available (from the dictionary or a checked legacy run);
   // the rest are pruned. False when nothing parses: the slab starts fresh.
   bool validate_candidate() {
     sched::DiskCache::Header header;
@@ -737,11 +744,21 @@ class NvmeTier {
         header.block_tokens != static_cast<uint64_t>(model_->kv_block_tokens())) {
       DGPP_LOG_WARN("rank {}: NVMe cache: the index beside {} does not describe this slab; {}",
                     cfg_.rank, cfg_.slab_path, cfg_.require_existing ? "explicit reuse refused" : "the slab starts fresh");
-      candidate_.clear();
-      adopted_digests_.clear();
+      clear_candidate();
       recreate_slab();
       return false;
     }
+    void* page = nullptr;
+    if (!packed_candidate_ && ::posix_memalign(&page, kAlign, cfg_.chunk_bytes) != 0) throw std::bad_alloc();
+    std::unique_ptr<void, decltype(&std::free)> aligned_page(page, &std::free);
+    auto checked_rows = std::move(adopted_ids_);
+    adopted_ids_.clear();
+    std::vector<int64_t> ids;  // one reusable contiguous prefix for CRC-checked slab reads
+    const auto geometry = sched::DiskCache::write(header, {});
+    adapters::Sha256 domain;
+    domain.update(cfg_.binding);
+    domain.update(geometry.data(), geometry.size());
+    candidate_domain_ = domain.finish();
     std::vector<sched::DiskCache::Record> kept;
     std::vector<uint64_t> kept_digests;
     int stale = 0, unreadable = 0, invalid = 0;
@@ -749,7 +766,10 @@ class NvmeTier {
       const sched::DiskCache::Record& rec = records[i];
       // The record's counts against the slab before any list is built from
       // them: a corrupted ids_pages must prune the entry, not allocate.
-      bool ok = rec.position > 0 && rec.blob_page >= 0 && rec.blob_page < pages_ &&
+      bool ok = rec.position > 0 &&
+                ((packed_candidate_ && header.block_tokens > 0 && rec.ids_pages == 0) ||
+                 1 + (static_cast<uint64_t>(rec.position) - 1) / (page_bytes_ / sizeof(int64_t)) == rec.ids_pages) &&
+                rec.blob_page >= 0 && rec.blob_page < pages_ &&
                 static_cast<int64_t>(rec.ids_pages) <= pages_ &&
                 rec.blob_page + blob_pages_ + static_cast<int64_t>(rec.ids_pages) <= pages_ &&
                 static_cast<int64_t>(rec.block_pages.size()) <= pages_ && rec.partial_page < pages_;
@@ -761,26 +781,36 @@ class NvmeTier {
         ok = false;
         ++stale;
       }
-      std::vector<uint8_t> ids;
-      if (ok) {
-        const size_t want = static_cast<size_t>(rec.position) * sizeof(int64_t);
-        for (uint32_t q = 0; q < rec.ids_pages && ok && ids.size() < want; ++q) {
+      ids.clear();
+      if (ok && packed_candidate_) {
+        ok = checked_rows[i].size() == static_cast<size_t>(rec.position);
+        if (!ok) ++unreadable;
+      } else if (ok) {
+        const size_t want = static_cast<size_t>(rec.position);
+        for (int64_t q = 0; q < rec.ids_pages && ok;) {
+          const int64_t count = std::min<int64_t>(per_chunk_, rec.ids_pages - q);
           std::string why;
-          ok = read_page(rec.blob_page + blob_pages_ + q, aligned_page_.get(), &why);
+          ok = transfer_pages(true, rec.blob_page + blob_pages_ + q, count,
+                              static_cast<uint8_t*>(aligned_page.get()), &why);
           if (ok) {
-            const auto* bytes = static_cast<const uint8_t*>(aligned_page_.get());
-            ids.insert(ids.end(), bytes, bytes + std::min(page_bytes_, want - ids.size()));
+            const auto* first = static_cast<const int64_t*>(aligned_page.get());
+            const size_t n = std::min(count * page_bytes_ / sizeof(int64_t), want - ids.size());
+            ids.insert(ids.end(), first, first + n);
           }
+          q += count;
         }
         if (ok && ids.size() < want) ok = false;
         if (!ok) ++unreadable;
       }
       if (!ok) continue;
-      adopted_ids_[rec.blob_page + blob_pages_] = std::move(ids);
-      kept.push_back(rec);
+      auto tokens = packed_candidate_ ? std::move(checked_rows[i]) : tokens_.intern(ids);
+      candidate_keys_.push_back(sched::DiskCache::entry_fingerprint(header, rec, tokens));
+      adopted_ids_.push_back(std::move(tokens));
+      kept.push_back(std::move(records[i]));
       kept_digests.push_back(adopted_digests_[i]);
     }
-    if (kept.size() != records.size()) candidate_ = sched::DiskCache::write(header, kept);
+    candidate_pruned_ = kept.size() != records.size();
+    if (candidate_pruned_) candidate_ = sched::DiskCache::write(header, kept);
     adopted_digests_ = std::move(kept_digests);
     DGPP_LOG_INFO("rank {}: NVMe cache: a previous run's index for this binding is the candidate — {} entries kept, "
                   "{} pruned (their pages hold other bytes now), {} unreadable, {} outside the slab",
@@ -968,11 +998,10 @@ class NvmeTier {
     const Slice sl = slice_of(job, s);
     if (sl.kind == Slice::kIds) {
       // Host bytes: into the pinned buffer and to the worker, no event.
-      const uint8_t* src = reinterpret_cast<const uint8_t*>(job.ids.data());
       const size_t total = job.ids.size() * sizeof(int64_t);
       const size_t offset = static_cast<size_t>(sl.first) * page_bytes_;
       const size_t bytes = std::min(static_cast<size_t>(sl.count) * page_bytes_, total - offset);
-      std::memcpy(buf.pinned, src + offset, bytes);
+      job.ids.copy_to(offset / sizeof(int64_t), {static_cast<int64_t*>(buf.pinned), bytes / sizeof(int64_t)});
       std::lock_guard<std::mutex> lock(mutex_);
       buf.slice = s;
       buf.job_seq = job.seq;
@@ -1052,6 +1081,7 @@ class NvmeTier {
       std::vector<uint8_t> index;
       std::vector<uint64_t> digests;
       bool write_index = false;
+      std::optional<sched::PrefixTokenCheckpoint> token_image;
       {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [&] {
@@ -1062,7 +1092,8 @@ class NvmeTier {
         });
         for (Buffer& b : buffers_)
           if (b.state == Buffer::kWorker && buf == nullptr) buf = &b;
-        if (has_pending_index_ && (buf == nullptr || stop_)) {
+        if (has_pending_index_ && buf == nullptr) {
+          token_image.swap(pending_tokens_);
           index.swap(pending_index_);
           digests.swap(pending_digests_);
           has_pending_index_ = false;
@@ -1070,7 +1101,7 @@ class NvmeTier {
         }
         if (stop_ && buf == nullptr) {
           lock.unlock();
-          if (write_index) write_index_file(index, digests);  // the last committed index lands before exit
+          if (write_index) write_index_file(index, digests, token_image ? &*token_image : nullptr);  // the last committed index lands before exit
           return;
         }
         if (buf != nullptr) {
@@ -1092,7 +1123,7 @@ class NvmeTier {
         }
       }
       if (write_index) {
-        write_index_file(index, digests);
+        write_index_file(index, digests, token_image ? &*token_image : nullptr);
         continue;
       }
       std::string why;
@@ -1152,14 +1183,21 @@ class NvmeTier {
   // The index file: magic, the binding, the scheduler's bytes — written
   // whole to a sibling and renamed over the old one, so a reader sees one
   // or the other, never a torn file.
-  void write_index_file(const std::vector<uint8_t>& bytes, const std::vector<uint64_t>& digests) {
+  bool write_index_file(const std::vector<uint8_t>& bytes, const std::vector<uint64_t>& digests,
+                        const sched::PrefixTokenCheckpoint* ids) {
+    std::vector<uint8_t> out;
+    try {
+      out = sched::write_nvme_index(cfg_.binding, bytes, digests, ids);
+    } catch (const std::exception& e) {
+      DGPP_LOG_WARN("rank {}: NVMe cache: cannot encode {}: {}", cfg_.rank, index_path_, e.what());
+      return false;
+    }
     const std::string tmp = index_path_ + ".tmp";
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) {
       DGPP_LOG_WARN("rank {}: NVMe cache: cannot write {}: {}", cfg_.rank, tmp, std::strerror(errno));
-      return;
+      return false;
     }
-    const std::vector<uint8_t> out = sched::write_nvme_index(cfg_.binding, bytes, digests);
     size_t done = 0;
     bool ok = true;
     while (ok && done < out.size()) {
@@ -1174,6 +1212,7 @@ class NvmeTier {
     if (!ok)
       DGPP_LOG_WARN("rank {}: NVMe cache: the index did not reach {}: {}", cfg_.rank, index_path_,
                     std::strerror(errno));
+    return ok;
   }
 
   // The test hook: a delay or a failure injected before the call.
@@ -1187,10 +1226,6 @@ class NvmeTier {
     if (r > 0) std::this_thread::sleep_for(std::chrono::milliseconds(r));
     return true;
   }
-  bool read_page(int64_t page, void* buf, std::string* why) {
-    return transfer_pages(true, page, 1, static_cast<uint8_t*>(buf), why);
-  }
-
   bool transfer_pages(bool read, int64_t first, size_t count, uint8_t* data, std::string* why) {
     for (size_t i = 0; i < count; ++i)
       if (!hook(!read, first + static_cast<int64_t>(i), why)) return false;
@@ -1226,6 +1261,7 @@ class NvmeTier {
   Model* model_ = nullptr;
   PrefixArena<Model>* arena_ = nullptr;
   Config cfg_;
+  sched::PrefixTokenStore tokens_;
   std::vector<CachePlane> planes_;
   std::vector<size_t> plane_off_;
   size_t block_bytes_ = 0;
@@ -1239,10 +1275,13 @@ class NvmeTier {
   int crc_fd_ = -1;            // the CRC table beside the slab (persist)
   std::string crc_path_, index_path_;
   std::vector<uint8_t> candidate_;  // a previous run's index for this binding, until adopted or refused
+  bool packed_candidate_ = false;
+  bool candidate_pruned_ = false;  // persist local validation drops after world agreement
+  std::string candidate_domain_;
+  std::vector<std::string> candidate_keys_;
   std::vector<uint64_t> adopted_digests_;  // its entries' content digests, in its order
-  std::map<int64_t, std::vector<uint8_t>> adopted_ids_;  // its entries' ids by their run's first page, until the first tick
-  // The adoption's aligned read buffer, also released if construction fails.
-  std::unique_ptr<void, decltype(&std::free)> aligned_page_{nullptr, &std::free};
+  std::vector<sched::PrefixTokens> adopted_ids_;  // Same record order as the fingerprints and local digests.
+  std::optional<sched::PrefixTokenCheckpoint> pending_tokens_;
   std::vector<uint8_t> pending_index_;  // the worker's next index write
   std::vector<uint64_t> pending_digests_;
   bool has_pending_index_ = false;

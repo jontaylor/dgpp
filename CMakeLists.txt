@@ -63,6 +63,7 @@ target_include_directories(dgpp_common INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src
 find_package(CUDAToolkit 13 REQUIRED COMPONENTS cudart cublasLt)
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+find_package(zstd CONFIG REQUIRED)
 find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
 
 include(cmake/pcre2.cmake)
@@ -352,9 +353,11 @@ dgpp_set_common(dgpp_text)
 
 add_library(dgpp_sched STATIC
   src/sched/disk_cache.cpp
+  src/sched/nvme_index.cpp
   src/sched/prefix_cache.cpp
+  src/sched/prefix_tokens.cpp
   src/sched/scheduler.cpp)
-target_link_libraries(dgpp_sched PUBLIC dgpp_text dgpp_core)
+target_link_libraries(dgpp_sched PUBLIC dgpp_text dgpp_core OpenSSL::Crypto zstd::libzstd_shared)
 dgpp_set_common(dgpp_sched)
 
 add_library(dgpp_models_glm STATIC

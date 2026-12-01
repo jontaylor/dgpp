@@ -23,3 +23,6 @@ set(IBVERBS_INCLUDE_DIR /usr/include CACHE PATH "ARM64 verbs headers")
 set(IBVERBS_LIBRARY /usr/lib/aarch64-linux-gnu/libibverbs.so CACHE FILEPATH "ARM64 verbs library")
 set(OPENSSL_INCLUDE_DIR /usr/include CACHE PATH "ARM64 OpenSSL headers")
 set(OPENSSL_CRYPTO_LIBRARY /usr/lib/aarch64-linux-gnu/libcrypto.so CACHE FILEPATH "ARM64 OpenSSL crypto library")
+
+# Ubuntu multiarch installs the target zstd CMake package outside the cross root.
+set(zstd_DIR /usr/lib/aarch64-linux-gnu/cmake/zstd CACHE PATH "ARM64 zstd package")

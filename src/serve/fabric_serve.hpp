@@ -114,7 +114,7 @@ std::string encode_journal_warm(
     const dgpp::sched::AdmissionPolicy& policy = dgpp::sched::AdmissionPolicy{},
     int prefix_slots = 0,
     const std::string& config_digest = "",
-    bool disk_adopt = false);
+    bool disk_adopt = false, int64_t reconcile_entries = -1);
 
 // The settings record (2026-09-06, the productionizing pass): what rank 0
 // pushes to every peer over the journal BEFORE anything builds — the first
@@ -260,6 +260,7 @@ struct JournalRecord {
   int prefix_slots = 0;          // warm: rank 0's prefix cache slots
   std::string config_digest;     // warm: rank 0's effective-config digest ("cfg", 2026-09-06)
   bool disk_adopt = false;       // warm: the world adopts its previous NVMe cache index ("da")
+  int64_t reconcile_entries = -1;  // warm: rank 0 proposes this many entries for intersection
   bool has_prefix_digest = false;  // tick: rank 0's digest rode along
   uint64_t prefix_digest = 0;
   bool has_op_digest = false;      // tick: rank 0's op-stream fold rode along
@@ -363,7 +364,7 @@ class JournalWriter {
   // written since the last poll, as (rank, line), without blocking. The
   // engine thread's alone (broadcast's too); the death watch only peeks.
   std::vector<std::pair<int, std::string>> poll_peer_lines();
-  // Separate research protocol phase: bounded binary replies on the existing
+  // Bounded binary replies on the existing
   // journal star. Do not mix with readiness/line replies in the same phase.
   // A shared deadline covers the complete gather, including partial reads.
   std::vector<std::pair<int, std::string>> gather_peer_payloads(size_t max_bytes, int timeout_ms);
@@ -414,7 +415,7 @@ class JournalReader {
   // the connection is gone (the loop sees the EOF next).
   bool send_line(const std::string& line);
   // Counterpart to gather_peer_payloads. The caller's control record selects
-  // the binary phase; ordinary serving never calls these operations.
+  // the binary phase, including prefix reconciliation before the first tick.
   bool send_payload(const std::string& payload, int timeout_ms);
   std::string read_payload(size_t expected_bytes, int timeout_ms);
 
@@ -434,7 +435,14 @@ bool wait_journal_warm(JournalReader* reader,
                        dgpp::sched::AdmissionPolicy* policy = nullptr,
                        int* prefix_slots = nullptr,
                        std::string* config_digest = nullptr,
-                       bool* disk_adopt = nullptr);
+                       bool* disk_adopt = nullptr, int64_t* reconcile_entries = nullptr);
+enum class DiskAgreement { Fresh, Identical, Intersect };
+DiskAgreement compare_disk_candidates(std::string_view own, const std::vector<std::pair<int, std::string>>& peers);
+// Compare checked entry identities in rank 0 order before scheduler construction.
+// Exactly one endpoint is present. Only compact fingerprints and votes cross the fabric.
+std::vector<size_t> intersect_disk_entries(JournalWriter* writer, JournalReader* reader,
+                                          std::span<const std::string> local, size_t leader_count,
+                                          int timeout_ms);
 // The peer's first read (2026-09-06): rank 0's settings record, sent right
 // after the journal star forms and before either side builds a model.
 // Returns false when the stream ended or a stop arrived first; throws when

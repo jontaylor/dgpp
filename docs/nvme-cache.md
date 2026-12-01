@@ -23,14 +23,24 @@ Every long-context template in `deploy/` carries the block, off.
 
 ## Host memory after index adoption
 
-With glibc, set `DGPP_PREFIX_HEAP_TRIM=1` on the serving ranks to trial
-returning free host heap pages to Linux. DGPP trims after processing a
-persisted index during startup. During serving it trims at an index write
-after at least 256 MiB of prefix token-ID buffers have been freed since
-the previous trim, with a 30-second minimum interval. The serving trim is
-synchronous and logs its duration. The byte threshold measures freed
-buffers. Actual resident memory reclaimed depends on fragmentation and
-page size. The default leaves trimming to glibc.
+Each rank stores one copy of each distinct 128-token block in its host prefix
+index. A snapshot holds 32-bit references to those blocks. A short final
+block keeps its exact length. Matching compares token IDs, and the hot cache,
+disk index and in-flight spill can share ownership of the same snapshot IDs.
+Eviction frees a block when its last owner goes away. Persistent indexes
+use the same block boundaries on disk and preserve all 64 bits of each ID.
+
+During startup DGPP rebuilds the shared token table and checks each record
+against the rank’s page checksums. After rank reconciliation it transfers the
+surviving entries to the scheduler and releases the startup buffers. On glibc
+it then calls `malloc_trim(0)` once before serving. The startup log reports
+the unique block count, process RSS and available host RAM across the trim.
+
+Set `DGPP_PREFIX_HEAP_TRIM=1` to also trim during serving, at an index write
+after at least 256 MiB of token blocks and block-reference storage have been
+freed, with a 30-second minimum interval. This optional trim is synchronous
+and logs its duration. Reclaimed resident bytes depend on page size and heap
+fragmentation.
 
 ## Storage placement and containers
 
@@ -225,8 +235,7 @@ its directory name under `nvme_cache.path`:
 
 Replace the example binding with the one belonging to this deployment and
 keep its existing capacity. The server selects that directory and its stored
-binding directly; it does not rename the cache, rewrite its identity, or
-require a new cache format. Keep this setting on subsequent upgrades. Remove
+binding directly and preserves its identity during index-format upgrades. Keep this setting on subsequent upgrades. Remove
 it to return to automatic selection. Rank 0 sends the selection to every
 rank; that binding must exist on each node under its local cache path.
 
@@ -237,28 +246,64 @@ the original inputs to its binding, so matching byte counts cannot establish
 that assertion. Changes to weights, RoPE, quantization, tensor-parallel layout
 or state layout can make a cache incompatible even at the same size.
 
-The file formats, geometry, page checksums, local ownership check and agreement
-across ranks remain enforced. A missing binding, incompatible index or
-geometry, or disagreement across ranks refuses startup without clearing the
-selected cache. Existing checks still prune stale or unreadable entries;
-successfully adopted caches resume normal writes and retention. `--memory-plan`
-checks the selected files read-only; actual snapshot geometry and entry
-checksums are checked when the engine opens the tier.
+Explicit reuse still requires a valid binding, compatible geometry and a
+readable index on each rank. The read-only preflight, also used by
+`--memory-plan`, checks the selected files, index envelope and record geometry.
 
-A start under the same binding validates every entry of the previous index
-before offering it. An entry's pages must still carry the checksums its
-spill recorded, and its token ids must read back. An entry whose pages a
-later run reused before a crash, or whose ids are unreadable, is pruned. The
-ranks then compare their candidates at the warm handshake and adopt only
-when every rank holds the same one. Otherwise automatic selection starts
-fresh and explicit reuse refuses startup, so
-the world never runs with an index that differs by rank. Adopted entries
+A crash can leave a published index pointing to a page that a newer spill
+reused. The replacement page and its new checksum can agree even though the
+old snapshot now points at someone else’s state. Before admitting requests,
+each rank compares the page checksums recorded at commit (one digest per
+entry) with the current rank-local checksum table. It drops stale entries.
+The tier reads and verifies actual KV and snapshot payloads when a request
+restores the prefix.
+
+At the warm handshake, matching validated indexes can be adopted immediately.
+If compatible ranks have different entries, rank 0 proposes its entries in
+index order. Each fingerprint covers the serialized record (including its
+page mapping and retention metadata) and the verified token IDs. Every rank
+must have the entry. Each rank writes the common index with its own KV shard
+digests and keeps its slab. For example, if one rank persisted one additional
+snapshot before a crash, startup drops that snapshot and retains the common
+ones. If the intersection is empty, serving starts with an empty prefix index.
+A missing or incompatible candidate still refuses explicit reuse; automatic
+selection can start a fresh slab in that case. Adopted entries
 keep their pins, boundary class and thread submission order. Within a class
 their LRU stamps precede new activity. Indexes written before semantic
 retention keep their pins and acquire new priorities as matching requests
 arrive. Adopted snapshots restore
 exactly as before. One world holds a slab, and a second process under the
 same binding is refused at startup.
+
+### Token IDs on disk and migration
+
+The `DGPPNVM3` index stores each distinct 128-token block once per rank.
+Each snapshot records an ordered list of dictionary references and its
+lookup hash. A final short block records its length. The same file carries
+the KV page maps, snapshot metadata and rank-local digests. The file worker
+compresses the page maps and token directory in bounded Zstandard frames,
+adds a SHA-256 checksum, syncs a temporary sibling file and renames it into
+place. Only complete publications become visible. An interrupted update can
+leave a previous generation, which the startup checks above can reconcile.
+
+On the first start from `DGPPNVM2`, DGPP reads and checks the legacy token-ID
+runs, then publishes the new format after rank agreement. Existing entries
+retain their page reservations until eviction. Subsequent starts recover the
+IDs entirely from the index. New paged snapshots write the IDs only to the
+index. Families with blob-only snapshots retain a logical slab allowance for
+the token directory. The KV representation and payload checksums stay the same.
+
+On a frozen rank with 4,021 prefixes and 57,489 distinct token blocks, the
+legacy layout required 8.68 GiB of padded token-ID reads per adoption. The
+new index occupied 12.50 MiB (formerly 67.71 MiB), plus the separate
+1.94 MiB checksum table. Explicit reuse also reads the index during preflight.
+An offline restore retained all entries with zero slab reads. Each subsequent
+publication rewrites the compressed index; overlapping updates can coalesce.
+
+Upgrade all ranks together. A V2-only executable cannot explicitly reuse a
+V3 index. For rollback that retains warm prefixes, take a consistent copy of
+each stopped rank’s index, checksum table and slab before migrating. Restore
+that generation together or use a fresh binding for the older executable.
 
 ## Pins
 

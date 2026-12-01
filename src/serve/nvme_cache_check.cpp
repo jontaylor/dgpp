@@ -93,7 +93,7 @@ std::string NvmeCachePlan::describe() const {
 NvmeCachePlan plan_nvme_cache(const std::string& path, double capacity_gib, int rank, size_t block_bytes,
                               size_t blob_bytes, int64_t block_tokens, int64_t context_limit,
                               bool create_directory, size_t reserve_bytes, const std::string& binding,
-                              size_t chunk_bytes, const std::string& required_mount, bool allow_buffered) {
+                              size_t chunk_bytes, const std::string& required_mount, bool allow_buffered, bool packed_ids) {
   NvmeCachePlan plan;
   std::string root = expand_home(path);
   const auto host_at = root.find("{hostname}");
@@ -127,8 +127,8 @@ NvmeCachePlan plan_nvme_cache(const std::string& path, double capacity_gib, int 
   }
   const int64_t blocks_at_limit =
       block_tokens > 0 ? (context_limit + block_tokens - 1) / block_tokens : 0;
-  // The entry's token ids ride the slab too (8 bytes a token, behind the blob).
-  const int64_t ids_pages_at_limit =
+  // A paged V3 entry puts its IDs in the index. Other layouts retain a slab allowance.
+  const int64_t ids_pages_at_limit = packed_ids && block_tokens > 0 ? 0 :
       (static_cast<int64_t>(context_limit) * 8 + static_cast<int64_t>(plan.page_bytes) - 1) /
       static_cast<int64_t>(plan.page_bytes);
   plan.minimum_bytes =

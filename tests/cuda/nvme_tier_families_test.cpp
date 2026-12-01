@@ -99,7 +99,7 @@ void check_tier(Model& m, int vocab, const std::string& family, const std::strin
   spill.blob_page = 0;
   spill.pages = {tier.blob_pages()};
   spill.partial_page = tier.blob_pages() + 1;
-  spill.ids.assign(A.begin(), A.begin() + cut);
+  spill.ids = dgpp::sched::PrefixTokenStore{}.intern(std::span(A).first(cut));
   spill.ids_page = tier.blob_pages() + 2;
   spill.ids_pages = 1;
   tier.spill_begin(spill);

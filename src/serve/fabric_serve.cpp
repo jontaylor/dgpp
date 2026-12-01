@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <unordered_map>
 
 #include "common/base64.hpp"
 #include "common/bf16_residency.hpp"
@@ -428,7 +429,7 @@ std::vector<dgpp::sched::Scheduler::DiskCommit> DiskCommitCollector::take_ready(
 }
 std::string encode_journal_warm(const dgpp::sched::AdmissionPolicy& policy,
                                 int prefix_slots,
-                                const std::string& config_digest, bool disk_adopt) {
+                                const std::string& config_digest, bool disk_adopt, int64_t reconcile_entries) {
   std::string out = "{\"op\":\"warm\",\"adm\":" +
                     std::to_string(static_cast<int>(policy.mode)) +
                     ",\"win\":" + std::to_string(policy.window_tokens) +
@@ -450,8 +451,12 @@ std::string encode_journal_warm(const dgpp::sched::AdmissionPolicy& policy,
     out += ",\"cfg\":";
     append_json_string(&out, config_digest);
   }
-  // The NVMe cache's previous index: every rank adopts it, or none does.
+  // A common index is adopted whole; divergent valid indexes negotiate dr entries.
   if (disk_adopt) out += ",\"da\":1";
+  if (reconcile_entries >= 0) {
+    out += ",\"dr\":";
+    append_json_int(&out, reconcile_entries);
+  }
   out.push_back('}');
   return out;
 }
@@ -1084,6 +1089,11 @@ JournalRecord decode_journal_line(std::string_view line) {
       if (!da->is_number() || da->as_int() != 1) throw std::runtime_error("journal: warm record with a bad 'da'");
       rec.disk_adopt = true;
     }
+    if (const auto* count = v.find("dr")) {
+      if (!rec.disk_adopt || !count->is_number() || count->as_int() < 0 || count->as_int() > UINT32_MAX)
+        throw std::runtime_error("journal: warm record with invalid disk reconciliation count");
+      rec.reconcile_entries = count->as_int();
+    }
     if (const dgpp::minijson::Value* cfg = v.find("cfg")) {
       if (!cfg->is_string() || cfg->as_string().empty())
         throw std::runtime_error("journal: warm record with a bad config digest");
@@ -1534,7 +1544,7 @@ bool JournalWriter::wait_peers_ready(int timeout_ms, const std::function<bool()>
         const std::string head = received[i].substr(0, std::min<size_t>(received[i].size(), 6));
         const bool plausible = std::string_view("ready\n").starts_with(head) ||
                                std::string_view("ready ").starts_with(head);
-        if (!plausible || received[i].size() > 96)
+        if (!plausible || received[i].size() > 256)
           throw std::runtime_error(name + " sent an invalid model readiness message");
         if (nl != std::string::npos) {
           const std::string line = received[i].substr(0, nl);
@@ -1695,6 +1705,80 @@ std::string JournalReader::read_payload(size_t expected_bytes, int timeout_ms) {
   return result;
 }
 
+DiskAgreement compare_disk_candidates(std::string_view own, const std::vector<std::pair<int, std::string>>& peers) {
+  if (own == "0") return DiskAgreement::Fresh;
+  constexpr size_t width = sched::DiskCache::fingerprint_chars;
+  const auto domain = [](std::string_view stamp) {
+    if (stamp.size() != 2 * width + 1 || stamp[width] != ':')
+      throw std::runtime_error("NVMe cache: malformed candidate stamp");
+    return stamp.substr(0, width);
+  };
+  const auto local_domain = domain(own);
+  auto agreement = DiskAgreement::Identical;
+  for (const auto& [rank, note] : peers) {
+    if (note == "0" || domain(note) != local_domain) return DiskAgreement::Fresh;
+    if (note != own) agreement = DiskAgreement::Intersect;
+  }
+  return agreement;
+}
+
+std::vector<size_t> intersect_disk_entries(JournalWriter* writer, JournalReader* reader,
+                                          std::span<const std::string> local, size_t leader_count,
+                                          int timeout_ms) {
+  if ((writer == nullptr) == (reader == nullptr) || (writer && local.size() != leader_count))
+    throw std::logic_error("journal: invalid disk reconciliation role or entry count");
+  constexpr size_t key_bytes = sched::DiskCache::fingerprint_chars;
+  std::unordered_map<std::string_view, size_t> positions;
+  for (size_t i = 0; i < local.size(); ++i) {
+    if (local[i].size() != key_bytes) throw std::logic_error("NVMe cache: invalid entry fingerprint");
+    auto [it, unique] = positions.emplace(local[i], i);
+    if (!unique) it->second = local.size();  // ambiguous entry, exclude on every rank
+  }
+
+  // A bounded round regardless of slab size. The peer answers by position
+  // within the leader's batch even if its own index was committed in a different order.
+  constexpr size_t batch = 512;
+  std::vector<size_t> kept;
+  for (size_t start = 0; start < leader_count; start += batch) {
+    const size_t n = std::min(batch, leader_count - start);
+    std::string keys;
+    if (writer) {
+      keys.reserve(n * key_bytes);
+      for (const auto& key : local.subspan(start, n)) keys += key;
+      writer->broadcast_payload(keys, timeout_ms);
+    } else {
+      keys = reader->read_payload(n * key_bytes, timeout_ms);
+    }
+    std::vector<size_t> indices(n, local.size());
+    std::string votes(n, '0');
+    for (size_t i = 0; i < n; ++i) {
+      auto it = positions.find(std::string_view(keys).substr(i * key_bytes, key_bytes));
+      if (it != positions.end() && it->second < local.size()) {
+        indices[i] = it->second;
+        votes[i] = '1';
+      }
+    }
+    if (writer) {
+      for (const auto& [rank, reply] : writer->gather_peer_payloads(n, timeout_ms)) {
+        if (reply.size() != n || reply.find_first_not_of("01") != reply.npos)
+          throw std::runtime_error(std::format("NVMe cache: invalid reconciliation votes from rank {}", rank));
+        for (size_t i = 0; i < n; ++i) if (reply[i] == '0') votes[i] = '0';
+      }
+      writer->broadcast_payload(votes, timeout_ms);
+    } else {
+      if (!reader->send_payload(votes, timeout_ms)) throw std::runtime_error("NVMe cache: failed to send votes");
+      votes = reader->read_payload(n, timeout_ms);
+      if (votes.find_first_not_of("01") != votes.npos) throw std::runtime_error("NVMe cache: invalid keep mask");
+    }
+    for (size_t i = 0; i < n; ++i) {
+      if (votes[i] == '0') continue;
+      if (indices[i] >= local.size()) throw std::runtime_error("NVMe cache: selected entry is absent");
+      kept.push_back(indices[i]);
+    }
+  }
+  return kept;
+}
+
 void JournalReader::send_ready(const std::string& note) {
   if (note.find_first_of(" \n") != std::string::npos)
     throw std::invalid_argument("journal: a readiness note is one token");
@@ -1776,7 +1860,7 @@ bool wait_journal_settings(JournalReader* reader,
 bool wait_journal_warm(JournalReader* reader,
                        const std::function<bool()>& should_stop,
                        dgpp::sched::AdmissionPolicy* policy, int* prefix_slots,
-                       std::string* config_digest, bool* disk_adopt) {
+                       std::string* config_digest, bool* disk_adopt, int64_t* reconcile_entries) {
   std::string line;
   if (!reader->read_line(should_stop, &line)) {
     DGPP_LOG_INFO("journal: rank 0's stream ended before the warm record — "
@@ -1796,6 +1880,7 @@ bool wait_journal_warm(JournalReader* reader,
   if (prefix_slots != nullptr) *prefix_slots = rec.prefix_slots;
   if (config_digest != nullptr) *config_digest = rec.config_digest;
   if (disk_adopt != nullptr) *disk_adopt = rec.disk_adopt;
+  if (reconcile_entries) *reconcile_entries = rec.reconcile_entries;
   return true;
 }
 
