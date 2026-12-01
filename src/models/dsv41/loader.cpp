@@ -1157,7 +1157,8 @@ Dsv41LayerStream::Dsv41LayerStream(const Dsv41TextConfig& cfg, const std::string
 }
 
 std::shared_ptr<expert::ExpertStore> Dsv41LayerStream::prepare_expert_image(
-    const std::string& path, uint64_t chunk_intermediate, bool include_draft, expert::IoMode mode, bool native_mx) {
+    const std::string& path, uint64_t chunk_intermediate, bool include_draft, expert::IoMode mode,
+    bool native_mx, bool mx_packet, bool mx_direct_tiles) {
   if (!cfg_.runtime_page_experts || sources_released_)
     throw std::logic_error("dsv41 loader: prepare expert image requires live paged source mappings");
   std::ifstream input(std::filesystem::path(checkpoint_dir_) / "config.json", std::ios::binary);
@@ -1165,7 +1166,7 @@ std::shared_ptr<expert::ExpertStore> Dsv41LayerStream::prepare_expert_image(
   const std::string config_json((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
   if (!input.eof() && input.fail()) throw std::runtime_error("dsv41 loader: cannot finish reading expert source config");
   return dsv41_prepare_expert_image(path, cfg_, config_json, tensors_, rank_, world_,
-                                   chunk_intermediate, include_draft, mode, native_mx);
+                                   chunk_intermediate, include_draft, mode, native_mx, mx_packet, mx_direct_tiles);
 }
 
 void Dsv41LayerStream::set_resident_image_dir(const std::string& dir) { resident_image_dir_storage() = dir; }

@@ -34,7 +34,7 @@
 
 #include "models/exl3_matrix.hpp"
 
-namespace dgpp::expert { struct Exl3Extent; class Exl3GlobalArena; }
+namespace dgpp::expert { struct Exl3Extent; class Exl3GlobalArena; enum class PacketDirect : uint8_t; }
 #include "models/quant_matrix.hpp"
 
 namespace dgpp {
@@ -126,6 +126,7 @@ struct GlmMoeConfig {
   bool exl3_experts = false;
   MoeRouterMode router_mode = MoeRouterMode::SigmoidBias;
   bool mx_packed_scales = false;
+  expert::PacketDirect packet_direct{};
 
   // Weight bytes of one routed expert (payload + block scales): the number
   // the traffic model charges per selected expert.

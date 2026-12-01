@@ -13,6 +13,8 @@
 
 namespace dgpp {
 using Dsv41ExpertSources = std::unordered_map<std::string, const TensorInfo*>;
+std::string dsv41_expert_image_path(const std::string& canonical_path, bool native_mx, bool mx_packet,
+                                    bool mx_direct_tiles = false);
 // Hashes config bytes plus a canonical, length-delimited stream of all enabled
 // routed expert tensor names, shapes, dtypes and complete source bytes. This is
 // an expert-source-set SHA256, not a hash of unrelated checkpoint payloads.
@@ -30,5 +32,6 @@ using Dsv41ExpertSources = std::unordered_map<std::string, const TensorInfo*>;
 std::shared_ptr<expert::ExpertStore> dsv41_prepare_expert_image(
     const std::string& path, const Dsv41TextConfig& cfg, std::string_view config_json,
     const Dsv41ExpertSources& tensors, int rank, int world, uint64_t chunk_intermediate,
-    bool include_draft, expert::IoMode mode, bool native_mx = false);
+    bool include_draft, expert::IoMode mode, bool native_mx = false, bool mx_packet = false,
+    bool mx_direct_tiles = false);
 }  // namespace dgpp

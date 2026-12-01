@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
-#include "loaders/expert_residency.hpp"
+#include "loaders/expert_cache.hpp"
 
 namespace dgpp {
 struct ExpertDemand;
@@ -15,9 +15,10 @@ bool sm12x_moe_enabled(int hidden, int intermediate, int experts, int top_k);
 class Sm12xMoe {
  public:
   static constexpr int kCapacity = 64;
-  static size_t device_bytes();
+  static size_t device_bytes(expert::PacketDirect direct = expert::PacketDirect::kOff);
   static size_t pinned_bytes();
-  explicit Sm12xMoe(int scale_group = 16, bool mx_nibbles = false);
+  explicit Sm12xMoe(int scale_group = 16, bool mx_nibbles = false,
+                    expert::PacketDirect direct = expert::PacketDirect::kOff);
   ~Sm12xMoe();
   Sm12xMoe(const Sm12xMoe&) = delete;
   Sm12xMoe& operator=(const Sm12xMoe&) = delete;
@@ -26,7 +27,12 @@ class Sm12xMoe {
   // while retaining their scheduling positions and reduction domain; empty
   // executes the complete routed set.
   void prepare(std::span<const int32_t> ids, std::span<const uint8_t* const> addresses,
-               int rows, cudaStream_t stream, std::span<const int> execute_experts = {});
+               int rows, cudaStream_t stream, std::span<const int> execute_experts = {},
+               std::span<const expert::PacketSource> packets = {});
+  bool supports_packet(int rows) const;
+  const uint64_t* native_miss_table() const;
+  // Grouped prefill consumes this table on the same stream, before its next upload.
+  std::span<const uint64_t> upload_packet_bindings(std::span<const expert::PacketSource>, cudaStream_t);
   // Quantize once before the demand packet; every residency wave uses this row.
   const uint8_t* prepare_verify_input(const uint16_t* hidden, int rows, cudaStream_t stream);
   const uint8_t* prepared_verify_input(int rows) const;
@@ -36,9 +42,9 @@ class Sm12xMoe {
   void run(const uint16_t* input, const int32_t* ids, const float* weights,
            float* slots, int rows, cudaStream_t stream, const uint64_t* bindings = nullptr,
            expert::ExpertProjection part = expert::ExpertProjection::kAll,
-           const uint8_t* verify_input = nullptr);
+           const uint8_t* verify_input = nullptr, bool encoded = false);
   void prepare_device(const uint64_t* table, const int32_t* ids,
-                      ExpertDemand* demand, int rows, cudaStream_t stream, bool resident_wave = false);
+                      ExpertDemand* demand, int rows, cudaStream_t stream, bool resident_wave = false, bool encoded = false);
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

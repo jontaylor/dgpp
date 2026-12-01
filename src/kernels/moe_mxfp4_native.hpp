@@ -28,4 +28,32 @@ void launch_moe_mxfp4_native_f32(const uint8_t*, const uint8_t*, const MoeSegmen
                                  const MoeExpertView*, int, float*, size_t, int, int, cudaStream_t,
                                  const int32_t* = nullptr, MoeTile* tiles = nullptr,
                                  int32_t* tile_count = nullptr, int capacity = 0);
+
+// TP2 target prefill (H=5120, local I=1152), native two-stage W4A8 schedule.
+// Each table is the selected projection's [expert][3] slice. A live entry is
+// {validated MX direct blob, exact blob bytes, 1} or {V2 codes, nibble scales, 0}.
+// Sources may be device or CUDA-mapped host memory, leased through stream completion.
+// These launches allocate no scratch. Inputs and outputs use the stock grouped layout.
+void launch_moe_mxfp4_direct_gate_up(const uint8_t* a, const uint8_t* as, const MoeSegment* segs,
+                                     int count, int rows, const uint64_t* w13, int n, int k,
+                                     const int32_t* map, float limit, uint8_t* codes,
+                                     uint8_t* scales, cudaStream_t stream);
+// Separate native BF16 gate/up projections for prefill configurations that
+// perform activation outside the GEMM. which is 0 for gate and 1 for up.
+void launch_moe_mxfp4_direct_bf16(const uint8_t* a, const uint8_t* as, const MoeSegment* segs,
+                                  int count, int rows, const uint64_t* w13, int which,
+                                  uint16_t* out, size_t stride, int n, int k, cudaStream_t stream,
+                                  const int32_t* map = nullptr);
+void launch_moe_mxfp4_direct_down(const uint8_t* a, const uint8_t* as, const MoeSegment* segs,
+                                  int count, int rows, const uint64_t* w2, float* out,
+                                  size_t stride, int n, int k, cudaStream_t stream,
+                                  const int32_t* map = nullptr, MoeTile* tiles = nullptr,
+                                  int32_t* tile_count = nullptr, int capacity = 0);
+
+// Separate fallback for consumers of the prepared V2 layout. Destination is
+// disjoint and holds either the execution bytes or the full zero-tailed V2 record.
+void prepare_moe_mxfp4_direct_materialize();
+void launch_moe_mxfp4_direct_materialize(const uint8_t* blob, size_t bytes, uint8_t* native,
+                                         size_t native_bytes, int hidden, int inter,
+                                         cudaStream_t stream);
 }  // namespace dgpp

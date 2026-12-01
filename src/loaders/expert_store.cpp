@@ -1,4 +1,5 @@
 #include "loaders/expert_store.hpp"
+#include "loaders/mx_packet_format.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -28,6 +29,14 @@ uint64_t add(uint64_t a, uint64_t b) {
   return a + b;
 }
 uint64_t aligned(uint64_t n) { return n % kPage ? add(n, kPage - n % kPage) : n; }
+size_t host_page() {
+  static const size_t page = [] {
+    const long n = ::sysconf(_SC_PAGESIZE);
+    if (n <= 0) error("cannot determine system page size");
+    return std::max<size_t>(kPage, n);
+  }();
+  return page;
+}
 uint64_t hash(std::span<const uint8_t> data, uint64_t state = kSeed) {
   for (auto b : data) state = (state ^ b) * 1099511628211ull;
   return state;
@@ -122,7 +131,77 @@ std::filesystem::path parent(const std::string& path) {
   const auto p = std::filesystem::path(path).parent_path();
   return p.empty() ? std::filesystem::path(".") : p;
 }
+
+mx_packet::ArchiveHeader packet_header(int fd, uint64_t file_bytes, const StoreIdentity& id,
+                                       size_t record_count, bool check_digest) {
+  const auto native = native_mx_record(id);
+  std::array<uint8_t, kPage> bytes;
+  read_all(fd, bytes, 0);
+  mx_packet::ArchiveHeader h;
+  std::memcpy(&h, bytes.data(), sizeof(h));
+  if (!id.native_mx || !id.mx_packet || std::memcmp(h.magic, mx_packet::kArchiveMagic, sizeof(h.magic)) ||
+      h.version != mx_packet::kVersion || h.header_bytes != kPage || h.entry_bytes != sizeof(mx_packet::ArchiveEntry) ||
+      h.flags != (mx_packet::kComplete | mx_packet::kVerified |
+                  (id.mx_direct_tiles ? mx_packet::kDirectTiles : 0u)) ||
+      h.header_hash != hash(std::span(bytes).first(offsetof(mx_packet::ArchiveHeader, header_hash))) ||
+      !std::all_of(bytes.begin()+sizeof(h), bytes.end(), [](uint8_t b) { return b == 0; }) ||
+      h.file_bytes != file_bytes || file_bytes < kPage || !record_count || record_count > UINT32_MAX ||
+      h.record_count != record_count || h.native_records != record_count || record_count > (file_bytes-kPage)/kEntry ||
+      h.rank != id.rank || h.world != id.world || h.hidden != id.hidden || h.intermediate != id.chunk_intermediate ||
+      h.native_record_bytes != native.record_bytes || h.max_blob_bytes < sizeof(mx_packet::BlobHeader) ||
+      h.max_blob_bytes > UINT32_MAX || h.max_extent_bytes != aligned(h.max_blob_bytes) ||
+      h.max_extent_bytes > file_bytes || h.max_blob_bytes > h.sum_blob_bytes || h.sum_blob_bytes > file_bytes ||
+      (check_digest && !std::equal(id.checkpoint_sha256.begin(), id.checkpoint_sha256.end(), h.checkpoint_sha256)))
+    error("invalid MX packet archive header, source identity or population");
+  return h;
+}
+
+std::vector<StoreRecord> packet_records(int fd, const StoreIdentity& id, const mx_packet::ArchiveHeader& h) {
+  std::vector<mx_packet::ArchiveEntry> entries(h.record_count);
+  auto index = std::span<uint8_t>(reinterpret_cast<uint8_t*>(entries.data()), entries.size()*sizeof(entries.front()));
+  read_all(fd, index, kPage);
+  if (hash(index) != h.index_hash) error("MX packet index checksum mismatch");
+  std::vector<RecordKey> keys;
+  keys.reserve(entries.size());
+  for (const auto& e : entries) keys.push_back({e.layer, e.expert, e.chunk, e.draft != 0});
+  uint64_t native_bytes = 0;
+  auto records = plan(id, keys, &native_bytes);
+  for (size_t i = 0; i < records.size(); ++i) records[i].checksum = entries[i].native_checksum;
+  if (h.native_file_bytes != native_bytes || hash(index_bytes(records)) != h.native_index_hash)
+    error("MX packet archive does not reproduce the native V2 index");
+  uint64_t offset = aligned(add(kPage, index.size())), largest = 0, sum = 0;
+  for (size_t i = 0; i < records.size(); ++i) {
+    const auto& e = entries[i];
+    if (e.native_index != i || e.draft > 1 || e.reserved || e.blob_bytes < sizeof(mx_packet::BlobHeader) ||
+        e.blob_bytes % mx_packet::kAlign ||
+        e.file_offset != offset || e.extent_bytes != aligned(e.blob_bytes))
+      error("invalid MX packet record ordinal, key or extent");
+    auto& r = records[i];
+    r.file_offset = offset;
+    r.checksum = e.blob_checksum;
+    r.layout.useful_bytes = r.layout.allocation_bytes = e.blob_bytes;
+    r.layout.record_bytes = e.extent_bytes;
+    offset = add(offset, e.extent_bytes);
+    largest = std::max<uint64_t>(largest, e.blob_bytes);
+    sum = add(sum, e.blob_bytes);
+  }
+  if (offset != h.file_bytes || sum != h.sum_blob_bytes || largest != h.max_blob_bytes)
+    error("MX packet index disagrees with archive extents or pool sizes");
+  return records;
+}
+MxPacketSizes packet_population(const mx_packet::ArchiveHeader& h, const std::vector<StoreRecord>& records) {
+  MxPacketSizes result{h.max_blob_bytes, h.max_extent_bytes, h.record_count, {}};
+  result.sorted_blob_bytes.reserve(records.size());
+  for (const auto& r : records) result.sorted_blob_bytes.push_back(r.layout.allocation_bytes);
+  std::sort(result.sorted_blob_bytes.begin(), result.sorted_blob_bytes.end());
+  return result;
+}
 }  // namespace
+
+uint64_t MxPacketSizes::staging_slot_bytes() const {
+  const auto page = host_page();
+  return max_read_bytes % page ? add(max_read_bytes, page - max_read_bytes % page) : max_read_bytes;
+}
 
 ChunkLayout native_mx_record(const StoreIdentity& id) {
   if (id.format != Format::kMxfp4 || !id.world || !id.chunk_intermediate ||
@@ -160,6 +239,7 @@ ExpertStore ExpertStore::open_repack_source(const std::string& path) {
 
 ExpertStoreBuilder::ExpertStoreBuilder(std::string path, StoreIdentity identity, std::vector<RecordKey> keys)
     : path_(std::move(path)), identity_(identity), written_(keys.size(), false) {
+  if (identity.mx_packet) error("MX packet archives require the offline packet encoder");
   records_ = plan(identity, keys, &file_bytes_);
   temporary_ = path_ + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(temporary_id++);
   // Anonymous images disappear when the last descriptor closes, including
@@ -241,6 +321,27 @@ void ExpertStoreBuilder::finish() {
   if (synced != 0) error("sync publication directory failed (image already renamed)");
 }
 
+MxPacketSizes ExpertStore::plan_packet_sizes(const std::string& path, const StoreIdentity& expected, size_t count, bool distribution) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) error("cannot open MX packet archive " + path);
+  try {
+    struct stat st{};
+    if (::fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(kPage))
+      error("invalid MX packet archive file");
+    const auto h = packet_header(fd, st.st_size, expected, count, false);
+    MxPacketSizes result{h.max_blob_bytes, h.max_extent_bytes, h.record_count, {}};
+    if (distribution) {
+      // Preflight precedes checkpoint binding. Use the archive identity to
+      // validate the complete native index and all physical record extents.
+      auto id = expected;
+      std::copy_n(h.checkpoint_sha256, 32, id.checkpoint_sha256.begin());
+      result = packet_population(h, packet_records(fd, id, h));
+    }
+    ::close(fd);
+    return result;
+  } catch (...) { ::close(fd); throw; }
+}
+
 ExpertStore::ExpertStore(const std::string& path, const StoreIdentity& expected, size_t expected_records,
                          IoMode mode, bool verify_record_checksums)
     : identity_(expected), mode_(mode), verify_record_checksums_(verify_record_checksums) {
@@ -252,31 +353,37 @@ ExpertStore::ExpertStore(const std::string& path, const StoreIdentity& expected,
     struct stat st{};
     if (::fstat(metadata, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(kPage))
       error("invalid image file");
-    std::array<uint8_t, kPage> h{};
-    read_all(metadata, h, 0);
-    if (!std::equal(kMagic.begin(), kMagic.end(), h.begin()) || get(h, 8, 4) != (expected.native_mx ? 2u : kVersion) ||
-        get(h, 104) != hash(std::span<const uint8_t>(h).first(104)) ||
-        get(h, 48) != expected_records || get(h, 56) != static_cast<uint64_t>(st.st_size) ||
-        !expected_records || expected_records > (static_cast<uint64_t>(st.st_size) - kPage) / kEntry)
-      error("invalid header or record population");
-    const auto expected_header = header(expected, expected_records, static_cast<uint64_t>(st.st_size), get(h, 96));
-    if (h != expected_header) error("image identity or layout version mismatch");
-    std::vector<uint8_t> index(expected_records * kEntry);
-    read_all(metadata, index, kPage);
-    if (hash(index) != get(h, 96)) error("index checksum mismatch");
-    std::vector<RecordKey> keys;
-    keys.reserve(expected_records);
-    for (size_t i = 0; i < expected_records; ++i) {
-      const auto e = std::span<const uint8_t>(index).subspan(i * kEntry, kEntry);
-      if (get(e, 12, 4) > 1) error("invalid record flags");
-      keys.push_back({static_cast<uint32_t>(get(e, 0, 4)), static_cast<uint32_t>(get(e, 4, 4)),
-                      static_cast<uint32_t>(get(e, 8, 4)), get(e, 12, 4) != 0});
+    if (expected.mx_packet) {
+      const auto h = packet_header(metadata, st.st_size, expected, expected_records, true);
+      records_ = packet_records(metadata, expected, h);
+      packet_sizes_ = packet_population(h, records_);
+    } else {
+      std::array<uint8_t, kPage> h{};
+      read_all(metadata, h, 0);
+      if (!std::equal(kMagic.begin(), kMagic.end(), h.begin()) || get(h, 8, 4) != (expected.native_mx ? 2u : kVersion) ||
+          get(h, 104) != hash(std::span<const uint8_t>(h).first(104)) ||
+          get(h, 48) != expected_records || get(h, 56) != static_cast<uint64_t>(st.st_size) ||
+          !expected_records || expected_records > (static_cast<uint64_t>(st.st_size) - kPage) / kEntry)
+        error("invalid header or record population");
+      const auto expected_header = header(expected, expected_records, static_cast<uint64_t>(st.st_size), get(h, 96));
+      if (h != expected_header) error("image identity or layout version mismatch");
+      std::vector<uint8_t> index(expected_records * kEntry);
+      read_all(metadata, index, kPage);
+      if (hash(index) != get(h, 96)) error("index checksum mismatch");
+      std::vector<RecordKey> keys;
+      keys.reserve(expected_records);
+      for (size_t i = 0; i < expected_records; ++i) {
+        const auto e = std::span<const uint8_t>(index).subspan(i * kEntry, kEntry);
+        if (get(e, 12, 4) > 1) error("invalid record flags");
+        keys.push_back({static_cast<uint32_t>(get(e, 0, 4)), static_cast<uint32_t>(get(e, 4, 4)),
+                        static_cast<uint32_t>(get(e, 8, 4)), get(e, 12, 4) != 0});
+      }
+      uint64_t planned_bytes = 0;
+      records_ = plan(expected, keys, &planned_bytes);
+      if (planned_bytes != static_cast<uint64_t>(st.st_size)) error("invalid body extents");
+      for (size_t i = 0; i < records_.size(); ++i) records_[i].checksum = get(index, i * kEntry + 48);
+      if (index_bytes(records_) != index) error("record extent/geometry mismatch");
     }
-    uint64_t planned_bytes = 0;
-    records_ = plan(expected, keys, &planned_bytes);
-    if (planned_bytes != static_cast<uint64_t>(st.st_size)) error("invalid body extents");
-    for (size_t i = 0; i < records_.size(); ++i) records_[i].checksum = get(index, i * kEntry + 48);
-    if (index_bytes(records_) != index) error("record extent/geometry mismatch");
     if (mode == IoMode::kDirect) {
       body = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
       if (body < 0) error("direct I/O unavailable (buffered fallback was not requested)");
@@ -344,7 +451,10 @@ void ExpertStore::read(size_t index, std::span<uint8_t> destination, ExpertProje
       offset = add(offset, static_cast<uint64_t>(n));
       remaining = remaining.subspan(static_cast<size_t>(n));
     }
-    if (verify_record_checksums_ && hash(destination) != record.checksum) error("record checksum mismatch");
+    if (verify_record_checksums_) {
+      const auto checked = identity_.mx_packet ? destination.first(record.layout.allocation_bytes) : destination;
+      if (hash(checked) != record.checksum) error("record checksum mismatch");
+    }
     if (trace_fd_ >= 0) {
       // Native uint64 fields: start/end Unix ns, layer, expert, chunk, draft,
       // record bytes, file offset. Consumers must reject incomplete records.
@@ -361,12 +471,7 @@ void ExpertStore::read(size_t index, std::span<uint8_t> destination, ExpertProje
 }
 size_t ExpertStore::vector_alignment() const {
   // The Spark SMMU maps 64 KiB pages even though the image uses 4 KiB sectors.
-  static const size_t page = [] {
-    const long value = ::sysconf(_SC_PAGESIZE);
-    if (value <= 0) error("cannot determine system page size");
-    return std::max<size_t>(kPage, static_cast<size_t>(value));
-  }();
-  return mode_ == IoMode::kDirect ? page : kPage;
+  return mode_ == IoMode::kDirect || identity_.mx_packet ? host_page() : kPage;
 }
 void ExpertStore::read_adjacent(size_t first, std::span<const std::span<uint8_t>> destinations) const {
   if (!accepts_read_batch() || destinations.empty() || destinations.size() > max_read_batch ||

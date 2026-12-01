@@ -11,6 +11,7 @@
 #include "common/dtypes.hpp"
 #include "kernels/glm_moe_launch.hpp"
 #include "kernels/moe_fp4_layout.cuh"
+#include "kernels/moe_mxfp4_direct.cuh"
 #include "kernels/mxfp8_gemm.hpp"
 #include "kernels/pdl.cuh"
 
@@ -97,14 +98,21 @@ __device__ __forceinline__ void quantize_four(const float (&values)[4], uint8_t*
 template <typename Out, int BM, int BN, bool PackedPipeline = false, bool MatrixLoads = false,
           bool WideWarps = false, int Stages = 3, bool StageScales = false,
           bool ColumnScales = false, int Schedule = 0, bool SupportsViews = false,
-          bool Paired = false, bool Verify = false>
-__global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm_kernel(
+          bool Paired = false, bool Verify = false, bool Direct = false>
+__global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads), (Direct && BM == 128 ? 2 : 0))
+void mxfp8_gemm_kernel(
     const uint8_t* a, const uint8_t* a_scales, const uint8_t* w, const uint8_t* w_scales, Out* out,
     int m, int n, int k, size_t out_stride, const MoeSegment* segs, const MoeExpertView* views,
     int which, const int32_t* act_rows = nullptr, const MoeTile* tiles = nullptr,
     const int32_t* tile_count = nullptr, int tile_capacity = 0, uint8_t* output_scales = nullptr,
     float limit = 0.f, const int32_t* packet = nullptr, const uint64_t* bindings = nullptr) {
   dgpp_pdl_wait();
+  if constexpr (Direct) {
+    constexpr bool down = std::is_same_v<Out, float>;
+    n = down ? mx4direct::kHidden : mx4direct::kIntermediate;
+    k = down ? mx4direct::kIntermediate : mx4direct::kHidden;
+    if constexpr (Paired) out_stride = n;
+  }
   constexpr int kStages = Stages;
   constexpr int threads = Tile<BM, BN, WideWarps>::threads;
   constexpr int BK = Tile<BM, BN, WideWarps>::bk, stride = Tile<BM, BN, WideWarps>::stride;
@@ -122,9 +130,16 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
   // A paired CTA computes 64 gate and 64 up columns for the same rows.
   constexpr int output_cols = Paired ? BN / 2 : BN;
   static_assert(!Paired || (BN == 128 && SupportsViews && StageScales && PackedPipeline));
+  static_assert(!Direct || (!Verify && BN == 128 && BK == 64 && StageScales && PackedPipeline));
   const int nt = (n + output_cols - 1) / output_cols;
   MoeSegment seg{};
   MoeExpertView view{};
+  bool mxd1 = false, compact_scales = false;
+  // Prepared slabs use only the first BN*BK/2 bytes of the padded B stage.
+  // Put the immutable per-CTA lookup data in the remaining shared memory.
+  uint8_t* dictionary = smem + BM * stride + BN * BK / 2;
+  auto* direct = reinterpret_cast<mx4direct::Projection*>(dictionary + 1024);
+  static_assert(!Direct || BN * wstride - BN * BK / 2 >= 1024 + sizeof(*direct));
   int m0, n0;
   if constexpr (Verify) {
     // Same eight-slot packet for captured hits and host-prepared miss waves.
@@ -154,7 +169,36 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
     m0 = (tiles ? local % segment_tiles : int(blockIdx.x) % m_tiles) * BM;
     n0 = (tiles ? local / segment_tiles : int(blockIdx.x) / m_tiles) * output_cols;
     if (m0 >= seg.rows) return;
-    view = views[seg.expert * 3 + which];
+    if constexpr (Direct) {
+      const auto* binding = bindings + seg.expert * 3;
+      constexpr bool down = std::is_same_v<Out, float>;
+      view.fp4_packed_rows = down ? n : 2 * n;
+      view.fp4_packed_row0 = !Paired && !down && which == 1 ? n : 0;
+      if (binding[2] == 0) {
+        view.payload = reinterpret_cast<const uint8_t*>(binding[0]);
+        view.fp4_scales = reinterpret_cast<const uint8_t*>(binding[1]);
+        view.fp4_mx_nibbles = true;
+      } else {
+        mx4direct::require(binding[2] == 1);
+        const auto* blob = reinterpret_cast<const uint8_t*>(binding[0]);
+        const auto& h = mx4direct::checked_header(blob, binding[1], down);
+        if (h.magic == mx_direct::kFlatMagic) {
+          const auto p = mx4direct::flat_projection(blob, h, down);
+          view.payload = p.codes;
+          view.fp4_scales = p.scales;
+          compact_scales = p.compact;
+        } else {
+          const auto p = mx4direct::projection(blob, h, down);
+          for (int i = tid; i < 256; i += threads)
+            reinterpret_cast<uint32_t*>(dictionary)[i] = reinterpret_cast<const uint32_t*>(p.dictionary)[i];
+          if (tid == 0) *direct = p;
+          mxd1 = true;
+          __syncthreads();
+        }
+      }
+    } else {
+      view = views[seg.expert * 3 + which];
+    }
   }
   m = seg.rows;
   auto input_row = [&](int row) {
@@ -164,7 +208,7 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
   };
   w = view.payload;
   w_scales = view.fp4_scales;
-  const bool prepared = Verify || Paired || (SupportsViews && view.fp4_packed_rows);
+  const bool prepared = Direct || Verify || Paired || (SupportsViews && view.fp4_packed_rows);
   // A resident pair uses the single prepared W13 slab and scale table.
   auto physical_row = [&](int tile_row) {
     return n0 + (Paired ? tile_row % output_cols + tile_row / output_cols * n : tile_row);
@@ -199,21 +243,31 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
   const int group = lane / 4, part = lane % 4;
   const int steps = (k + BK - 1) / BK, scale_stride = k / 32;
   auto issue = [&](int step, int slot) {
-    if constexpr (Verify) {
+    if constexpr (Verify || Direct) {
       static_assert(StageScales && BK == 64 && BN == 128);
       // Each 64-channel slab has 32 packed scale bytes per K32 group.
       // Copy both K groups alongside the weights, then decode just the
       // scale nibble that each MMA lane consumes.
       constexpr int slabs = BN / 64;
-      if (tid < 4 * slabs) {
+      if (compact_scales) {
+        // One warp restores the four native N64/K32 scale units in this
+        // slot. Each lane owns the eight nibbles of one physical native word.
+        if (tid < 2 * slabs * 8) {
+          const int slab = (tid / 8) % slabs, kc = tid / (8 * slabs);
+          const int row = physical_row(slab * 64) + view.fp4_packed_row0;
+          auto* dst = smem + slot * slot_bytes + data_bytes + BM * 4;
+          reinterpret_cast<uint32_t*>(dst)[tid] = mx4direct::flat_scale_word(
+              w_scales, view.fp4_packed_rows, row, 2 * step + kc, tid % 8);
+        }
+      } else if (tid < 4 * slabs && !mxd1) {
         const int slab = (tid / 2) % slabs, kc = tid / (2 * slabs);
         const auto* src = w_scales + size_t(2 * step + kc) * (view.fp4_packed_rows / 2)
-                          + physical_row(slab * 64) / 2 + (tid % 2) * 16;
+                          + (physical_row(slab * 64) + view.fp4_packed_row0) / 2 + (tid % 2) * 16;
         copy16(smem + slot * slot_bytes + data_bytes + BM * 4 + tid * 16, src, true);
       }
     }
     if constexpr (StageScales) {
-      for (int r = tid; r < (Verify ? BM : BM + BN); r += threads) {
+      for (int r = tid; r < (Verify || Direct ? BM : BM + BN); r += threads) {
         const bool is_a = r < BM;
         const int gr = is_a ? m0 + r : physical_row(r - BM);
         uint16_t pair = 0x7f7f;
@@ -265,9 +319,25 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
           const int pn = physical_row(nc * 64) + view.fp4_packed_row0;
           const int pk = step * BK + kc * 16;
           const bool valid = Paired || (n0 + nc * 64 < n && pk < k);
+          auto* dst = smem + slot * slot_bytes + BM * stride + at * 16;
+          if constexpr (Direct) {
+            if (mxd1) {
+              // Paired gate/up slabs can be in different encoded CTA stages.
+              // Decode one N64/K16 slab into its native position in this ring.
+              auto* scale_plane = smem + slot * slot_bytes + data_bytes + BM * 4;
+              auto* scale_unit = scale_plane + ((kc / 2) * (BN / 64) + nc) * 32;
+              if constexpr (Schedule & kPrefetchWeights) {
+                const int next_k = pk + BK * (Stages + 1);
+                if (!(lane & 7) && next_k < k)
+                  mx4direct::prefetch_slab<std::is_same_v<Out, float>>(*direct, pn / 64, next_k / 16, lane);
+              }
+              mx4direct::decode_slab<true, std::is_same_v<Out, float>>(
+                  *direct, pn / 64, pk / 16, lane, reinterpret_cast<uint4*>(dst), scale_unit, dictionary);
+              continue;
+            }
+          }
           const size_t word =
               (size_t(pk / 16) * (view.fp4_packed_rows / 64) + pn / 64) * 128 + (at % 32) * 4;
-          auto* dst = smem + slot * slot_bytes + BM * stride + at * 16;
           if constexpr (Verify) {
             // Verification uses whole N64/K16 slabs. Let a consumed weight
             // line yield L2 space to the reused activation and scale data.
@@ -436,7 +506,7 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
           bf[j][1] = *reinterpret_cast<const uint32_t*>(p + 16);
         }
         const int scale_row = n0 + row;
-        if constexpr (Verify) {
+        if constexpr (Verify || Direct) {
           const int pn = fp4_layout::swap_scale_pair(fp4_layout::transpose_scale_block(row));
           const auto* packed = sa + data_bytes + BM * 4 + (kk / 32) * (BN / 2);
           bs[j] = fp4_layout::mx_scale(packed, pn, true);
@@ -517,7 +587,7 @@ __global__ __launch_bounds__((Tile<BM, BN, WideWarps>::threads)) void mxfp8_gemm
 template <class Out, int BM, int BN, bool PackedPipeline = false, bool MatrixLoads = false,
           bool WideWarps = false, int Stages = 3, bool StageScales = false,
           bool ColumnScales = false, int Schedule = 0, bool SupportsViews = false,
-          bool Paired = false, bool Verify = false>
+          bool Paired = false, bool Verify = false, bool Direct = false>
 void run(const uint8_t* a, const uint8_t* as, Out* out, int maxrows, int experts, int n, int k,
          cudaStream_t stream, const MoeSegment* segs, const MoeExpertView* views, int which,
          const int32_t* act_rows = nullptr, const MoeTile* tiles = nullptr,
@@ -532,7 +602,7 @@ void run(const uint8_t* a, const uint8_t* as, Out* out, int maxrows, int experts
     static const bool opted = [] {
       DGPP_CUDA_OK(cudaFuncSetAttribute(
           mxfp8_gemm_kernel<Out, BM, BN, PackedPipeline, MatrixLoads, WideWarps, Stages,
-                            StageScales, ColumnScales, Schedule, SupportsViews, Paired, Verify>,
+                            StageScales, ColumnScales, Schedule, SupportsViews, Paired, Verify, Direct>,
           cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
       return true;
     }();
@@ -543,7 +613,7 @@ void run(const uint8_t* a, const uint8_t* as, Out* out, int maxrows, int experts
                      ((n + output_cols - 1) / output_cols)),
             tiles ? 1u : unsigned(experts));
   mxfp8_gemm_kernel<Out, BM, BN, PackedPipeline, MatrixLoads, WideWarps, Stages, StageScales,
-                    ColumnScales, Schedule, SupportsViews, Paired, Verify>
+                    ColumnScales, Schedule, SupportsViews, Paired, Verify, Direct>
       <<<grid, Tile<BM, BN, WideWarps>::threads, smem, stream>>>(
           a, as, nullptr, nullptr, out, maxrows, n, k, output_stride ? output_stride : size_t(n),
           segs, views, which, act_rows, tiles, tile_count, tile_capacity, output_scales, limit, packet, bindings);

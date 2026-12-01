@@ -40,6 +40,7 @@
 #include "kernels/glm_norm.hpp"
 #include "kernels/kernels.hpp"
 #include "loaders/expert_cache_cuda.hpp"
+#include "models/dsv41/expert_image.hpp"
 
 namespace dgpp {
 using session_detail::dev_alloc;
@@ -125,6 +126,7 @@ struct Dsv41Model::PagedGraphs {
     uint64_t last_use = 0;
     bool segment_recorded = false;  // the TP plan can outlive a failed CUDA instantiation
     bool projects_draft = false;
+    bool direct_packets = false;
     uint16_t *cur = nullptr, *next = nullptr;
     float *pre = nullptr, *pre_next = nullptr;
     std::vector<const uint16_t*> inputs;
@@ -300,19 +302,31 @@ struct Dsv41Model::PagedGraphs {
     return layers;
   }
   void publish(expert::ExpertCache& cache, const std::vector<std::vector<size_t>>& mapping,
-               int hidden, int inter, int scale_group, bool pending_experts = false) {
-    if (published_revision == cache.prepared_revision()) {
+               int hidden, int inter, int scale_group, bool pending_experts = false, bool encoded = false,
+               cudaStream_t graph_entry = nullptr) {
+    if (encoded || graph_entry) cache.join_packet_transfers();
+    const bool first = !published_revision;
+    if (!first && published_revision == cache.prepared_revision()) {
       if (pending_experts && !release_mailboxes) DGPP_CUDA_OK(cudaStreamSynchronize(service));
       return;
     }
     const auto started = profile_publish ? std::chrono::steady_clock::now()
                                          : std::chrono::steady_clock::time_point{};
-    const bool first = published_revision == 0;
     uint64_t transferred = 0;
     std::array<const uint8_t*, experts> addresses;
     changed_layers.clear();
     for (int l = 0; l < layers; ++l) {
       if (!first && cache.prepared_layer_revision(l) <= published_revision) continue;
+      if (encoded) {
+        std::array<expert::PacketSource, experts> sources;
+        cache.packet_bindings(mapping[l], sources);
+        auto* table = host_tables + l * words;
+        bool changed = first;
+        for (int e = 0; e < experts; ++e)
+          changed |= sources[e].write_binding(table + 3*e, table + 3*(experts + e), cache.memory().packet_direct, first);
+        if (changed) changed_layers.push_back(l);
+        continue;
+      }
       if (bulk_publish) cache.prepared_addresses(mapping[l], addresses, pending_experts);
       else for (int e = 0; e < experts; ++e) addresses[e] = cache.prepared_address(mapping[l][e]);
       const bool changed = dsv41_detail::update_paged_binding_table(
@@ -336,12 +350,12 @@ struct Dsv41Model::PagedGraphs {
       while (i < changed_layers.size() && changed_layers[i] == end) { ++i; ++end; }
       const size_t bytes = (end - begin) * words * sizeof(uint64_t);
       DGPP_CUDA_OK(cudaMemcpyAsync(tables + begin * words, host_tables + begin * words,
-                                  bytes, cudaMemcpyHostToDevice, service));
+                                  bytes, cudaMemcpyHostToDevice, graph_entry ? graph_entry : service));
       transferred += bytes;
     }
     // Revision changes may also enqueue payload mutations. Preserve their
     // visibility to consumers even when the final pointer values are unchanged.
-    if (!pending_experts || !release_mailboxes) DGPP_CUDA_OK(cudaStreamSynchronize(service));
+    if (!graph_entry && (!pending_experts || !release_mailboxes)) DGPP_CUDA_OK(cudaStreamSynchronize(service));
     if (profile_publish) {
       ++publish_calls;
       publish_build_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(built-started).count();
@@ -354,6 +368,24 @@ struct Dsv41Model::PagedGraphs {
 };
 
 namespace {
+std::string_view mx_packet_mode() {
+  const auto* value = std::getenv("DGPP_MX_PACKET");
+  return value ? std::string_view(value) : std::string_view{};
+}
+expert::PacketDirect mx_packet_direct_mode() {
+  const auto* value = std::getenv("DGPP_MX_PACKET_DIRECT");
+  const std::string_view mode = value ? value : "";
+  if (mode.empty() || mode == "0") return expert::PacketDirect::kOff;
+  if (mx_packet_mode() != "1") throw std::invalid_argument("DGPP_MX_PACKET_DIRECT requires DGPP_MX_PACKET=1");
+  if (mode == "v1" || mode == "1") return expert::PacketDirect::kV1;
+  if (mode == "b12x") return expert::PacketDirect::kB12x;
+  throw std::invalid_argument("DGPP_MX_PACKET_DIRECT must be 0, v1 or b12x");
+}
+std::string paging_image_path(const Dsv41ExpertPaging& paging, int rank, int world, bool page_drafts) {
+  return (std::filesystem::path(paging.image_directory) /
+      ("tp" + std::to_string(world) + "-rank" + std::to_string(rank) +
+       "-chunk" + std::to_string(paging.chunk_intermediate) + "-draft" + std::to_string(page_drafts) + ".experts")).string();
+}
 expert::StoreIdentity paging_identity(const Dsv41TextConfig& cfg, int rank, int world,
                                       const Dsv41ExpertPaging& paging) {
   expert::StoreIdentity id;
@@ -361,6 +393,9 @@ expert::StoreIdentity paging_identity(const Dsv41TextConfig& cfg, int rank, int 
   id.hidden = cfg.hidden_size;
   id.intermediate = cfg.moe_intermediate_size;
   id.native_mx = paging.native_mx_image;
+  const auto mode = mx_packet_mode();
+  id.mx_packet = mode == "1" || mode == "admit";
+  id.mx_direct_tiles = mx_packet_direct_mode() == expert::PacketDirect::kB12x;
   id.chunk_intermediate = id.native_mx ? id.intermediate / world : paging.chunk_intermediate;
   id.rank = static_cast<uint32_t>(rank);
   id.world = static_cast<uint32_t>(world);
@@ -369,6 +404,10 @@ expert::StoreIdentity paging_identity(const Dsv41TextConfig& cfg, int rank, int 
 expert::CacheConfig paging_cache_config(const Dsv41TextConfig& cfg, int rank, int world,
     const Dsv41ExpertPaging& paging, bool mtp) {
   auto cache = paging.cache;
+  cache.packet_direct = mx_packet_direct_mode();
+  cache.packet_native_admission = mx_packet_mode() == "admit";
+  if (const char* classes = std::getenv("DGPP_MX_PACKET_SIZE_CLASSES"))
+    cache.packet_size_classes = mx_packet_mode() == "1" && std::string_view(classes) == "1";
   cache.packed_fp4 = sm12x_moe_enabled(cfg.hidden_size,
       cfg.moe_intermediate_size / world, cfg.n_routed_experts, cfg.num_experts_per_tok);
   const char* packed = std::getenv("DGPP_MX_PACKED_SCALES");
@@ -393,7 +432,7 @@ expert::CacheConfig paging_cache_config(const Dsv41TextConfig& cfg, int rank, in
   return cache;
 }
 Dsv41TextConfig paging_config(const Dsv41TextConfig& source, Dsv41Residency residency,
-    const Dsv41ExpertPaging* paging, int rank, int world, bool mtp) {
+    const Dsv41ExpertPaging* paging, int rank, int world, bool mtp, expert::CacheMemory* memory_plan = nullptr) {
   auto cfg = source;
   if (const char* mode = std::getenv("DGPP_EXL3_GLOBAL_LRU");
       mode && (std::string_view(mode) == "1" || std::string_view(mode) == "decode75")) {
@@ -416,11 +455,18 @@ Dsv41TextConfig paging_config(const Dsv41TextConfig& source, Dsv41Residency resi
     throw std::invalid_argument("Dsv41Model: expert paging needs a resident native-FP4 backbone and bounded cache options");
   const auto id = paging_identity(cfg, rank, world, *paging);
   const auto cache = paging_cache_config(cfg, rank, world, *paging, mtp);
-  const auto memory = expert::expert_cache_memory(id, cache);
-  const auto chunks = expert::partition(id.hidden, id.intermediate, id.world, id.rank, id.chunk_intermediate, id.format);
   const size_t population = static_cast<size_t>(cfg.num_hidden_layers) * cfg.n_routed_experts;
+  expert::MxPacketSizes packets;
+  if (id.mx_packet) {
+    const auto path = dsv41_expert_image_path(paging_image_path(*paging, rank, world, false), id.native_mx, true,
+                                              id.mx_direct_tiles);
+    packets = expert::ExpertStore::plan_packet_sizes(path, id, population, cache.packet_size_classes);
+  }
+  const auto memory = expert::expert_cache_memory(id, cache, packets);
+  if (memory_plan) *memory_plan = memory;
+  const auto chunks = expert::partition(id.hidden, id.intermediate, id.world, id.rank, id.chunk_intermediate, id.format);
   auto planner_cfg = cache.planner;
-  planner_cfg.reserved_bytes = memory.budget_bytes - memory.cache_slots * memory.cache_slot_bytes;
+  memory.set_planner_budget(planner_cfg);
   // Validate the entire model's rounded fractional floor before the loader
   // allocates even its backbone, not just one layer's expert population.
   expert::ResidencyPlanner planner(planner_cfg, std::vector<expert::ExpertSpec>(population,
@@ -538,12 +584,13 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   if (expert_paging) {
     const bool page_drafts = mtp && !cfg_.runtime_resident_draft_experts;
     std::filesystem::create_directories(expert_paging->image_directory);
-    const auto image = std::filesystem::path(expert_paging->image_directory) /
-        ("tp" + std::to_string(tp_world) + "-rank" + std::to_string(tp_rank) +
-         "-chunk" + std::to_string(expert_paging->chunk_intermediate) + "-draft" + std::to_string(page_drafts) + ".experts");
-    expert_store = loader_.prepare_expert_image(image.string(), expert_paging->chunk_intermediate, page_drafts,
-                                               expert_paging->io_mode, expert_paging->native_mx_image);
-    if (expert_store->identity().native_mx)
+    const auto image = paging_image_path(*expert_paging, tp_rank, tp_world, page_drafts);
+    const auto id = paging_identity(cfg_, tp_rank, tp_world, *expert_paging);
+    expert_store = loader_.prepare_expert_image(image, expert_paging->chunk_intermediate, page_drafts,
+                                               expert_paging->io_mode, id.native_mx, id.mx_packet, id.mx_direct_tiles);
+    if (id.mx_packet)
+      DGPP_LOG_INFO("dsv41: using MX packet archive, {} compressed TP shards", expert_store->records().size());
+    else if (id.native_mx)
       DGPP_LOG_INFO("dsv41: using native MX expert image, {} prepared TP shards", expert_store->records().size());
   }
   globals_ = loader_.load_globals();
@@ -561,10 +608,9 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     loader_.release_sources();
   }
   if (expert_paging) {
+    const auto cache_config = paging_cache_config(cfg_, tp_rank, tp_world, *expert_paging, mtp);
     expert_cache_ = std::make_unique<expert::ExpertCache>(expert_store,
-        paging_cache_config(cfg_, tp_rank, tp_world, *expert_paging, mtp),
-        expert::cuda_cache_storage(expert_store->identity(), stream_,
-            paging_cache_config(cfg_, tp_rank, tp_world, *expert_paging, mtp).packed_fp4),
+        cache_config, expert::cuda_cache_storage(expert_store->identity(), stream_, cache_config.packed_fp4),
         expert::linux_expert_resource_sampler(expert_paging->image_directory));
     expert_cache_->initialize();
     expert_adapt_every_routes_ = expert_paging->adapt_every_routes;
@@ -578,9 +624,20 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     // with the ordinary eager walk and model-stream transfers at boundaries.
     fold_overlap_ = false;
     const auto& memory = expert_cache_->memory();
-    DGPP_LOG_INFO("dsv41 expert cache: budget={} cache={}x{} execution={}x{} staging={} unallocated={}",
-        memory.budget_bytes, memory.cache_slots, memory.cache_slot_bytes, memory.execution_slots,
+    DGPP_LOG_INFO("dsv41 expert cache: budget={} cache_slots={} cache_bytes={} execution={}x{} staging={} unallocated={}",
+        memory.budget_bytes, memory.cache_slots, memory.cache_pool_bytes(), memory.execution_slots,
         memory.execution_slot_bytes, memory.staging_bytes, memory.unallocated_bytes);
+    if (memory.packet_native_bytes)
+      DGPP_LOG_INFO("dsv41 MX packets: rank={} resident_layout={} pool_bytes={} max_stride={} decoded_V2_per_expert={} "
+                    "execution_scratch={} pinned_reads={} resident_draft_bytes={}",
+          tp_rank, memory.packet_native_admission ? "native_v2" : "compressed",
+          memory.cache_pool_bytes(), memory.cache_slot_bytes, memory.packet_native_bytes,
+          memory.execution_slots * memory.execution_slot_bytes, memory.staging_bytes,
+          expert_paging->cache.planner.budget_bytes - cache_config.planner.budget_bytes);
+    if (memory.packet_pool.enabled())
+      DGPP_LOG_INFO("dsv41 MX packet size classes: small_slots={} small_stride={} large_slots={} large_stride={}",
+          memory.packet_pool.small_slots, memory.packet_pool.small_stride,
+          memory.packet_pool.large_slots, memory.packet_pool.large_stride);
     if (expert_cache_->packed_fp4())
       DGPP_LOG_INFO("dsv41 experts: b12x SM121 W4A16, BF16 activations, FP32 slots, capacity {}, graph/shared lane enabled",
                     Sm12xMoe::kCapacity);
@@ -716,6 +773,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   }
   moe_cfg_ = cfg_.moe_config(static_cast<int>(geo.local_inter), /*draft=*/false);
   moe_cfg_.mx_packed_scales = expert_cache_ && expert_cache_->memory().mx_packed_scales();
+  if (expert_cache_) moe_cfg_.packet_direct = expert_cache_->memory().packet_direct;
   if (mtp) draft_moe_cfg_ = cfg_.moe_config(static_cast<int>(geo.local_inter), /*draft=*/true);
   mhc_cfg_.hc_mult = cfg_.hc_mult;
   mhc_cfg_.hidden = H;
@@ -1133,7 +1191,8 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg
                                                Dsv41Residency residency, int max_requests, bool mtp,
                                                int decode_rows, bool serving_logits, const Dsv41ExpertPaging* expert_paging,
                                                bool collect_prefill_routes) {
-  const auto cfg = paging_config(source_cfg, residency, expert_paging, tp_rank, tp_world, mtp);
+  expert::CacheMemory memory;
+  const auto cfg = paging_config(source_cfg, residency, expert_paging, tp_rank, tp_world, mtp, &memory);
   if (max_tokens <= 0) throw std::invalid_argument("plan_memory: max_tokens must be positive");
   if (mtp && (cfg.num_nextn_predict_layers < 1 || cfg.dspark_target_layer_ids.empty()))
     throw std::invalid_argument("plan_memory: mtp needs the DSpark draft stages and target layers");
@@ -1148,10 +1207,15 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg
       ((std::max<int64_t>(max_cache_tokens, max_tokens) + kBlockTokens - 1) / kBlockTokens) * kBlockTokens;
   MemoryPlan plan;
   if (expert_paging) {
-    const auto memory = expert::expert_cache_memory(paging_identity(cfg, tp_rank, tp_world, *expert_paging),
-        paging_cache_config(cfg, tp_rank, tp_world, *expert_paging, mtp));
     plan.add("expert cache (bounded chunks, reconstruction slots, pinned I/O)",
              memory.allocated_bytes() - memory.staging_bytes, memory.staging_bytes);
+    const auto* gpu_paging = std::getenv("DGPP_EXPERT_GPU_PAGING");
+    if (memory.packet_direct != expert::PacketDirect::kOff && gpu_paging && gpu_paging[0] == '1') {
+      const size_t layers = cfg.num_hidden_layers;
+      const size_t bindings = layers * PagedGraphs::words * sizeof(uint64_t);
+      plan.add("paged target graph (compressed bindings, pinned mirror and route mailboxes)",
+               bindings, bindings + layers * sizeof(ExpertDemand));
+    }
   }
   plan.context_tokens = std::min<int64_t>(cache_tokens, cfg.max_position_embeddings);
   const size_t M = static_cast<size_t>(max_tokens);
@@ -1210,7 +1274,8 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg
     plan.add("activations (session core, the four residual streams, block io, mHC coefficients, route staging)", act, core_pin);
   }
   {
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), false);
+    GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), false);
+    moe_cfg.packet_direct = memory.packet_direct;
     const int slots = residency == Dsv41Residency::Resident && !expert_paging ? cfg.num_hidden_layers : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
@@ -2683,10 +2748,12 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
       if (early && early->attention_lookahead == 2)
         DGPP_CUDA_OK(cudaEventRecord(early->next_attention_window, stream_));
     } else {
-      moe_->enqueue_paged_device(x_, ffn_out, T, p.tables + layer * PagedGraphs::words,
+      const bool direct = moe_->enqueue_paged_device(x_, ffn_out, T, p.tables + layer * PagedGraphs::words,
                                 p.demands + layer, stream_,
                                 early && early->attention_lookahead == 1 ? early->next_attention_window : nullptr,
                                 early && early->attention_lookahead == 2 ? early->next_attention_window : nullptr, p.gpu_resident_wave);
+      if (layer && direct != p.capturing->direct_packets) throw std::logic_error("inconsistent target graph packet format");
+      p.capturing->direct_packets = direct;
     }
   } else if (expert_cache_ && !(draft && cfg_.runtime_resident_draft_experts)) {
     if (rows.capture) throw std::logic_error("Dsv41Model: expert paging cannot execute in a captured walk");
@@ -2753,7 +2820,8 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
     paged_graphs_ = std::make_unique<PagedGraphs>(cfg_.num_hidden_layers, rank_, exl3_paged_decode_);
     const char* flag = std::getenv("DGPP_EXPERT_GPU_RESIDENT_WAVE");
     paged_graphs_->gpu_resident_wave = expert_cache_ && flag && flag[0] == '1' &&
-        expert_cache_->memory().mx_packed_scales() && !sm12x_projection_mode();
+        expert_cache_->memory().mx_packed_scales() && !sm12x_projection_mode() &&
+        expert_cache_->memory().packet_direct == expert::PacketDirect::kOff;
     if (paged_graphs_->gpu_resident_wave)
       DGPP_LOG_INFO("dsv41 GPU paging: execute published experts while demanded records are in flight");
   }
@@ -2926,12 +2994,13 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
   // Cache changes occur only in the engine thread while a demand gate
   // holds the main stream. Its independent service stream must never wait
   // on that paused stream. Before release, service kernels are completed.
-  if (expert_cache_) expert_cache_->set_execution_context(p.service);
+  const bool direct_store = expert_cache_ && expert_cache_->memory().packet_direct != expert::PacketDirect::kOff;
+  if (expert_cache_ && !direct_store) expert_cache_->set_execution_context(p.service);
   const auto profile_started = p.profile_publish ? std::chrono::steady_clock::now()
                                                  : std::chrono::steady_clock::time_point{};
-  if (expert_cache_)
+  if (expert_cache_ && !direct_store)
     p.publish(*expert_cache_, expert_cache_map_, cfg_.hidden_size, cfg_.moe_intermediate_size / world_,
-              cfg_.experts_nvfp4 ? 16 : 32);
+              cfg_.experts_nvfp4 ? 16 : 32, false, g.direct_packets);
   int accounted = 0;
   std::vector<uint64_t> layer_bytes, layer_reads;
   if (p.layer_stamps) { layer_bytes.resize(p.layers); layer_reads.resize(p.layers); }
@@ -2949,7 +3018,7 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
       }
       for (size_t j = 0; j < hit_experts.size(); ++j)
         hit_experts[j] = expert_cache_map_[accounted].at(p.demands[accounted].ids[j]);
-      expert_cache_->record_native_hits(hit_experts);
+      expert_cache_->record_native_hits(hit_experts, g.direct_packets);
     }
     if (p.profile_publish) {
       const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2970,6 +3039,14 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
   cudaGraphExec_t retired_exec = nullptr;
   bool launched = false;
   try {
+    if (direct_store) {
+      // Queue both the payload dependency and any directory upload on the
+      // launching stream, before handing the backend to the independent gate service.
+      if (g.direct_packets)
+        p.publish(*expert_cache_, expert_cache_map_, cfg_.hidden_size, cfg_.moe_intermediate_size / world_, 32,
+                  false, true, stream_);
+      expert_cache_->set_execution_context(p.service);
+    }
     if (boundary_) boundary_->graph_segment_arm(g.variant);
     expert::DemandReadWindow demand_window(expert_cache_.get());
     DGPP_CUDA_OK(cudaGraphLaunch(g.exec, stream_)); launched = true;
@@ -3075,8 +3152,11 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
           if (ready.projections) { ++p.projection_waves; p.projection_pending += split.down_pending_at_gate; }
           // Submit dirty bindings behind the expert kernels. The release must
           // become visible after both the bindings and the expert outputs.
-          p.publish(*expert_cache_, expert_cache_map_, cfg_.hidden_size, cfg_.moe_intermediate_size / world_,
-                    cfg_.experts_nvfp4 ? 16 : 32, /*pending_experts=*/true);
+          if (!direct_store || g.direct_packets)
+            p.publish(*expert_cache_, expert_cache_map_, cfg_.hidden_size, cfg_.moe_intermediate_size / world_,
+                      cfg_.experts_nvfp4 ? 16 : 32, /*pending_experts=*/true, g.direct_packets);
+          else if (!p.release_mailboxes)
+            DGPP_CUDA_OK(cudaStreamSynchronize(p.service));
           if (p.layer_stamps) {
             layer_bytes[l] = expert_cache_->stats().demand_bytes - bytes_before;
             layer_reads[l] = expert_cache_->read_stats().completed - reads_before;
@@ -3173,9 +3253,10 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
     if (sm12x_projection_mode() && p.passes % 100 == 0)
       DGPP_LOG_INFO("projection waves: {}, down reads outstanding at gate launch: {}", p.projection_waves, p.projection_pending);
   } catch (...) {
-    if (p.release_mailboxes) (void)cudaStreamSynchronize(p.service);
+    if (p.release_mailboxes || direct_store) (void)cudaStreamSynchronize(p.service);
     for (int l = 0; l < p.layers; ++l) __atomic_store_n(&p.demands[l].request, 3u, __ATOMIC_RELEASE);
-    if (launched) (void)cudaStreamSynchronize(stream_);
+    if (launched || direct_store) (void)cudaStreamSynchronize(stream_);
+    if (direct_store) p.published_revision = 0;  // retry rebuilds the complete pinned and device tables
     if (destroy.valid()) {
       try {
         if (!destroy.get()) (void)cudaGraphExecDestroy(retired_exec);

@@ -139,7 +139,7 @@ class GlmMoeLayer {
                      MoeTraceStaging* trace = nullptr, const ReadyRoutes* ready = nullptr);
   // Capturable resident path. A missing binding publishes a demand mailbox;
   // the engine services it on a separate stream before the GPU continues.
-  void enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens,
+  bool enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens,
                             const uint64_t* table, ExpertDemand* demand, cudaStream_t stream,
                             cudaEvent_t before_demand = nullptr, cudaEvent_t after_routed = nullptr, bool resident_wave = false);
   // Publish the current logical-to-physical views and residency before graph
@@ -327,8 +327,8 @@ class GlmMoeLayer {
   // three after them when with_shared) and copies it to d_dst on stream —
   // waiting first, only if the host is kViewRing uploads ahead of the
   // stream, for that entry's previous upload to have executed.
-  void upload_expert_views(MoeExpertView* d_dst, bool with_shared,
-                           cudaStream_t stream, const MoeExpertView* routed = nullptr);
+  size_t upload_expert_views(MoeExpertView* d_dst, bool with_shared, cudaStream_t stream,
+                            const MoeExpertView* routed = nullptr, bool shared_only = false);
   bool prepare_exl3_graph_views(int slot, cudaStream_t stream);
   // The grouped chain shared by enqueue() and enqueue_prefill(): gather,
   // gate/up over the routed segments and the shared segment, swiglu, the
@@ -343,7 +343,9 @@ class GlmMoeLayer {
                             const int32_t* tile_count = nullptr, int tile_cap = 0,
                             bool execute_shared = true, int activation_row = 0,
                             int activation_rows = -1, bool all_prepared = false, bool input_gathered = false,
-                            const MoeExpertView* view_override = nullptr);
+                            const MoeExpertView* view_override = nullptr,
+                            const uint64_t* packet_bindings = nullptr);
+  bool packet_decode(int rows) const;
   // Whether the routed chain's tensor-core launches take the tile list: the
   // wide packed int4 kernel (engine.expert_tile_list = false keeps the max_rows grid).
   bool packq_tile_list() const;

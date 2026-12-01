@@ -158,10 +158,11 @@ target_link_libraries(dgpp_expert_residency PUBLIC Threads::Threads)
 dgpp_set_common(dgpp_expert_residency)
 
 add_library(dgpp_moe_mxfp4_native STATIC src/kernels/moe_mxfp4_native.cu)
-target_link_libraries(dgpp_moe_mxfp4_native PUBLIC CUDA::cudart)
+target_link_libraries(dgpp_moe_mxfp4_native PUBLIC dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_moe_mxfp4_native)
 
-add_library(dgpp_moe_fp4_pack STATIC src/kernels/moe_fp4_pack.cu src/kernels/expert_demand.cu src/kernels/mxfp4_verify.cu)
+add_library(dgpp_moe_fp4_pack STATIC src/kernels/moe_fp4_pack.cu src/kernels/expert_demand.cu
+  src/kernels/mxfp4_verify.cu src/kernels/moe_mx_packet.cu src/kernels/moe_mx_packet_direct.cu)
 target_link_libraries(dgpp_moe_fp4_pack PUBLIC CUDA::cudart)
 dgpp_set_common(dgpp_moe_fp4_pack)
 
@@ -186,6 +187,14 @@ if(DGPP_B12X_AOT_DIR)
       target_sources(dgpp_sm12x_moe PRIVATE "${DGPP_B12X_AOT_DIR}/dgpp_b12x_mxfp4_nibble_fp32_projection.o")
       target_compile_definitions(dgpp_sm12x_moe PRIVATE DGPP_HAVE_B12X_PROJECTIONS=1)
     endif()
+    foreach(suffix IN ITEMS "" "_paired")
+      set(packet_kernel "${DGPP_B12X_AOT_DIR}/dgpp_b12x_mxfp4_direct_codes_fp32${suffix}")
+      if(EXISTS "${packet_kernel}.o" AND EXISTS "${packet_kernel}.h")
+        string(TOUPPER "${suffix}" packet_suffix)
+        target_sources(dgpp_sm12x_moe PRIVATE "${packet_kernel}.o")
+        target_compile_definitions(dgpp_sm12x_moe PRIVATE DGPP_HAVE_B12X_PACKET_CODES${packet_suffix}=1)
+      endif()
+    endforeach()
   endif()
   target_include_directories(dgpp_sm12x_moe SYSTEM PRIVATE "${DGPP_B12X_AOT_DIR}")
   target_link_libraries(dgpp_sm12x_moe PUBLIC "${DGPP_B12X_AOT_DIR}/libcuda_dialect_runtime_static.a" CUDA::cuda_driver)
@@ -194,12 +203,18 @@ endif()
 dgpp_set_common(dgpp_sm12x_moe)
 
 add_library(dgpp_expert_cache_cuda STATIC src/loaders/expert_cache_cuda.cpp)
-target_link_libraries(dgpp_expert_cache_cuda PUBLIC dgpp_expert_residency dgpp_moe_fp4_pack CUDA::cudart)
+target_link_libraries(dgpp_expert_cache_cuda PUBLIC dgpp_expert_residency dgpp_moe_fp4_pack dgpp_moe_mxfp4_native dgpp_device_ranges CUDA::cudart)
 dgpp_set_common(dgpp_expert_cache_cuda)
 
 add_executable(expert_repack_mx apps/expert_repack_mx.cpp)
 target_link_libraries(expert_repack_mx PRIVATE dgpp_moe_fp4_pack dgpp_expert_residency CUDA::cudart)
 dgpp_set_common(expert_repack_mx)
+
+add_library(dgpp_mx_packet_codec STATIC src/loaders/mx_packet_codec.cpp src/loaders/mx_direct_codec.cpp)
+dgpp_set_common(dgpp_mx_packet_codec)
+add_executable(mx_packet_pack apps/mx_packet_pack.cpp)
+target_link_libraries(mx_packet_pack PRIVATE dgpp_mx_packet_codec dgpp_expert_residency OpenSSL::Crypto)
+dgpp_set_common(mx_packet_pack)
 
 # Mechanism diagnostic with optional existing expert GEMV arithmetic.
 add_executable(expert_replay_bench apps/expert_replay_bench.cpp)
@@ -1049,14 +1064,14 @@ if(DGPP_ENABLE_IBV)
             -DOUT=${DGPP_VERSION_HEADER} -DBASE_VERSION=${PROJECT_VERSION}
             -P ${CMAKE_SOURCE_DIR}/cmake/version.cmake
     COMMENT "stamping dgpp_version.hpp")
-  add_dependencies(dgpp_serve_app dgpp_version expert_repack_mx)
+  add_dependencies(dgpp_serve_app dgpp_version expert_repack_mx mx_packet_pack)
   target_include_directories(dgpp_serve_app PRIVATE ${CMAKE_BINARY_DIR}/generated)
   # The install layout (the versioned artifact, scripts/release.sh): the
   # binary finds the CUDA runtime it was built against beside itself, so
   # a node needs the driver, rdma-core, libnl, libstdc++ and (with video
   # enabled) the system FFmpeg runtime libraries.
-  set_target_properties(dgpp_serve_app expert_repack_mx PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
-  install(TARGETS dgpp_serve_app expert_repack_mx RUNTIME DESTINATION bin)
+  set_target_properties(dgpp_serve_app expert_repack_mx mx_packet_pack PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
+  install(TARGETS dgpp_serve_app expert_repack_mx mx_packet_pack RUNTIME DESTINATION bin)
   foreach(_lib cudart cublas cublasLt)
     get_target_property(_loc CUDA::${_lib} IMPORTED_LOCATION)
     if(NOT _loc)
@@ -1436,6 +1451,26 @@ dgpp_set_common(expert_cache_test)
 add_test(NAME expert_cache_test COMMAND expert_cache_test)
 set_tests_properties(expert_cache_test PROPERTIES TIMEOUT 45)
 
+add_executable(mx_packet_codec_test tests/host/mx_packet_codec_test.cpp)
+target_link_libraries(mx_packet_codec_test PRIVATE dgpp_mx_packet_codec)
+dgpp_set_common(mx_packet_codec_test)
+add_test(NAME mx_packet_codec_test COMMAND mx_packet_codec_test)
+
+add_executable(mx_direct_codec_test tests/host/mx_direct_codec_test.cpp)
+target_link_libraries(mx_direct_codec_test PRIVATE dgpp_mx_packet_codec)
+dgpp_set_common(mx_direct_codec_test)
+add_test(NAME mx_direct_codec_test COMMAND mx_direct_codec_test)
+
+add_executable(mx_packet_pool_test tests/host/mx_packet_pool_test.cpp)
+dgpp_set_common(mx_packet_pool_test)
+add_test(NAME mx_packet_pool_test COMMAND mx_packet_pool_test)
+
+add_executable(mx_packet_pool_cache_test tests/host/mx_packet_pool_cache_test.cpp)
+target_link_libraries(mx_packet_pool_cache_test PRIVATE dgpp_expert_residency dgpp_mx_packet_codec)
+add_dependencies(mx_packet_pool_cache_test mx_packet_pack)
+dgpp_set_common(mx_packet_pool_cache_test)
+add_test(NAME mx_packet_pool_cache_test COMMAND mx_packet_pool_cache_test $<TARGET_FILE:mx_packet_pack>)
+
 add_executable(shutdown_watchdog_test tests/host/shutdown_watchdog_test.cpp)
 target_link_libraries(shutdown_watchdog_test PRIVATE Threads::Threads)
 dgpp_set_common(shutdown_watchdog_test)
@@ -1453,6 +1488,30 @@ target_link_libraries(cuda_wait_test PRIVATE CUDA::cudart Threads::Threads)
 dgpp_set_common(cuda_wait_test)
 add_test(NAME cuda_wait_test COMMAND cuda_wait_test)
 set_tests_properties(cuda_wait_test PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 2)
+
+add_executable(moe_mx_packet_test tests/cuda/moe_mx_packet_test.cpp)
+target_link_libraries(moe_mx_packet_test PRIVATE dgpp_moe_fp4_pack dgpp_mx_packet_codec dgpp_expert_residency CUDA::cudart)
+dgpp_set_common(moe_mx_packet_test)
+add_test(NAME moe_mx_packet_test COMMAND moe_mx_packet_test)
+set_tests_properties(moe_mx_packet_test PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 2)
+
+add_executable(mx_packet_cache_test tests/cuda/mx_packet_cache_test.cpp)
+target_link_libraries(mx_packet_cache_test PRIVATE dgpp_expert_cache_cuda CUDA::cudart)
+dgpp_set_common(mx_packet_cache_test)
+
+add_executable(moe_mx_packet_b12x EXCLUDE_FROM_ALL tests/cuda/moe_mx_packet_b12x_bench.cpp)
+target_link_libraries(moe_mx_packet_b12x PRIVATE dgpp_sm12x_moe dgpp_moe_fp4_pack CUDA::cudart)
+dgpp_set_common(moe_mx_packet_b12x)
+
+add_executable(moe_mx_packet_direct_test EXCLUDE_FROM_ALL tests/cuda/moe_mx_packet_direct_test.cpp)
+target_link_libraries(moe_mx_packet_direct_test PRIVATE dgpp_sm12x_moe dgpp_mx_packet_codec CUDA::cudart)
+dgpp_set_common(moe_mx_packet_direct_test)
+
+add_executable(moe_mxfp4_prefill_direct_test tests/cuda/moe_mxfp4_prefill_direct_test.cpp)
+target_link_libraries(moe_mxfp4_prefill_direct_test PRIVATE dgpp_moe_mxfp4_native dgpp_mx_packet_codec dgpp_kernels CUDA::cudart)
+dgpp_set_common(moe_mxfp4_prefill_direct_test)
+add_test(NAME moe_mxfp4_prefill_direct_test COMMAND moe_mxfp4_prefill_direct_test)
+set_tests_properties(moe_mxfp4_prefill_direct_test PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 2)
 
 add_executable(flag_protocol_test tests/cuda/flag_protocol_test.cu)
 target_link_libraries(flag_protocol_test PRIVATE CUDA::cudart)

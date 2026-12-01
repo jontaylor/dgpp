@@ -26,7 +26,9 @@ class ReleasableRange {
   ReleasableRange() = default;
   // Reserves and maps at least `bytes` (rounded up to the granularity),
   // readable and writable by the current device. Throws std::runtime_error.
+  enum class Compression { kDisabled, kRequireGeneric };
   explicit ReleasableRange(size_t bytes);
+  ReleasableRange(size_t bytes, Compression compression);
   ~ReleasableRange();
   ReleasableRange(ReleasableRange&& o) noexcept;
   ReleasableRange& operator=(ReleasableRange&& o) noexcept;

@@ -2,6 +2,8 @@
 // Engine-thread cache ownership. File workers never call the storage backend.
 // Both native cache bindings and reconstructed slots use existing full-expert
 // kernels. Lease retirement protects payload readers through backend ordering.
+#include <algorithm>
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -13,6 +15,7 @@
 
 #include "loaders/expert_read_queue.hpp"
 #include "loaders/expert_pressure.hpp"
+#include "loaders/mx_packet_pool.hpp"
 
 namespace dgpp::expert {
 // Diagnostic A/B escape hatch; enabled by default.
@@ -20,6 +23,21 @@ bool early_demand_enabled();
 // Opt-in: 1 keeps a polling reader; 2 prefers bounded ARM WFET waits.
 bool ready_worker_enabled();
 bool group_reads_enabled();
+enum class PacketDirect : uint8_t { kOff, kV1, kB12x };
+struct PacketSource {
+  const uint8_t* data = nullptr;
+  size_t bytes = 0;  // exact blob length, excluding disk and pool padding
+  std::array<uint64_t, 3> binding(PacketDirect mode) const {
+    return {reinterpret_cast<uintptr_t>(data), bytes, uint64_t(data && mode == PacketDirect::kB12x)};
+  }
+  bool write_binding(uint64_t* w13, uint64_t* w2, PacketDirect mode, bool force) const {
+    const auto words = binding(mode);
+    if (!force && std::equal(words.begin(), words.end(), w13)) return false;
+    std::copy(words.begin(), words.end(), w13);
+    std::copy(words.begin(), words.end(), w2);
+    return true;
+  }
+};
 struct CacheConfig {
   bool operator==(const CacheConfig&) const = default;
   PlannerConfig planner;
@@ -29,6 +47,9 @@ struct CacheConfig {
   // half of each execution slot is charged conversion space for miss waves.
   bool packed_fp4 = false;
   bool mapped_native_decode = false;
+  bool packet_native_admission = false;  // decode once into ordinary native cache extents
+  bool packet_size_classes = false;
+  PacketDirect packet_direct = PacketDirect::kOff;
 };
 struct PagingOptions {
   bool operator==(const PagingOptions&) const = default;
@@ -45,12 +66,19 @@ struct CacheMemory {
   uint64_t staging_bytes = 0, unallocated_bytes = 0;
   uint64_t chunk_scratch_bytes = 0;  // one raw MX chunk for partial-residency migrations
   bool native_mx_image = false;
+  uint64_t packet_native_bytes = 0;  // decoded V2 bytes per packet expert
+  bool packet_native_admission = false;
+  PacketDirect packet_direct = PacketDirect::kOff;
+  PacketPoolLayout packet_pool;
+  uint64_t cache_pool_bytes() const;
+  void set_planner_budget(PlannerConfig& planner) const;
+  bool compressed_packet_pool() const { return packet_native_bytes && !packet_native_admission; }
   bool mx_packed_scales() const { return native_mx_image || chunk_scratch_bytes != 0; }
   uint64_t allocated_bytes() const;
   bool operator==(const CacheMemory&) const = default;
 };
 // Shared preflight formula, before allocating device or staging slabs.
-CacheMemory expert_cache_memory(const StoreIdentity&, const CacheConfig&);
+CacheMemory expert_cache_memory(const StoreIdentity&, const CacheConfig&, const MxPacketSizes& = {});
 
 struct CachedExpert {
   uint32_t layer = 0, expert = 0;
@@ -71,6 +99,7 @@ class ExpertCacheStorage {
   };
   virtual ~ExpertCacheStorage() = default;
   virtual const CacheMemory& memory() const = 0;
+  virtual PacketPoolMap* packet_pool() { return nullptr; }
   virtual void retain(size_t slot, std::span<const uint8_t> bytes) = 0;
   // Every successful reconstruction assembles all chunks before publication.
   // Backends may leave scratch untouched when their consumers read only the
@@ -101,6 +130,8 @@ class ExpertCacheStorage {
   // Metadata only. A layer-ordered graph can publish this address before
   // retention finishes when its next payload read is in the following pass.
   virtual const uint8_t* cache_binding(size_t slot) const { return cache_data(slot); }
+  // Metadata only. Resolve the current physical extent at the point of use.
+  virtual const uint8_t* packet_binding(size_t, size_t) const { throw std::logic_error("packet bindings unsupported"); }
   virtual void join_cache_transfers() { finish(); }
   virtual void move_cache_slot(size_t, size_t) { throw std::logic_error("native cache unsupported"); }
   virtual void native_to_execution(size_t, size_t) { throw std::logic_error("native cache unsupported"); }
@@ -111,6 +142,7 @@ class ExpertCacheStorage {
   virtual void unpack_native_chunk(size_t, const StoreRecord&, size_t) { throw std::logic_error("native cache unsupported"); }
   virtual bool accepts_execution_context(const void*) const { return false; }
   virtual uint64_t completion_wait_ns() const { return 0; }
+  virtual uint64_t packet_decode_records() const { return 0; }
   // Caller must quiesce all payload readers before switching. A paused GPU
   // demand gate is quiescent: it reads metadata only, never expert payloads.
   virtual void set_execution_context(void*) { throw std::logic_error("cache stream switching unsupported"); }
@@ -157,6 +189,7 @@ class ExpertExecutionLease {
   // Prepared native hits already have this layout; reconstructed misses are
   // converted into their separately charged execution-slot region.
   const uint8_t* packed_data() const;
+  PacketSource packet_source() const;
   // Retire readers before reuse, by stream ordering or a backend fence.
   // Explicit release reports failures; destructor failures poison the cache.
   void release();
@@ -171,6 +204,7 @@ class ExpertExecutionLease {
   const uint8_t* native_data_ = nullptr;
   std::optional<size_t> mapped_record_;  // complete native image owned by direct_reads[slot_]
   std::optional<size_t> prepared_extent_;  // admitted extent, fenced after the ready callback
+  PacketSource packet_;
   bool chunked_ = false;
 };
 struct CacheStats {
@@ -187,6 +221,21 @@ struct CacheStats {
   uint64_t native_hits = 0, native_packs = 0, native_unpacks = 0;
   uint64_t direct_native_packed_copies = 0;
   uint64_t direct_native_hits = 0, canonical_unpacks = 0, canonical_unpack_bytes = 0;
+  uint64_t packet_hit_decodes = 0, packet_miss_decodes = 0, packet_decode_records = 0;
+  // Rows count routed assignments (one row selecting six experts counts six).
+  // Graph fields are a subset of the decode totals, from completed all-hit layers.
+  uint64_t packet_direct_decode_experts = 0, packet_direct_decode_rows = 0;
+  uint64_t packet_direct_prefill_experts = 0, packet_direct_prefill_rows = 0;
+  uint64_t packet_direct_graph_experts = 0, packet_direct_graph_rows = 0;
+  uint64_t packet_direct_service_experts = 0, packet_direct_service_rows = 0;
+  uint64_t packet_direct_resident_experts = 0, packet_direct_mapped_experts = 0;
+  // Submitted direct W13/W2 prefill pairs. Bulk groups use one pool reader
+  // fence for the entire resident prefix. Bytes count descriptor H2D copies.
+  uint64_t packet_prefill_w4a8_groups = 0, packet_prefill_w4a8_experts = 0, packet_prefill_w4a8_rows = 0;
+  uint64_t packet_prefill_w4a8_bulk_groups = 0, packet_prefill_w4a8_bulk_experts = 0;
+  uint64_t packet_prefill_w4a8_binding_bytes = 0, packet_prefill_w4a8_view_bytes = 0;
+  uint64_t packet_fallback_decode_expansions = 0, packet_fallback_prefill_expansions = 0;
+  uint64_t packet_fallback_service_expansions = 0;  // subset of decode
   uint64_t canonical_unpack_enqueue_ns = 0, completion_wait_ns = 0;
   uint64_t native_layout_wall_ns = 0, native_layout_copy_bytes = 0;
   uint64_t active_native_leases = 0;
@@ -206,6 +255,8 @@ struct CacheTelemetry {
   ReadStats file;
   CacheMemory memory;
   uint64_t resident_bytes = 0, resident_chunks = 0, total_chunks = 0;
+  uint64_t packet_resident_payload_bytes = 0, packet_resident_native_bytes = 0;
+  PacketPoolUsage packet_pool_usage;
   ResourcePressure pressure;
 };
 
@@ -217,6 +268,8 @@ struct ProjectionReads {
   bool down_pending_at_gate = false;
 };
 using ExecuteProjection = std::function<void(std::span<const uint8_t* const>, ExpertProjection)>;
+// A prefill segment group consumes its V2 bindings together in input order.
+enum class ReadyGrouping { kAvailable, kCompletePacketWave };
 class ExpertCache {
  public:
   // Validates the complete population/floor/budget before invoking factory.
@@ -244,7 +297,7 @@ class ExpertCache {
   uint64_t observations() const;
   // nullptr-style empty lease means bounded execution-slot backpressure.
   // Demand reads wait for completion, using queued prefetch tickets if present.
-  ExpertExecutionLease acquire(size_t expert, bool canonical = false, bool chunk_direct = false);
+  ExpertExecutionLease acquire(size_t expert, bool canonical = false, bool chunk_direct = false, bool prefill = false);
   const ChunkLayout& chunk_layout() const;
   // Reconstruct bounded waves, consuming file completions independently.
   // Callback indices address selected; leases stay valid through the callback.
@@ -254,7 +307,16 @@ class ExpertCache {
   void execute_ready(std::span<const size_t> selected,
       const std::function<void(std::span<const size_t>, std::span<const ExpertExecutionLease>)>& execute,
       ProjectionReads* projections = nullptr, const ExecuteProjection& execute_projection = {}, bool prefill = false,
-      bool graph_layer = false);
+      bool graph_layer = false, ReadyGrouping grouping = ReadyGrouping::kAvailable,
+      PacketDirect consumer = PacketDirect::kOff);
+  // Choose a demand-ordered packet group after priming. A nonzero resident
+  // prefix has no staging/scratch limit and must use execute_resident_packets.
+  size_t packet_prefill_group_size(std::span<const size_t> remaining, size_t wave_capacity,
+      size_t resident_prefix, bool ready_groups, bool ready_prefill) const;
+  // Same callback ownership rules as execute_ready. Resolves current physical
+  // MXD1 bindings and retires the whole pool reader after the last projection.
+  void execute_resident_packets(std::span<const size_t> selected,
+      const std::function<void(std::span<const PacketSource>)>& execute);
   ProjectionReads prime_projections(std::span<const int32_t> ids, std::span<const size_t> mapping);
   bool packed_fp4() const;
   // Borrowed metadata, not a lease. Only usable by a quiescent engine-owned
@@ -265,12 +327,17 @@ class ExpertCache {
   // table walk. Validates all indices before writing any output addresses.
   void prepared_addresses(std::span<const size_t> experts,
                           std::span<const uint8_t*> addresses, bool servicing_graph_layer = false) const;
+  void packet_bindings(std::span<const size_t> experts, std::span<PacketSource> bindings) const;
+  void join_packet_transfers() const;
+  size_t staging_slots() const;
   uint64_t prepared_revision() const;
   // Last change of a native address in this image layer (target or draft).
   uint64_t prepared_layer_revision(uint32_t layer) const;
   void set_execution_context(void* context);
   // Account for GPU-executed native hits after the walk has completed.
-  void record_native_hits(std::span<const size_t> selected);
+  void record_native_hits(std::span<const size_t> selected, bool packet_consumer = false);
+  void record_packet_dispatch(bool prefill, size_t experts, size_t routed_rows, bool graph_service = false);
+  void record_packet_prefill_w4a8(size_t experts, size_t rows, bool bulk, size_t binding_bytes, size_t view_bytes);
   // Prepare a complete routed set before pinning any members. Returns false
   // without changing residency when a member is partial or backend is compact-only.
   bool prepare_resident(std::span<const size_t> experts);

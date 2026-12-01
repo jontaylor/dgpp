@@ -43,6 +43,29 @@ namespace dgpp {
 static bool moe_w4a4_eligible(int hidden, int inter, size_t rows);
 
 namespace {
+int native_mx_prefill_mode() {
+  static const int mode = [] {
+    const char* v = std::getenv("DGPP_MOE_MX_NATIVE_PREFILL");
+    return v ? std::atoi(v) : 0;
+  }();
+  return mode;
+}
+int mx_fused_activation_mode() {
+  static const int mode = [] {
+    const char* v = std::getenv("DGPP_MX_FUSED_ACTIVATION");
+    return v && !std::getenv("DGPP_MOE_CHAIN_DUMP") ? std::atoi(v) : 0;
+  }();
+  return mode;
+}
+bool direct_mx_prefill_schedule() {
+  static const bool matching = [] {
+    const char* tile = std::getenv("DGPP_MOE_MX_NATIVE_TILE_ROWS");
+    const char* stages = std::getenv("DGPP_MOE_MX_NATIVE_STAGES");
+    const char* skip = std::getenv("DGPP_MOE_MX_NATIVE_TAIL_SKIP");
+    return tile && std::atoi(tile) == 128 && (!stages || std::atoi(stages) == 2) && (!skip || skip[0] != '0');
+  }();
+  return matching && native_mx_prefill_mode() == 1 && mx_fused_activation_mode() == 3;
+}
 bool exl3_indexed_rotation() {
   static const bool enabled = [] {
     const char* value = std::getenv("DGPP_EXL3_INDEXED_ROTATION");
@@ -210,7 +233,7 @@ size_t GlmMoeLayer::scratch_bytes(const GlmMoeConfig& cfg, int max_tokens,
   const size_t segs_max = E + 1;
   size_t dev = 0, pin = 0;
   if (decode_slots > 0 && sm12x_moe_enabled(cfg.hidden, cfg.inter, cfg.n_experts, cfg.top_k)) {
-    dev += Sm12xMoe::device_bytes();
+    dev += Sm12xMoe::device_bytes(cfg.packet_direct);
     pin += Sm12xMoe::pinned_bytes();
   }
   dev += M * K * 4 * 2;              // d_ids_, d_weights_
@@ -277,7 +300,7 @@ GlmMoeLayer::GlmMoeLayer(const GlmMoeWeights& weights, const GlmMoeConfig& cfg,
     exl3_gpu_copy_ = host_tables && pageable;
   }
   if (decode_slots > 0 && sm12x_moe_enabled(cfg.hidden, cfg.inter, cfg.n_experts, cfg.top_k))
-    sm12x_moe_ = std::make_unique<Sm12xMoe>(fp4_group_of(w_), cfg.mx_packed_scales);
+    sm12x_moe_ = std::make_unique<Sm12xMoe>(fp4_group_of(w_), cfg.mx_packed_scales, cfg.packet_direct);
   GlmMoeConfig::validate_config(cfg_);
   if (max_tokens_ <= 0)
     throw std::invalid_argument("GlmMoeLayer: max_tokens must be positive");
@@ -1606,7 +1629,6 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
       cache->release_native_leases(leases);
       return;
     }
-    std::vector<GlmFp4Matrix> views(static_cast<size_t>(E) * 3);
     const size_t i_max = static_cast<size_t>(std::max<int64_t>(full.intermediate_size,
         shared ? (w_.shared_nvfp4() ? w_.shared_fp4[0].rows : w_.shared[0].rows) : 0));
     // Local activation reads only the rows produced by this wave. Only
@@ -1656,6 +1678,7 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
     const auto& chunk_layout = cache->chunk_layout();
     const size_t chunks_per_expert = cache->experts().front().records.size();
     const bool native_image = cache->memory().native_mx_image;
+    const bool packet_image = cache->memory().compressed_packet_pool();
     const bool chunk_direct_prefill = !native_image && chunk_direct_enabled && kernel == MoeExpertKernel::kMma &&
         cache->packed_fp4() && !full_batch_activation && chunk_layout.intermediate_size % 64 == 0 &&
         (chunk_layout.intermediate_size & (chunk_layout.intermediate_size-1)) == 0 &&
@@ -1665,7 +1688,7 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
       return value && std::atoi(value) != 0;
     }();
     const size_t staging_buffers = cache->memory().staging_bytes / chunk_layout.record_bytes;
-    const size_t wave_capacity = std::min(std::max<size_t>(1, cache->memory().execution_slots / 2),
+    size_t wave_capacity = std::min(std::max<size_t>(1, cache->memory().execution_slots / 2),
         chunk_direct_prefill ? std::max<size_t>(1, staging_buffers / (2*chunks_per_expert))
                              : static_cast<size_t>(cache->memory().execution_slots));
     std::vector<expert::ExpertExecutionLease> leases;
@@ -1678,6 +1701,16 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
         execution_kernel == MoeExpertKernel::kMma &&
         (format == expert::Format::kMxfp4 || w_.weight_only_fp4 ||
          !moe_w4a4_eligible(cfg_.hidden, cfg_.inter, rows_total));
+    const bool encoded_prefill = cfg_.packet_direct == expert::PacketDirect::kB12x &&
+        direct_prefill && sm12x_moe_ && d_gather_ && tokens > 16 && tokens <= max_tokens_ &&
+        cfg_.hidden == 5120 && full.intermediate_size == 1152 && fp4_group_of(w_) == 32 &&
+        w_.fp4_of(0) && w_.fp4_of(1) && w_.fp4_of(2) && direct_mx_prefill_schedule();
+    static const bool packet_group_enabled = [] {
+      const char* flag = std::getenv("DGPP_MX_PACKET_DIRECT_PREFILL_GROUP");
+      return flag && std::string_view(flag) == "1";
+    }();
+    const bool grouped_packet_prefill = encoded_prefill && packet_image && kernel == MoeExpertKernel::kMma && packet_group_enabled;
+    if (encoded_prefill) wave_capacity = std::min(wave_capacity, cache->staging_slots());
     static const bool resident_first_enabled = [] {
       const char* value = std::getenv("DGPP_MOE_RESIDENT_FIRST");
       return value && std::atoi(value) != 0;
@@ -1732,6 +1765,7 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
       int row = 0;
       for (size_t j = 0; j < active_experts.size(); ++j) {
         const int e = active_experts[j];
+        if (packet_image) routed[j] = cache_experts[e];
         h_segs_[j] = MoeSegment{row, h_counts_[e], e};
         fill[e] = row; row += h_counts_[e];
       }
@@ -1759,7 +1793,9 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
     } else {
       launch_moe_segment(d_ids_, tokens, K, E, d_rows_, d_slot_row_, d_segs_, stream);
     }
-    std::vector<MoeExpertView> prepared_views(direct_prefill ? static_cast<size_t>(E)*3 : 0);
+    std::vector<GlmFp4Matrix> views(grouped_packet_prefill ? 0 : static_cast<size_t>(E)*3);
+    std::vector<MoeExpertView> prepared_views(direct_prefill && !grouped_packet_prefill ? static_cast<size_t>(E)*3 : 0);
+    std::vector<expert::PacketSource> packet_sources(encoded_prefill ? E : 0);
     auto bind_packed = [&](int e, const expert::ExpertExecutionLease& lease) {
       const auto p = moe_fp4_packed_view(const_cast<uint8_t*>(lease.packed_data()),
           cfg_.hidden, static_cast<int>(full.intermediate_size), fp4_group_of(w_), cache->memory().mx_packed_scales());
@@ -1777,31 +1813,113 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
     std::vector<expert::ExpertExecutionLease> native_leases;
     native_leases.reserve(wave_capacity);
     int activation_row = 0;
+    const auto run_group = [&](int first, int end, int wave_rows, int wave_max_rows, bool prepared,
+                               const uint64_t* bindings = nullptr) {
+      const bool execute_shared = end == n_segs && !early_shared;
+      size_t view_bytes = 0;
+      if (!bindings || !grouped_packet_prefill)
+        view_bytes = upload_expert_views(d_views_prefill_, shared, stream, direct_prefill ? prepared_views.data() : nullptr);
+      else if (shared && execute_shared)
+        view_bytes = upload_expert_views(d_views_prefill_, true, stream, nullptr, /*shared_only=*/true);
+      const int first_expert = resident_first ? first : active_experts[first];
+      const int expert_span = resident_first ? end-first : active_experts[end-1] - first_expert + 1;
+      grouped_expert_chain(grouped_decode ? MoeExpertKernel::kMma : execution_kernel, hidden,
+                           d_segs_ + first_expert, expert_span, wave_max_rows,
+                           shared && !grouped_decode ? d_segs_ + E : nullptr, tokens,
+                           grouped_decode ? tk : rows_total, stream, nullptr, nullptr, 0,
+                           execute_shared, ready_groups ? -1 : activation_row,
+                           wave_rows, direct_prefill && prepared, false, nullptr, bindings);
+      activation_row += wave_rows;
+      return view_bytes;
+    };
+    const auto run_encoded_group = [&](int first, int end, bool bulk, const auto& source_at) {
+      int rows = 0, max_rows = 0;
+      for (int j = first; j < end; ++j) {
+        const int e = active_experts[j];
+        packet_sources[e] = source_at(j - first);
+        rows += h_counts_[e];
+        max_rows = std::max(max_rows, h_counts_[e]);
+      }
+      const auto bindings = sm12x_moe_->upload_packet_bindings(packet_sources, stream);
+      const auto view_bytes = run_group(first, end, rows, max_rows, true, bindings.data());
+      if (kernel == MoeExpertKernel::kMma)
+        cache->record_packet_prefill_w4a8(end-first, rows, bulk, bindings.size_bytes(), view_bytes);
+      else cache->record_packet_dispatch(false, end-first, rows);
+      for (int j = first; j < end; ++j) packet_sources[active_experts[j]] = {};
+    };
     for (int wave = 0; wave < n_segs;) {
       const int first = wave;
-      int end = resident_first && wave == 0 && resident_count
+      const bool resident_group = resident_first && wave == 0 && resident_count && (!packet_image || grouped_packet_prefill);
+      const bool bulk_packet = resident_group && packet_image;
+      int end = resident_group
           ? static_cast<int>(resident_count)
           : wave + static_cast<int>(std::min(wave_capacity, static_cast<size_t>(n_segs - wave)));
-      if (ready_groups) {
-        if (!(wave == 0 && resident_count)) {
-          const int scan_end = std::min(n_segs, first + static_cast<int>(2*wave_capacity));
-          if (group_reads) submit_group(first, wave_capacity);
-          else for (int j = first; j < scan_end; ++j)
-            (void)read_ahead(cache_experts[static_cast<size_t>(active_experts[j])]);
-          const auto ready_end = std::stable_partition(active_experts.begin() + first,
-              active_experts.begin() + scan_end, [&](int e) {
-                return cache->demand_ready(cache_experts[static_cast<size_t>(e)]);
-              });
+      if (ready_groups && !resident_group) {
+        const int scan_end = std::min(n_segs, first + static_cast<int>(2*wave_capacity));
+        if (group_reads) submit_group(first, wave_capacity);
+        else for (int j = first; j < scan_end; ++j)
+          (void)read_ahead(cache_experts[static_cast<size_t>(active_experts[j])]);
+        if (!packet_image) {
+          const auto from = active_experts.begin() + first, to = active_experts.begin() + scan_end;
+          const auto is_ready = [&](int e) { return cache->demand_ready(cache_experts[e]); };
+          // Packet arms may shorten a group, but a later file completion must
+          // not jump an earlier demand when these experts compete for a slot.
+          const auto ready_end = cache->memory().packet_native_bytes
+              ? std::find_if_not(from, to, is_ready) : std::stable_partition(from, to, is_ready);
           const size_t ready = static_cast<size_t>(ready_end - (active_experts.begin() + first));
           // If none are ready, wait for the earliest queued expert. Otherwise
           // launch a useful bounded group without waiting for its successors.
           end = first + static_cast<int>(std::min(wave_capacity, std::max<size_t>(1, ready)));
         }
+      }
+      if (packet_image) {
+        // Normal prefill primes the bounded wave before checking its ready
+        // successors. Ready groups already primed their scan window above.
+        if (!ready_groups && !bulk_packet) submit_group(first, static_cast<size_t>(end-first));
+        end = first + static_cast<int>(cache->packet_prefill_group_size(std::span(routed).subspan(first),
+            wave_capacity, bulk_packet ? resident_count : 0, ready_groups, direct_prefill && ready_prefill));
+      }
+      if (ready_groups) {
         for (int j = first; j < end; ++j) h_segs_[j] = original_segments[active_experts[j]];
         DGPP_CUDA_OK(cudaMemcpyAsync(d_segs_ + first, h_segs_ + first,
             static_cast<size_t>(end-first)*sizeof(MoeSegment), cudaMemcpyHostToDevice, stream));
       }
-      submit_group(first, static_cast<size_t>(end-first));
+      if (!packet_image || (ready_groups && !bulk_packet)) submit_group(first, static_cast<size_t>(end-first));
+      if (packet_image) {
+        const auto group = std::span(routed).subspan(first, end-first);
+        if (bulk_packet) {
+          cache->execute_resident_packets(group, [&](auto sources) {
+            run_encoded_group(first, end, true, [&](size_t j) { return sources[j]; });
+          });
+        } else cache->execute_ready(group, [&](auto inputs, auto ready) {
+          if (encoded_prefill) {
+            // kCompletePacketWave delivers this whole segment slice in input order.
+            run_encoded_group(first, end, false, [&](size_t j) { return ready[j].packet_source(); });
+            return;
+          }
+          int rows = 0, max_rows = 0;
+          for (size_t i = 0; i < inputs.size(); ++i) {
+            const int e = active_experts[first+inputs[i]];
+            if (direct_prefill) bind_packed(e, ready[i]);
+            else {
+              const auto matrices = expert::execution_matrices(ready[i], full, format);
+              if (i == 0)
+                for (int entry = 0; entry < E; ++entry)
+                  std::copy(matrices.begin(), matrices.end(), views.begin() + static_cast<size_t>(entry)*3);
+              std::copy(matrices.begin(), matrices.end(), views.begin() + static_cast<size_t>(e)*3);
+            }
+            rows += h_counts_[e];
+            max_rows = std::max(max_rows, h_counts_[e]);
+          }
+          w_.experts_fp4 = direct_prefill ? original.experts_fp4 : views.data();
+          if (!direct_prefill) check_expert_geometry();
+          run_group(first, end, rows, max_rows, true);
+        }, nullptr, {}, kernel == MoeExpertKernel::kMma, false, expert::ReadyGrouping::kCompletePacketWave,
+           encoded_prefill ? expert::PacketDirect::kB12x : expert::PacketDirect::kOff);
+        submit_group(static_cast<size_t>(end), wave_capacity);
+        wave = end;
+        continue;
+      }
       // Full resident chunks need only one conversion to the direct layout.
       // Do it before this wave owns any scratch/native leases: preparation
       // relocates cache slots and uses the existing reconstruction reservation.
@@ -1886,23 +2004,12 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
         wave_rows += h_counts_[e];
         wave_max_rows = std::max(wave_max_rows, h_counts_[e]);
       }
-      // Paged source descriptors carry geometry only. Both layouts in the
-      // device table above are bound to live leases, never source pointers.
       w_.experts_fp4 = direct_prefill ? original.experts_fp4 : views.data();
       if (!direct_prefill) check_expert_geometry();
       // All current-group sources are owned. Reserving the next group can
       // no longer steal a destination needed to make the current group run.
       submit_group(static_cast<size_t>(end), wave_capacity);
-      upload_expert_views(d_views_prefill_, shared, stream, direct_prefill ? prepared_views.data() : nullptr);
-      const int first_expert = resident_first ? first : active_experts[first];
-      const int expert_span = resident_first ? end-first : active_experts[end-1] - first_expert + 1;
-      grouped_expert_chain(grouped_decode ? MoeExpertKernel::kMma : execution_kernel, hidden,
-                           d_segs_ + first_expert, expert_span, wave_max_rows,
-                           shared && !grouped_decode ? d_segs_ + E : nullptr, tokens,
-                           grouped_decode ? tk : rows_total, stream, nullptr, nullptr, 0,
-                           end == n_segs && !early_shared, ready_groups ? -1 : activation_row,
-                           wave_rows, direct_prefill && (leases.empty() || native_image));
-      activation_row += wave_rows;
+      run_group(first, end, wave_rows, wave_max_rows, leases.empty() || native_image);
       cache->release_native_leases(native_leases);
       native_leases.clear();
       for (auto& lease : leases) lease.release();
@@ -1933,7 +2040,11 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
   accumulate_grouped(out_bf16, out_f32, shared_row0, tokens, stream);
 }
 
-void GlmMoeLayer::enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens,
+bool GlmMoeLayer::packet_decode(int rows) const {
+  return cfg_.packet_direct != expert::PacketDirect::kOff && cfg_.swiglu_limit == 10.f &&
+      sm12x_moe_ && sm12x_moe_->supports_packet(rows);
+}
+bool GlmMoeLayer::enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens,
     const uint64_t* table, ExpertDemand* demand, cudaStream_t stream,
     cudaEvent_t before_demand, cudaEvent_t after_routed, bool resident_wave) {
   if (!sm12x_moe_ || tokens > decode_slots_ || !shared_lane_takes(true, tokens) ||
@@ -1975,14 +2086,18 @@ void GlmMoeLayer::enqueue_paged_device(const uint16_t* hidden, uint16_t* out, in
   // The shared slots are disjoint from routed slots on both execution paths.
   if (!route_first) route(hidden, tokens, stream, d_router_counters_);
   if (before_demand) DGPP_CUDA_OK(cudaEventRecord(before_demand, stream));
+  const bool encoded = packet_decode(tokens);
+  if (encoded && resident_wave) throw std::logic_error("direct graph requires complete-layer miss service");
+  if (!encoded && cfg_.packet_direct != expert::PacketDirect::kOff) table = sm12x_moe_->native_miss_table();
   const auto* verify_input = sm12x_moe_->prepare_verify_input(hidden, tokens, stream);
-  sm12x_moe_->prepare_device(table, d_ids_, demand, tokens, stream, resident_wave);
+  sm12x_moe_->prepare_device(table, d_ids_, demand, tokens, stream, resident_wave, encoded);
   sm12x_moe_->run(hidden, d_ids_, d_weights_, d_slot_down_, tokens, stream, table,
-                   expert::ExpertProjection::kAll, verify_input);
+                   expert::ExpertProjection::kAll, verify_input, encoded);
   if (resident_wave) launch_expert_resident_gate(demand, stream);
   if (after_routed) DGPP_CUDA_OK(cudaEventRecord(after_routed, stream));
   DGPP_CUDA_OK(cudaStreamWaitEvent(stream, sh_lane_join_));
   launch_moe_slot_accum(out, d_slot_down_, d_weights_, tokens, H, K, stream);
+  return encoded;
 }
 
 void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int tokens,
@@ -2101,9 +2216,12 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
   // before admitting misses, which may relocate their cache slots.
   std::vector<size_t> complete, missing;
   std::vector<int> complete_ids;
+  // Packet residents require bounded V2 scratch just like streamed inputs.
+  // The ready executor can decode a whole resident wave in a single launch.
+  const bool packets = cache.memory().compressed_packet_pool();
   for (size_t j = 0; j < routed.size(); ++j) {
     const auto e = routed[j];
-    if (cache.residency().chunks[e] == cache.experts()[e].records.size()) {
+    if (!packets && cache.residency().chunks[e] == cache.experts()[e].records.size()) {
       complete.push_back(e);
       complete_ids.push_back(active_experts[j]);
     } else missing.push_back(j);
@@ -2139,21 +2257,38 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
     const char* value = std::getenv("DGPP_MOE_ASYNC_MISSES");
     return value && std::atoi(value) != 0;
   }();
-  if ((independent_ready || projections) && !missing.empty()) {
+  if ((packets || independent_ready || projections) && !missing.empty()) {
     std::vector<size_t> selected;
     for (auto j : missing) selected.push_back(routed[j]);
+    const bool encoded = packets && packet_decode(tokens);
+    std::vector<expert::PacketSource> sources(encoded ? E : 0);
     cache.execute_ready(selected, [&](std::span<const size_t> inputs,
                                      std::span<const expert::ExpertExecutionLease> leases) {
       std::vector<int> ids;
+      int routed_rows = 0;
       for (size_t i = 0; i < inputs.size(); ++i) {
-        const auto* data = leases[i].packed_data();
-        if (!i) std::fill(addresses.begin(), addresses.end(), data);
         const int id = active_experts[missing[inputs[i]]];
-        addresses[static_cast<size_t>(id)] = data;
+        if (encoded) {
+          const auto source = leases[i].packet_source();
+          if (!i) std::fill(sources.begin(), sources.end(), source);
+          sources[id] = source;
+          routed_rows += h_counts_[id];
+        } else {
+          const auto* data = leases[i].packed_data();
+          if (!i) std::fill(addresses.begin(), addresses.end(), data);
+          addresses[id] = data;
+        }
         ids.push_back(id);
       }
-      sm12x_moe_->prepare(h_ids_, addresses, tokens, stream, ids);
-      run_wave();
+      if (encoded) {
+        sm12x_moe_->prepare(h_ids_, {}, tokens, stream, ids, sources);
+        sm12x_moe_->run(hidden, d_ids_, d_weights_, slots, tokens, stream, nullptr,
+                        expert::ExpertProjection::kAll, nullptr, true);
+        cache.record_packet_dispatch(prefill, ids.size(), routed_rows, graph_finishes);
+      } else {
+        sm12x_moe_->prepare(h_ids_, addresses, tokens, stream, ids);
+        run_wave();
+      }
     }, projections, [&](std::span<const uint8_t* const> packed, expert::ExpertProjection part) {
       if (part == expert::ExpertProjection::kGateUp) {
         std::vector<int> ids;
@@ -2166,7 +2301,7 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
         sm12x_moe_->prepare(h_ids_, addresses, tokens, stream, ids);
       }
       run_wave(part);
-    }, prefill, graph_finishes);
+    }, prefill, graph_finishes, expert::ReadyGrouping::kAvailable, encoded ? cfg_.packet_direct : expert::PacketDirect::kOff);
     finish();
     return;
   }
@@ -2234,9 +2369,10 @@ void GlmMoeLayer::accumulate_grouped(uint16_t* out_bf16, float* out_f32, int sha
                                  static_cast<int>(H), stream);
 }
 
-void GlmMoeLayer::upload_expert_views(MoeExpertView* d_dst, bool with_shared,
-                                      cudaStream_t stream, const MoeExpertView* routed) {
+size_t GlmMoeLayer::upload_expert_views(MoeExpertView* d_dst, bool with_shared, cudaStream_t stream,
+                                       const MoeExpertView* routed, bool shared_only) {
   const int E = cfg_.n_experts;
+  const size_t first = shared_only ? static_cast<size_t>(E) * 3 : 0;
   const int slot = view_ring_next_;
   view_ring_next_ = (view_ring_next_ + 1) % kViewRing;
   // The entry's previous upload must have executed before the fill
@@ -2245,7 +2381,7 @@ void GlmMoeLayer::upload_expert_views(MoeExpertView* d_dst, bool with_shared,
   if (view_ring_armed_[slot])
     DGPP_CUDA_OK(cudaEventSynchronize(view_ring_event_[slot]));
   MoeExpertView* h = h_view_ring_ + static_cast<size_t>(slot) * view_table_entries_;
-  for (size_t i = 0; i < static_cast<size_t>(E) * 3; ++i)
+  for (size_t i = first; i < static_cast<size_t>(E) * 3; ++i)
     h[i] = routed ? routed[i] : routed_view(w_, i, exl3_cache_);
   size_t n = static_cast<size_t>(E) * 3;
   if (with_shared) {
@@ -2256,10 +2392,12 @@ void GlmMoeLayer::upload_expert_views(MoeExpertView* d_dst, bool with_shared,
                                                             : MoeExpertView::of(w_.shared[w]);
     n += 3;
   }
-  DGPP_CUDA_OK(cudaMemcpyAsync(d_dst, h, n * sizeof(MoeExpertView),
+  const size_t bytes = (n - first) * sizeof(MoeExpertView);
+  DGPP_CUDA_OK(cudaMemcpyAsync(d_dst + first, h + first, bytes,
                                cudaMemcpyHostToDevice, stream));
   DGPP_CUDA_OK(cudaEventRecord(view_ring_event_[slot], stream));
   view_ring_armed_[slot] = true;
+  return bytes;
 }
 
 bool GlmMoeLayer::packq_tile_list() const {
@@ -2909,7 +3047,7 @@ void GlmMoeLayer::grouped_expert_chain(MoeExpertKernel kernel, const uint16_t* h
                                        cudaStream_t stream, const MoeTile* tiles,
                                        const int32_t* tile_count, int tile_cap, bool execute_shared,
                                        int activation_row, int activation_rows, bool all_prepared, bool input_gathered,
-                                       const MoeExpertView* view_override) {
+                                       const MoeExpertView* view_override, const uint64_t* packet_bindings) {
   const MoeExpertView* views = view_override ? view_override : d_views_prefill_;
   const int H = static_cast<int>(cfg_.hidden);
   const bool fp4 = w_.nvfp4();
@@ -2969,10 +3107,7 @@ void GlmMoeLayer::grouped_expert_chain(MoeExpertKernel kernel, const uint16_t* h
     fp4_tiles = d_tiles_;
   }
   const size_t I_max = static_cast<size_t>(std::max(I_r, I_s));
-  static const int native_mode = [] {
-    const char* v = std::getenv("DGPP_MOE_MX_NATIVE_PREFILL");
-    return v ? std::atoi(v) : 0;
-  }();
+  const int native_mode = native_mx_prefill_mode();
   const bool native_mx = native_mode && fp4 && fp4_group == 32 &&
       kernel == MoeExpertKernel::kMma && tokens > 16 && n_segs > 0 &&
       H % 64 == 0 && I_r % 64 == 0;
@@ -2988,15 +3123,13 @@ void GlmMoeLayer::grouped_expert_chain(MoeExpertKernel kernel, const uint16_t* h
   auto* native_down_scales = native_scratch ? native_down + down_bytes : nullptr;
   const bool native_gate_on = native_mx && native_scratch && native_mode != 3;
   const bool native_down_on = native_mx && native_scratch && native_mode != 2;
-  static const int mx_activation_mode = [] {
-    const char* v = std::getenv("DGPP_MX_FUSED_ACTIVATION");
-    return v && !std::getenv("DGPP_MOE_CHAIN_DUMP") ? std::atoi(v) : 0;
-  }();
+  const int mx_activation_mode = mx_fused_activation_mode();
   const int fuse_mx_blocks = mx_activation_mode == 1 ? 96 : 384;
   const bool fused_mx = mx_activation_mode >= 1 && mx_activation_mode <= 3 && native_down_on &&
                         w_.fp4_of(2) && !packq;
   const bool mx_gate_up = mx_activation_mode == 3 && all_prepared && fused_mx && native_gate_on &&
                           w_.fp4_of(0) && w_.fp4_of(1);
+  if (packet_bindings && !mx_gate_up) throw std::logic_error("direct packet prefill requires both native projections");
   if (native_gate_on && !native_hidden_ready_) {
     for (int first = 0; first < tokens; first += 65535) {
       const int count = std::min(65535, tokens - first);
@@ -3230,7 +3363,10 @@ void GlmMoeLayer::grouped_expert_chain(MoeExpertKernel kernel, const uint16_t* h
         if (capacity <= tiles_cap_ && int64_t(ns) * ((mr + 127) / 128) >= 8LL * capacity)
           compact_capacity = capacity;
       }
-      launch_moe_mxfp4_native_f32(native_down, native_down_scales, sg, ns, mr,
+      if (packet_bindings)
+        launch_moe_mxfp4_direct_down(native_down, native_down_scales, sg, ns, mr, packet_bindings + cfg_.n_experts*3,
+            d_down_, H, H, k, stream, nullptr, d_tiles_, d_tile_count_, compact_capacity);
+      else launch_moe_mxfp4_native_f32(native_down, native_down_scales, sg, ns, mr,
           views, 2, d_down_, H, H, k, stream, nullptr, d_tiles_, d_tile_count_, compact_capacity);
     } else if (mma && fp4_w)
       launch_moe_grouped_mma_fp4_f32(d_act_, I_max, sg, ns, mr, split, views, 2, d_down_,
@@ -3251,7 +3387,10 @@ void GlmMoeLayer::grouped_expert_chain(MoeExpertKernel kernel, const uint16_t* h
   // default (2026-09-30, session P: level to +1 % on the fabric against
   // two launches — the activation re-gather is not what bounds the kernel).
   const bool paired = packq && mma && g_expert_gemm_pair && routed_bits == 4 && !a8;
-  if (mx_gate_up)
+  if (packet_bindings)
+    launch_moe_mxfp4_direct_gate_up(native_gate, native_gate_scales, segs, n_segs, max_rows,
+        packet_bindings, I_r, H, d_rows_, cfg_.swiglu_limit, native_down, native_down_scales, stream);
+  else if (mx_gate_up)
     launch_moe_mxfp4_packed_gate_up(native_gate, native_gate_scales, segs, n_segs, max_rows,
                                     views, I_r, H, d_rows_, cfg_.swiglu_limit,
                                     native_down, native_down_scales, stream);

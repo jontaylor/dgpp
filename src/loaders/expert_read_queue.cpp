@@ -126,12 +126,14 @@ struct ReadQueueImpl {
         throw std::overflow_error("expert read queue: record exceeds host address space");
       pool->slot_bytes = std::max(pool->slot_bytes, static_cast<size_t>(r.layout.record_bytes));
     }
+    if (store->identity().mx_packet) pool->slot_bytes = store->packet_sizes().staging_slot_bytes();
     if (!pool->slot_bytes || cfg.buffers > cfg.staging_budget_bytes / pool->slot_bytes)
       throw std::invalid_argument("expert read queue: staging reservation exceeds budget");
     counters.staging_reserved = cfg.buffers * pool->slot_bytes;
     pool->buffers.reserve(cfg.buffers);
     pool->free.reserve(cfg.buffers);
-    const size_t alignment = std::max(cfg.adjacent_records, cfg.prefill_adjacent_records) > 1 ? store->vector_alignment() : 4096;
+    const bool host_aligned = store->identity().mx_packet || std::max(cfg.adjacent_records, cfg.prefill_adjacent_records) > 1;
+    const size_t alignment = host_aligned ? store->vector_alignment() : 4096;
     for (size_t b = 0; b < cfg.buffers; ++b) {
       void* data = nullptr;
       if (::posix_memalign(&data, alignment, pool->slot_bytes) != 0)

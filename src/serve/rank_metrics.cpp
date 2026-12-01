@@ -77,6 +77,47 @@ void write_rank_metrics(prom::Writer& w, const RankIdentity& id,
     w.counter("dgpp_rank_expert_file_read_bytes_total", "Returned expert-image file bytes including padding; NOT physical NVMe bytes.", x.file.returned_bytes, labels);
     w.counter("dgpp_rank_expert_file_read_calls_total", "Expert-image read syscalls, including short reads and failures.", x.file.calls, labels);
     w.counter("dgpp_rank_expert_file_read_failures_total", "Failed expert-image reads or checksum checks.", x.file.failures, labels);
+    if (x.memory.packet_native_bytes) {
+      w.gauge("dgpp_rank_expert_packet_pool_bytes", "Device bytes reserved for persistent expert slots.", static_cast<double>(x.memory.cache_pool_bytes()), labels);
+      if (x.memory.packet_pool.enabled()) {
+        const auto& p = x.memory.packet_pool;
+        const auto& u = x.packet_pool_usage;
+        w.gauge("dgpp_rank_expert_packet_small_slots", "Physical small slots reserved.", int64_t{p.small_slots}, labels);
+        w.gauge("dgpp_rank_expert_packet_large_slots", "Physical large slots reserved.", int64_t{p.large_slots}, labels);
+        w.gauge("dgpp_rank_expert_packet_small_slot_bytes", "Small slot stride in bytes.", int64_t{p.small_stride}, labels);
+        w.gauge("dgpp_rank_expert_packet_large_slot_bytes", "Large slot stride in bytes.", int64_t{p.large_stride}, labels);
+        w.gauge("dgpp_rank_expert_packet_small_slots_used", "Occupied physical small slots.", static_cast<double>(u.small_live), labels);
+        w.gauge("dgpp_rank_expert_packet_large_slots_used", "Occupied physical large slots.", static_cast<double>(u.large_live), labels);
+        w.counter("dgpp_rank_expert_packet_relocations_total", "Small blobs relocated to admit a large blob.", u.relocations, labels);
+        w.counter("dgpp_rank_expert_packet_relocation_bytes_total", "Payload bytes copied device to device for packet slot relocation.", u.relocation_bytes, labels);
+      }
+      w.counter("dgpp_rank_expert_packet_decode_records_total", "Expert records submitted to the GPU packet decoder, including cache initialization.", c.packet_decode_records, labels);
+      w.counter("dgpp_rank_expert_packet_hit_decodes_total", "Resident compressed expert records submitted for execution after a cache hit.", c.packet_hit_decodes, labels);
+      w.counter("dgpp_rank_expert_packet_miss_decodes_total", "Expert records reconstructed for execution after a packet cache miss.", c.packet_miss_decodes, labels);
+      if (x.memory.packet_direct != expert::PacketDirect::kOff) {
+        w.counter("dgpp_rank_expert_packet_direct_decode_experts_total", "Direct compressed expert executions during decode.", c.packet_direct_decode_experts, labels);
+        w.counter("dgpp_rank_expert_packet_direct_decode_rows_total", "Routed rows consumed directly from compressed weights during decode.", c.packet_direct_decode_rows, labels);
+        w.counter("dgpp_rank_expert_packet_direct_prefill_experts_total", "Direct compressed expert executions during prefill.", c.packet_direct_prefill_experts, labels);
+        w.counter("dgpp_rank_expert_packet_direct_prefill_rows_total", "Routed rows consumed directly from compressed weights during prefill.", c.packet_direct_prefill_rows, labels);
+        w.counter("dgpp_rank_expert_packet_direct_graph_experts_total", "Direct compressed expert executions on graph hits.", c.packet_direct_graph_experts, labels);
+        w.counter("dgpp_rank_expert_packet_direct_service_experts_total", "Direct compressed expert executions in graph miss service.", c.packet_direct_service_experts, labels);
+        w.counter("dgpp_rank_expert_packet_direct_mapped_experts_total", "Direct executions using mapped compressed input.", c.packet_direct_mapped_experts, labels);
+        w.counter("dgpp_rank_expert_packet_direct_resident_experts_total", "Direct executions using compressed pool slots.", c.packet_direct_resident_experts, labels);
+        w.counter("dgpp_rank_expert_packet_fallback_decode_expansions_total", "Full native records materialized for ordinary decode with a direct reader enabled.", c.packet_fallback_decode_expansions, labels);
+        w.counter("dgpp_rank_expert_packet_fallback_prefill_expansions_total", "Full native records materialized for ordinary prefill with a direct reader enabled.", c.packet_fallback_prefill_expansions, labels);
+        if (x.memory.packet_direct == expert::PacketDirect::kB12x) {
+          w.counter("dgpp_rank_expert_packet_prefill_w4a8_groups_total", "Direct W4A8 gate/up and down groups submitted for prefill.", c.packet_prefill_w4a8_groups, labels);
+          w.counter("dgpp_rank_expert_packet_prefill_w4a8_experts_total", "Routed experts in direct W4A8 prefill groups.", c.packet_prefill_w4a8_experts, labels);
+          w.counter("dgpp_rank_expert_packet_prefill_w4a8_rows_total", "Routed assignments in direct W4A8 prefill groups.", c.packet_prefill_w4a8_rows, labels);
+          w.counter("dgpp_rank_expert_packet_prefill_w4a8_bulk_groups_total", "Direct W4A8 prefill groups submitted under one resident lease.", c.packet_prefill_w4a8_bulk_groups, labels);
+          w.counter("dgpp_rank_expert_packet_prefill_w4a8_bulk_experts_total", "Resident experts submitted in those direct W4A8 prefill groups.", c.packet_prefill_w4a8_bulk_experts, labels);
+          w.counter("dgpp_rank_expert_packet_prefill_w4a8_binding_bytes_total", "Bytes of packet bindings uploaded to the GPU for direct W4A8 prefill.", c.packet_prefill_w4a8_binding_bytes, labels);
+          w.counter("dgpp_rank_expert_packet_prefill_w4a8_view_bytes_total", "Bytes of ordinary expert descriptors uploaded to the GPU for direct W4A8 prefill.", c.packet_prefill_w4a8_view_bytes, labels);
+        }
+      }
+      w.gauge("dgpp_rank_expert_packet_resident_payload_bytes", "Encoded payload bytes held in resident packet slots, excluding slot padding.", static_cast<double>(x.packet_resident_payload_bytes), labels);
+      w.gauge("dgpp_rank_expert_packet_resident_native_bytes", "Native weight and scale bytes represented by the resident experts.", static_cast<double>(x.packet_resident_native_bytes), labels);
+    }
     w.counter("dgpp_rank_expert_read_wait_seconds_total", "Engine wait on expert read tickets; includes queueing, not a device-I/O clock.", static_cast<double>(c.read_wait_ns) / 1e9, labels);
     w.counter("dgpp_rank_expert_reconstruction_wall_seconds_total", "Successful reconstruction wall time excluding file-ticket waits; includes CPU work and completion fences, not GPU-only time.", static_cast<double>(c.reconstruction_wall_ns) / 1e9, labels);
     w.counter("dgpp_rank_expert_cached_copy_bytes_total", "Useful bytes copied from resident chunks into completed execution slots; excludes zeroing and allocation padding.", c.cached_copy_bytes, labels);

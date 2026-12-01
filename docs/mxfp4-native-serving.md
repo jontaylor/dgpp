@@ -6,6 +6,9 @@ This carries the [weight-prefetch findings](mxfp4-kernel-attribution.md)
 into a serving-capable expert backend. The comparisons are focused C1
 screens on two GB10 Sparks, not new deployment campaign rows.
 
+Compressed expert stores can supply the prepared W13/S13 and W2/S2 bytes
+before the first projection. [MXFP4 packet format and verification](mxfp4-packet-decoder.md)
+
 ## Implemented paths
 
 `DGPP_MOE_MX_NATIVE_PREFILL=1` selects native E4M3-activation/MXFP4-weight

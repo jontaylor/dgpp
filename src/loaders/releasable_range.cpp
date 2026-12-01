@@ -3,6 +3,7 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,21 +32,29 @@ CUmemAllocationProp device_prop() {
 
 }  // namespace
 
-size_t ReleasableRange::granularity() {
-  const CUmemAllocationProp prop = device_prop();
+static size_t allocation_granularity(const CUmemAllocationProp& prop) {
   size_t g = 0;
   ok(cuMemGetAllocationGranularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity query");
   if (g == 0) throw std::runtime_error("releasable range: zero granularity");
   return g;
 }
 
-ReleasableRange::ReleasableRange(size_t bytes) {
+size_t ReleasableRange::granularity() { return allocation_granularity(device_prop()); }
+
+ReleasableRange::ReleasableRange(size_t bytes)
+    : ReleasableRange(bytes, Compression::kDisabled) {}
+
+ReleasableRange::ReleasableRange(size_t bytes, Compression compression) {
   if (bytes == 0) throw std::invalid_argument("releasable range: zero bytes");
   // The runtime's primary context must be current on this thread before the
   // driver API is used beside it.
   cudaFree(nullptr);
-  const CUmemAllocationProp prop = device_prop();
-  const size_t g = granularity();
+  auto prop = device_prop();
+  if (compression == Compression::kRequireGeneric)
+    prop.allocFlags.compressionType = CU_MEM_ALLOCATION_COMP_GENERIC;
+  const size_t g = allocation_granularity(prop);
+  if (bytes > std::numeric_limits<size_t>::max() - (g - 1))
+    throw std::overflow_error("releasable range: allocation size overflow");
   const size_t size = (bytes + g - 1) / g * g;
   CUdeviceptr va = 0;
   ok(cuMemAddressReserve(&va, size, 0, 0, 0), "address reserve");
@@ -54,6 +63,16 @@ ReleasableRange::ReleasableRange(size_t bytes) {
   if (r != CUDA_SUCCESS) {
     cuMemAddressFree(va, size);
     ok(r, "physical allocation");
+  }
+  if (compression == Compression::kRequireGeneric) {
+    CUmemAllocationProp actual{};
+    r = cuMemGetAllocationPropertiesFromHandle(&actual, handle);
+    if (r != CUDA_SUCCESS || actual.allocFlags.compressionType != CU_MEM_ALLOCATION_COMP_GENERIC) {
+      cuMemRelease(handle);
+      cuMemAddressFree(va, size);
+      ok(r, "query granted compression");
+      throw std::runtime_error("releasable range: driver declined generic compression");
+    }
   }
   r = cuMemMap(va, size, 0, handle, 0);
   if (r == CUDA_SUCCESS) {

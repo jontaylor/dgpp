@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -55,6 +56,7 @@
 #include "models/glm/moe_reference.hpp"
 #include "models/quant_matrix.hpp"
 #include "loaders/expert_cache_cuda.hpp"
+#include "loaders/mx_packet_format.hpp"
 #include "scale_gemm_test_helpers.hpp"
 
 namespace {
@@ -4391,6 +4393,135 @@ DGPP_TEST(moe_b12x_projection_preserves_masked_slots) {
 DGPP_TEST(moe_b12x_mx_nibble_cache_matches_byte_scales) { check_b12x_paging(32, true); }
 #endif
 DGPP_TEST(moe_b12x_mxfp4_paging_uses_identical_miss_and_native_arithmetic) { check_b12x_paging(32); }
+
+DGPP_TEST(moe_mxd1_prefill_resident_group_matches_native_fold) {
+  using namespace dgpp::expert;
+  const char* native_path = std::getenv("DGPP_TEST_NATIVE_MX_IMAGE");
+  if (!native_path) dgpp::test::skip("requires a complete rank native V2 image and its .mxpacket.direct sidecar");
+  const std::string packet_path = std::string(native_path) + ".mxpacket.direct";
+  dgpp::mx_packet::ArchiveHeader h{};
+  require(bool(std::ifstream(packet_path, std::ios::binary).read(reinterpret_cast<char*>(&h), sizeof(h))),
+          "read MXD1 rank header");
+  constexpr int H = 5120, I = 1152, E = 384, K = 6, M = 129;
+  require(h.hidden == H && h.intermediate == I && h.record_count >= E, "rank fixture geometry");
+  constexpr std::array<int,10> active{0,11,23,63,128,172,245,299,340,383};
+  auto c = make_small_case(1, H, I, 1, M, 9127, true, false, 0, 32);
+  // Five experts on every row, plus one of five sparse IDs. Four of these
+  // have one row each and can change M16/M128 tile family when regrouped.
+  c.host_w.router_gate.assign(size_t(E)*H, 0);
+  c.host_w.router_bias.assign(E, -100.f);
+  for (int i = 0; i < 10; ++i) {
+    c.host_w.router_bias[active[i]] = i < 5 ? 4.f : 0.f;
+    if (i >= 5) c.host_w.router_gate[size_t(active[i])*H + i-5] = float_to_bf16_bits(1.f);
+  }
+  for (int t = 0; t < M; ++t) {
+    auto* row = c.hidden.data() + size_t(t)*H;
+    std::fill_n(row, 5, uint16_t{0});
+    row[std::min(t, 4)] = float_to_bf16_bits(2.f);
+  }
+  c.alloc();
+  struct Cleanup { SmallCase& c; ~Cleanup() { c.free_all(); } } cleanup{c};
+  const auto triple = c.expert_mats_fp4;
+  c.expert_mats_fp4.resize(E*3);
+  for (int i = 0; i < E*3; ++i) {
+    auto& v = c.expert_mats_fp4[i];
+    v = triple[i%3];
+    v.payload = nullptr; v.scales = nullptr;
+  }
+  c.dev_w.experts_fp4 = c.expert_mats_fp4.data();
+  c.cfg.n_experts = E; c.cfg.top_k = K;
+  c.cfg.router_mode = dgpp::MoeRouterMode::SqrtSoftplusBias;
+  c.cfg.shared_run_lane = true; c.cfg.shared_run_lane_min_rows = 1;
+  c.cfg.mx_packed_scales = true;
+  cudaStream_t stream;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  struct Stream { cudaStream_t s; ~Stream() { cudaStreamDestroy(s); } } stream_owner{stream};
+  const auto enabled = [](const char* name) {
+    const char* v = std::getenv(name);
+    return v && std::string_view(v) == "1";
+  };
+  require(enabled("DGPP_MOE_RESIDENT_FIRST"), "rank fixture requires the resident-first serving policy");
+  const bool grouped = enabled("DGPP_MX_PACKET_DIRECT_PREFILL_GROUP");
+  const bool early_shared = enabled("DGPP_EXPERT_SHARED_PREFILL_EARLY");
+  std::vector<uint16_t> expected;
+  for (const bool encoded : {false, true}) {
+    StoreIdentity id;
+    id.native_mx = true; id.mx_packet = id.mx_direct_tiles = encoded;
+    id.hidden = H; id.chunk_intermediate = I; id.intermediate = uint64_t(I)*h.world;
+    id.rank = h.rank; id.world = h.world;
+    std::copy_n(h.checkpoint_sha256, 32, id.checkpoint_sha256.begin());
+    auto store = std::make_shared<ExpertStore>(encoded ? packet_path : native_path, id, h.record_count, IoMode::kDirect, true);
+    CacheConfig cfg;
+    cfg.packet_direct = encoded ? PacketDirect::kB12x : PacketDirect::kOff;
+    cfg.packet_size_classes = encoded;
+    cfg.packed_fp4 = cfg.reads.require_mx_nibbles = true;
+    cfg.execution_slots = 4; cfg.reads.buffers = 3; cfg.reads.workers = 2;
+    cfg.planner.minimum_fraction = 0; cfg.planner.cooldown_routes = 0;
+    cfg.planner.learn_load_cost = false;
+    cfg.reads.staging_budget_bytes = cfg.planner.budget_bytes = UINT64_MAX;
+    const auto mem = expert_cache_memory(id, cfg, store->packet_sizes());
+    cfg.planner.budget_bytes = mem.staging_bytes + mem.execution_slots*mem.execution_slot_bytes + active.size()*mem.cache_slot_bytes;
+    ExpertCache cache(store, cfg, cuda_cache_storage(id, stream, true));
+    cache.initialize();
+    const auto& population = cache.experts();
+    const auto target = std::find_if(population.begin(), population.end(), [](const auto& e) { return !e.draft; });
+    require(target != population.end(), "rank image contains a target layer");
+    std::vector<size_t> mapping(E, population.size());
+    for (size_t e = 0; e < population.size(); ++e)
+      if (!population[e].draft && population[e].layer == target->layer) mapping.at(population[e].expert) = e;
+    require(std::all_of(mapping.begin(), mapping.end(), [&](size_t e) { return e < population.size(); }),
+            "complete target layer in rank image");
+    for (int j : {1,3,4,5,6,8,9}) {
+      const std::array one{mapping[active[j]]};
+      cache.observe(one, true);
+      if (encoded)
+        cache.execute_ready(one, [](auto, auto leases) { require(leases.front().packet_source().data, "MXD1 seed"); },
+                            nullptr, {}, true, false, ReadyGrouping::kCompletePacketWave, cfg.packet_direct);
+      else cache.acquire(one[0]).release();
+    }
+    c.cfg.packet_direct = cfg.packet_direct;
+    GlmMoeLayer layer(c.dev_w, c.cfg, M, 8);
+    for (int pass = 0; pass < 2; ++pass) {
+      const auto before = cache.telemetry();
+      DGPP_CUDA_OK(cudaMemsetAsync(c.d_out, 0xcd, size_t(M)*H*2, stream));
+      layer.enqueue_paged(c.d_hidden, c.d_out, M, cache, mapping, stream, dgpp::MoeExpertKernel::kMma);
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      const auto& ids = layer.last_ids();
+      std::vector<int> counts(E);
+      for (auto e : ids) ++counts.at(e);
+      for (int j = 0; j < 10; ++j)
+        require(counts[active[j]] == (j < 5 ? M : j < 9 ? 1 : M-4), "ragged rank routes");
+      if (expected.empty()) {
+        expected.assign(c.d_out, c.d_out+size_t(M)*H);
+        require(std::all_of(expected.begin(), expected.end(), [](auto v) { return std::isfinite(bf16_bits_to_float(v)); }) &&
+                std::any_of(expected.begin(), expected.end(), [](auto v) { return v != 0xcdcd && (v & 0x7fffu); }),
+                "native reference produced no finite expert output");
+      } else require(std::equal(expected.begin(), expected.end(), c.d_out), "shared/routed native W4A8 fold changed");
+      const auto after = cache.telemetry();
+      if (pass) require(after.file.returned_bytes == before.file.returned_bytes, "hot layer reread an expert");
+      if (!encoded) continue;
+      const auto& a = after.cache;
+      const auto& b = before.cache;
+      const auto groups = a.packet_prefill_w4a8_groups - b.packet_prefill_w4a8_groups;
+      const auto views = a.packet_prefill_w4a8_view_bytes - b.packet_prefill_w4a8_view_bytes;
+      const auto bindings = a.packet_prefill_w4a8_binding_bytes - b.packet_prefill_w4a8_binding_bytes;
+      require(groups && a.packet_prefill_w4a8_experts - b.packet_prefill_w4a8_experts == active.size() &&
+              a.packet_prefill_w4a8_rows - b.packet_prefill_w4a8_rows == M*K &&
+              a.packet_direct_resident_experts - b.packet_direct_resident_experts == (pass ? 10u : 7u) &&
+              a.packet_direct_mapped_experts - b.packet_direct_mapped_experts == (pass ? 0u : 3u) &&
+              a.packet_prefill_w4a8_bulk_groups - b.packet_prefill_w4a8_bulk_groups == unsigned(grouped) &&
+              a.packet_prefill_w4a8_bulk_experts - b.packet_prefill_w4a8_bulk_experts == (grouped ? (pass ? 10u : 7u) : 0u) &&
+              !a.packet_decode_records && !a.packet_fallback_prefill_expansions, "actual direct prefill dispatch");
+      require(bindings == groups*E*6*sizeof(uint64_t) &&
+              views == (grouped ? (early_shared ? 0u : 3u) : groups*(E+1)*3)*sizeof(dgpp::MoeExpertView),
+              "routed/shared descriptor copy disagrees with executed arm");
+      if (pass) require(groups == (grouped ? 1u : 5u), "all-resident rank group count");
+      std::printf("rank=%u grouped=%d ready_groups=%d early_shared=%d hot=%d groups=%zu binding_bytes=%zu view_bytes=%zu\n",
+                  id.rank, grouped, enabled("DGPP_EXPERT_READY_GROUPS"), early_shared, pass,
+                  size_t(groups), size_t(bindings), size_t(views));
+    }
+  }
+}
 
 DGPP_TEST(moe_paged_expert_waves_are_bitwise_the_resident_chain) {
   using namespace dgpp::expert;

@@ -83,6 +83,58 @@ void launch(const uint8_t* a, const uint8_t* as, const MoeSegment* segs, int cou
       run.template operator()<64, 2>();
   }
 }
+
+template <bool Paired, class Out>
+void launch_direct(const uint8_t* a, const uint8_t* as, const MoeSegment* segs, int count, int rows,
+                   const uint64_t* bindings, int which, Out* out, size_t stride, int n, int k,
+                   cudaStream_t stream, const int32_t* map, uint8_t* scales, float limit,
+                   MoeTile* tiles, int32_t* tile_count, int capacity) {
+  constexpr bool down = std::is_same_v<Out, float>;
+  if (!a || !as || !segs || !bindings || !out || count < 1 || rows < 1 ||
+      n != (down ? mx4direct::kHidden : mx4direct::kIntermediate) ||
+      k != (down ? mx4direct::kIntermediate : mx4direct::kHidden) || stride < size_t(n) ||
+      (down ? which != 2 : (which < 0 || which > 1)) ||
+      (Paired && !scales) || capacity < 0 || (capacity && (!tiles || !tile_count)))
+    throw std::invalid_argument("direct MXFP4 prefill geometry or bindings");
+  constexpr int schedule = mx4native::kSingleBarrier | mx4native::kSkipEmptyRows |
+                           mx4native::kPrefetchWeights | mx4native::kOnePrefetchLine;
+  auto run = [&]<int M>() {
+    const bool use_tiles = M == 128 && capacity > 0;
+    if (use_tiles) launch_moe_tile_list(segs, count, M, tiles, tile_count, stream);
+    mx4native::run<Out, M, 128, true, true, true, 2, true, false, schedule, true, Paired, false, true>(
+        a, as, out, rows, count, n, k, stream, segs, nullptr, which, map,
+        use_tiles ? tiles : nullptr, use_tiles ? tile_count : nullptr, use_tiles ? capacity : 0,
+        stride, scales, limit, nullptr, bindings);
+  };
+  if (rows <= 16)
+    run.template operator()<16>();
+  else
+    run.template operator()<128>();
+}
+
+__global__ void materialize_direct(const uint8_t* blob, size_t bytes, uint8_t* native) {
+  constexpr int hidden = mx4direct::kHidden, inter = mx4direct::kIntermediate;
+  constexpr int slabs13 = (2 * inter / 64) * (hidden / 16);
+  const int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  const bool down = index >= slabs13;
+  const int rows = down ? hidden : 2 * inter, k = down ? inter : hidden;
+  const int slab = down ? index - slabs13 : index;
+  const int lane = threadIdx.x % 32;
+  const auto& h = mx4direct::checked_header(blob, bytes, down);
+  uint8_t* codes = native + (down ? mx4direct::kW13Bytes + mx4direct::kW13Bytes / 32 : 0);
+  if (h.magic == mx_direct::kFlatMagic) {
+    const auto p = mx4direct::flat_projection(blob, h, down);
+    mx4direct::materialize_flat(p, slab * 32 + lane, down ? mx4direct::kW13Bytes / 2 : mx4direct::kW13Bytes,
+                              codes);
+    return;
+  }
+  const auto projection = mx4direct::projection(blob, h, down);
+  const int n64 = slab % (rows / 64), k16 = slab / (rows / 64);
+  uint8_t* scales = codes + size_t(rows) * k / 2;
+  mx4direct::decode_slab(projection, n64, k16, lane,
+                         reinterpret_cast<uint4*>(codes + size_t(slab) * 512) + lane,
+                         scales + size_t(k16 / 2) * (rows / 2) + n64 * 32);
+}
 }  // namespace
 void launch_moe_mxfp4_verify(const uint8_t* x, uint8_t* intermediate, float* slots,
                              const uint64_t* bindings, const int32_t* packet,
@@ -130,5 +182,49 @@ void launch_moe_mxfp4_native_f32(const uint8_t* a, const uint8_t* as, const MoeS
                                  size_t stride, int n, int k, cudaStream_t stream,
                                  const int32_t* map, MoeTile* tiles, int32_t* tile_count, int capacity) {
   launch(a, as, s, count, rows, v, which, out, stride, n, k, stream, map, nullptr, 0.f, tiles, tile_count, capacity);
+}
+
+void launch_moe_mxfp4_direct_gate_up(const uint8_t* a, const uint8_t* as, const MoeSegment* segs,
+                                     int count, int rows, const uint64_t* w13, int n, int k,
+                                     const int32_t* map, float limit, uint8_t* codes,
+                                     uint8_t* scales, cudaStream_t stream) {
+  launch_direct<true>(a, as, segs, count, rows, w13, 0, codes, n, n, k, stream, map, scales, limit,
+                      nullptr, nullptr, 0);
+}
+
+void launch_moe_mxfp4_direct_bf16(const uint8_t* a, const uint8_t* as, const MoeSegment* segs,
+                                  int count, int rows, const uint64_t* w13, int which, uint16_t* out,
+                                  size_t stride, int n, int k, cudaStream_t stream, const int32_t* map) {
+  launch_direct<false>(a, as, segs, count, rows, w13, which, out, stride, n, k, stream, map, nullptr,
+                       0.f, nullptr, nullptr, 0);
+}
+
+void launch_moe_mxfp4_direct_down(const uint8_t* a, const uint8_t* as, const MoeSegment* segs,
+                                  int count, int rows, const uint64_t* w2, float* out, size_t stride,
+                                  int n, int k, cudaStream_t stream, const int32_t* map,
+                                  MoeTile* tiles, int32_t* tile_count, int capacity) {
+  launch_direct<false>(a, as, segs, count, rows, w2, 2, out, stride, n, k, stream, map, nullptr, 0.f,
+                       tiles, tile_count, capacity);
+}
+
+void launch_moe_mxfp4_direct_materialize(const uint8_t* blob, size_t bytes, uint8_t* native,
+                                         size_t native_bytes, int hidden, int inter,
+                                         cudaStream_t stream) {
+  constexpr size_t execution = mx4direct::kNativeBytes;
+  if (!blob || !native || !bytes || (reinterpret_cast<uintptr_t>(blob) & 15) ||
+      (reinterpret_cast<uintptr_t>(native) & 15) || hidden != mx4direct::kHidden || inter != mx4direct::kIntermediate ||
+      (native_bytes != execution && native_bytes != mx4direct::kRecordBytes))
+    throw std::invalid_argument("direct MXFP4 V2 materialization");
+  constexpr int warps = 8, slabs = 3 * (mx4direct::kIntermediate / 64) * (mx4direct::kHidden / 16);
+  static_assert(slabs % warps == 0);
+  materialize_direct<<<slabs / warps, warps * 32, 0, stream>>>(blob, bytes, native);
+  DGPP_CUDA_OK(cudaGetLastError());
+  if (native_bytes > execution)
+    DGPP_CUDA_OK(cudaMemsetAsync(native + execution, 0, native_bytes - execution, stream));
+}
+
+void prepare_moe_mxfp4_direct_materialize() {
+  cudaFuncAttributes attributes{};
+  DGPP_CUDA_OK(cudaFuncGetAttributes(&attributes, materialize_direct));
 }
 }  // namespace dgpp

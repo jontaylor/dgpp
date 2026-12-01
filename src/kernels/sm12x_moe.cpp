@@ -11,6 +11,7 @@
 #include "kernels/expert_demand.hpp"
 #include "kernels/mxfp4_verify.hpp"
 #include "kernels/moe_mxfp4_native.hpp"
+#include "kernels/moe_mx_packet_direct.hpp"
 #include "kernels/mxfp8_gemm.hpp"
 #ifdef DGPP_HAVE_B12X_AOT
 #define CUTE_DSL_CUDA_ERROR_CHECK(err) DGPP_CUDA_OK(err)
@@ -18,6 +19,12 @@
 #include "dgpp_b12x_mxfp4_fp32.h"
 #ifdef DGPP_HAVE_B12X_MX_NIBBLES
 #include "dgpp_b12x_mxfp4_nibble_fp32.h"
+#ifdef DGPP_HAVE_B12X_PACKET_CODES
+#include "dgpp_b12x_mxfp4_direct_codes_fp32.h"
+#endif
+#ifdef DGPP_HAVE_B12X_PACKET_CODES_PAIRED
+#include "dgpp_b12x_mxfp4_direct_codes_fp32_paired.h"
+#endif
 #ifdef DGPP_HAVE_B12X_PAIRED
 #include "dgpp_b12x_mxfp4_nibble_fp32_paired.h"
 #endif
@@ -61,9 +68,11 @@ bool sm12x_moe_enabled(int hidden, int intermediate, int experts, int top_k) {
 #endif
   return hidden == H && intermediate == I && experts == E && top_k == K;
 }
-size_t Sm12xMoe::device_bytes() {
+size_t Sm12xMoe::device_bytes(expert::PacketDirect direct) {
   return M * K * 3 * I * sizeof(uint16_t) + 2 * kTemp * sizeof(float) +
-      (4 * 256 + 2) * sizeof(int32_t) + kPacket + (verify_split_enabled() ? (M*K*(B+1)+1)*sizeof(int32_t) : 0);
+      (4 * 256 + 2) * sizeof(int32_t) + kPacket + (verify_split_enabled() ? (M*K*(B+1)+1)*sizeof(int32_t) : 0) +
+      (direct != expert::PacketDirect::kOff ? E*6*sizeof(uint64_t) : 0) +
+      (direct == expert::PacketDirect::kV1 ? moe_mx_packet_direct_workspace_bytes(8, H, I) : 0);
 }
 size_t Sm12xMoe::pinned_bytes() { return kPacket; }
 #ifdef DGPP_HAVE_B12X_AOT
@@ -115,6 +124,12 @@ struct Name { \
   void load() { Symbol##_Kernel_Module_Load(&module); } \
 };
 DGPP_MX_BACKEND(MxNibbleBackend, dgpp_b12x_mxfp4_nibble_fp32)
+#ifdef DGPP_HAVE_B12X_PACKET_CODES
+DGPP_MX_BACKEND(MxPacketBackend, dgpp_b12x_mxfp4_direct_codes_fp32)
+#endif
+#ifdef DGPP_HAVE_B12X_PACKET_CODES_PAIRED
+DGPP_MX_BACKEND(MxPacketPairedBackend, dgpp_b12x_mxfp4_direct_codes_fp32_paired)
+#endif
 #ifdef DGPP_HAVE_B12X_PAIRED
 DGPP_MX_BACKEND(MxPairedBackend, dgpp_b12x_mxfp4_nibble_fp32_paired)
 #endif
@@ -146,6 +161,12 @@ struct Sm12xMoe::Impl {
   MxBackend mx;
 #ifdef DGPP_HAVE_B12X_MX_NIBBLES
   MxNibbleBackend nibble;
+#ifdef DGPP_HAVE_B12X_PACKET_CODES
+  MxPacketBackend packet_codes;
+#endif
+#ifdef DGPP_HAVE_B12X_PACKET_CODES_PAIRED
+  MxPacketPairedBackend packet_paired;
+#endif
 #ifdef DGPP_HAVE_B12X_PAIRED
   MxPairedBackend paired;
 #endif
@@ -162,8 +183,13 @@ struct Sm12xMoe::Impl {
   bool native_verify = false;
   bool direct_small = false;
   bool pair_wide = false;
+  expert::PacketDirect packet_mode;
+  uint64_t* miss_table = nullptr;
+  uint8_t* partials = nullptr;
+  size_t partial_bytes = 0;
   bool direct_rows(int rows) const { return direct_small && rows <= 6; }
-  Impl(int scale_group, bool compact) : group(scale_group), mx_nibbles(compact) {
+  Impl(int scale_group, bool compact, expert::PacketDirect direct)
+      : group(scale_group), mx_nibbles(compact), packet_mode(direct) {
     if (compact) {
       const char* policy = std::getenv("DGPP_MX_ROUTE_TILES");
       const std::string_view mode = policy ? policy : "grouped";
@@ -203,6 +229,24 @@ struct Sm12xMoe::Impl {
     DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)));
   }
   void initialize() {
+    if (packet_mode != expert::PacketDirect::kOff) {
+      // All unsupported graph widths share this immutable all-miss table.
+      // Initialize before capture on any of the nonblocking serving streams.
+      allocate(miss_table, E*6);
+      DGPP_CUDA_OK(cudaMemsetAsync(miss_table, 0, E*6*sizeof(uint64_t), nullptr));
+      DGPP_CUDA_OK(cudaStreamSynchronize(nullptr));
+    }
+    if (packet_mode == expert::PacketDirect::kV1) {
+      prepare_moe_mx_packet_direct();
+      partial_bytes = moe_mx_packet_direct_workspace_bytes(8, H, I);
+      allocate(partials, partial_bytes);
+    }
+#ifdef DGPP_HAVE_B12X_PACKET_CODES
+    if (packet_mode == expert::PacketDirect::kB12x) packet_codes.load();
+#endif
+#ifdef DGPP_HAVE_B12X_PACKET_CODES_PAIRED
+    if (packet_mode == expert::PacketDirect::kB12x && pair_wide) packet_paired.load();
+#endif
 #ifdef DGPP_HAVE_B12X_PAIRED
     if (pair_wide) paired.load();
 #endif
@@ -230,6 +274,14 @@ struct Sm12xMoe::Impl {
     for (void* p : std::array<void*,6>{fc1, act, tmp1, tmp2, locks, packet})
       if (p) (void)cudaFree(p);
     if (reused) (void)cudaFree(reused);
+    if (partials) (void)cudaFree(partials);
+    if (miss_table) (void)cudaFree(miss_table);
+#ifdef DGPP_HAVE_B12X_PACKET_CODES
+    if (packet_codes.module.module) (void)cudaLibraryUnload(packet_codes.module.module);
+#endif
+#ifdef DGPP_HAVE_B12X_PACKET_CODES_PAIRED
+    if (packet_paired.module.module) (void)cudaLibraryUnload(packet_paired.module.module);
+#endif
     if (host) (void)cudaFreeHost(host);
     if (upload) (void)cudaEventDestroy(upload);
 #ifdef DGPP_HAVE_B12X_PAIRED
@@ -248,8 +300,29 @@ struct Sm12xMoe::Impl {
     if (mx.module.module) (void)cudaLibraryUnload(mx.module.module);
   }
 };
-Sm12xMoe::Sm12xMoe(int group, bool mx_nibbles) : impl_(std::make_unique<Impl>(group, mx_nibbles)) { impl_->initialize(); }
+Sm12xMoe::Sm12xMoe(int group, bool mx_nibbles, expert::PacketDirect direct)
+    : impl_(std::make_unique<Impl>(group, mx_nibbles, direct)) { impl_->initialize(); }
 Sm12xMoe::~Sm12xMoe() = default;
+const uint64_t* Sm12xMoe::native_miss_table() const { return impl_->miss_table; }
+bool Sm12xMoe::supports_packet(int rows) const {
+  const auto& c = *impl_;
+  if (c.packet_mode == expert::PacketDirect::kOff || rows < 1 || rows > M ||
+      prepared_verify_input(rows) || sm12x_projection_mode()) return false;
+  if (c.packet_mode == expert::PacketDirect::kV1) return rows <= 8;
+  if (c.direct_rows(rows)) return false;
+  if (c.pair_wide && rows > 8) {
+#ifdef DGPP_HAVE_B12X_PACKET_CODES_PAIRED
+    return c.packet_paired.module.module;
+#else
+    return false;
+#endif
+  }
+#ifdef DGPP_HAVE_B12X_PACKET_CODES
+  return c.packet_codes.module.module;
+#else
+  return false;
+#endif
+}
 const uint8_t* Sm12xMoe::prepared_verify_input(int rows) const {
   // Both buffers are disjoint from the shared lane. The native kernel replaces
   // b12x for the whole wave, so its FC1 and SwiGLU scratch can be reused.
@@ -267,19 +340,41 @@ const uint8_t* Sm12xMoe::prepare_verify_input(const uint16_t* hidden, int rows, 
   return nullptr;
 }
 void Sm12xMoe::prepare_device(const uint64_t* table, const int32_t* ids,
-                            ExpertDemand* demand, int rows, cudaStream_t stream, bool resident_wave) {
+                            ExpertDemand* demand, int rows, cudaStream_t stream, bool resident_wave, bool encoded) {
   if (rows < 1 || rows > M) throw std::invalid_argument("b12x device route row count");
-  launch_expert_route_packet(reinterpret_cast<int32_t*>(impl_->packet + E*6*sizeof(uint64_t)), table, ids, demand, rows, stream, resident_wave, impl_->direct_rows(rows));
+  launch_expert_route_packet(reinterpret_cast<int32_t*>(impl_->packet + E*6*sizeof(uint64_t)), table, ids, demand,
+                             rows, stream, resident_wave, impl_->direct_rows(rows) ||
+                             (encoded && impl_->packet_mode == expert::PacketDirect::kV1));
+}
+std::span<const uint64_t> Sm12xMoe::upload_packet_bindings(std::span<const expert::PacketSource> sources, cudaStream_t stream) {
+  auto& c = *impl_;
+  if (sources.size() != E || c.packet_mode != expert::PacketDirect::kB12x)
+    throw std::invalid_argument("invalid direct prefill table");
+  if (c.uploaded) DGPP_CUDA_OK(cudaEventSynchronize(c.upload));
+  auto* table = reinterpret_cast<uint64_t*>(c.host);
+  for (int e = 0; e < E; ++e) sources[e].write_binding(table + 3*e, table + 3*(E+e), c.packet_mode, true);
+  const std::span<const uint64_t> uploaded{reinterpret_cast<const uint64_t*>(c.packet), E*6};
+  DGPP_CUDA_OK(cudaMemcpyAsync(c.packet, c.host, uploaded.size_bytes(), cudaMemcpyHostToDevice, stream));
+  DGPP_CUDA_OK(cudaEventRecord(c.upload, stream));
+  c.uploaded = true;
+  return uploaded;
 }
 void Sm12xMoe::prepare(std::span<const int32_t> ids,
     std::span<const uint8_t* const> addresses, int rows, cudaStream_t stream,
-    std::span<const int> execute_experts) {
-  if (rows < 1 || rows > M || ids.size() != static_cast<size_t>(rows*K) || addresses.size() != E)
+    std::span<const int> execute_experts, std::span<const expert::PacketSource> packets) {
+  const bool encoded = !packets.empty();
+  if (rows < 1 || rows > M || ids.size() != static_cast<size_t>(rows*K) ||
+      (encoded ? (!addresses.empty() || packets.size() != E || !supports_packet(rows)) : addresses.size() != E))
     throw std::invalid_argument("b12x MoE: unsupported routing geometry");
   auto& c = *impl_;
   if (c.uploaded) DGPP_CUDA_OK(cudaEventSynchronize(c.upload));
   auto* table = reinterpret_cast<uint64_t*>(c.host);
   auto bind = [&](int e) {
+    if (encoded) {
+      if (!packets[e].data || !packets[e].bytes) throw std::invalid_argument("missing compressed expert binding");
+      packets[e].write_binding(table + 3*e, table + 3*(E+e), c.packet_mode, true);
+      return;
+    }
     if (!addresses[e]) throw std::invalid_argument("b12x MoE: missing prepared expert binding");
     const auto p = moe_fp4_packed_view(const_cast<uint8_t*>(addresses[e]), H, I, c.group, c.mx_nibbles);
     table[e*3] = reinterpret_cast<uintptr_t>(p.w13);
@@ -311,7 +406,7 @@ void Sm12xMoe::prepare(std::span<const int32_t> ids,
     return value && value[0] == '1';
   }();
   int blocks = 0;
-  if (c.direct_rows(rows)) {
+  if (c.direct_rows(rows) || (encoded && c.packet_mode == expert::PacketDirect::kV1)) {
     // A negative ID skips both projections. Preserve the original six slot
     // positions on every wave so independent completions write disjoint rows.
     for (int j = 0; j < rows*K; ++j) {
@@ -368,7 +463,8 @@ void Sm12xMoe::prepare(std::span<const int32_t> ids,
   c.uploaded = true;
 }
 void Sm12xMoe::run(const uint16_t* hidden, const int32_t* ids, const float* weights,
-                   float* out, int rows, cudaStream_t stream, const uint64_t* bindings, expert::ExpertProjection part, const uint8_t* verify_input) {
+                   float* out, int rows, cudaStream_t stream, const uint64_t* bindings, expert::ExpertProjection part,
+                   const uint8_t* verify_input, bool encoded) {
   if (rows < 1 || rows > M) throw std::invalid_argument("b12x MoE: row count exceeds capacity");
   auto& c = *impl_;
   if (part != expert::ExpertProjection::kAll) {
@@ -382,6 +478,15 @@ void Sm12xMoe::run(const uint16_t* hidden, const int32_t* ids, const float* weig
   // Captured layers already own a published device table. Host-serviced
   // waves carry their private masked bindings in the uploaded packet.
   auto* table = bindings ? reinterpret_cast<uint8_t*>(const_cast<uint64_t*>(bindings)) : c.packet;
+  if (encoded) {
+    if (!supports_packet(rows) || part != expert::ExpertProjection::kAll || verify_input)
+      throw std::logic_error("incompatible compressed expert dispatch");
+    if (c.packet_mode == expert::PacketDirect::kV1) {
+      launch_moe_mx_packet_direct(hidden, reinterpret_cast<const int32_t*>(c.packet + E*6*sizeof(uint64_t)),
+          reinterpret_cast<const uint64_t*>(table), out, rows, H, I, E, c.partials, c.partial_bytes, stream);
+      return;
+    }
+  }
   if (verify_input) {
     if (verify_input != prepared_verify_input(rows) || part != expert::ExpertProjection::kAll)
       throw std::logic_error("invalid native MX verification input");
@@ -417,6 +522,12 @@ void Sm12xMoe::run(const uint16_t* hidden, const int32_t* ids, const float* weig
         E, 0, rows, rows == 6 && part == expert::ExpertProjection::kAll ? c.six_row_blocks : 32, stream);
   };
   const int status =
+#ifdef DGPP_HAVE_B12X_PACKET_CODES_PAIRED
+      encoded && c.pair_wide && rows > 8 ? invoke(c.packet_paired) :
+#endif
+#ifdef DGPP_HAVE_B12X_PACKET_CODES
+      encoded ? invoke(c.packet_codes) :
+#endif
 #ifdef DGPP_HAVE_B12X_DIRECT
       c.direct_rows(rows) ? invoke(c.direct) :
 #endif
@@ -434,18 +545,23 @@ void Sm12xMoe::run(const uint16_t* hidden, const int32_t* ids, const float* weig
 }
 #else
 struct Sm12xMoe::Impl {};
+const uint64_t* Sm12xMoe::native_miss_table() const { return nullptr; }
+bool Sm12xMoe::supports_packet(int) const { return false; }
+std::span<const uint64_t> Sm12xMoe::upload_packet_bindings(std::span<const expert::PacketSource>, cudaStream_t) {
+  throw std::logic_error("b12x AOT is unavailable");
+}
 const uint8_t* Sm12xMoe::prepared_verify_input(int) const { return nullptr; }
 const uint8_t* Sm12xMoe::prepare_verify_input(const uint16_t*, int, cudaStream_t) { return nullptr; }
-void Sm12xMoe::prepare_device(const uint64_t*, const int32_t*, ExpertDemand*, int, cudaStream_t, bool) {
+void Sm12xMoe::prepare_device(const uint64_t*, const int32_t*, ExpertDemand*, int, cudaStream_t, bool, bool) {
   throw std::logic_error("b12x AOT is unavailable");
 }
-Sm12xMoe::Sm12xMoe(int, bool) { throw std::logic_error("b12x AOT is unavailable"); }
+Sm12xMoe::Sm12xMoe(int, bool, expert::PacketDirect) { throw std::logic_error("b12x AOT is unavailable"); }
 Sm12xMoe::~Sm12xMoe() = default;
 void Sm12xMoe::prepare(std::span<const int32_t>, std::span<const uint8_t* const>, int, cudaStream_t,
-                       std::span<const int>) {
+                       std::span<const int>, std::span<const expert::PacketSource>) {
   throw std::logic_error("b12x AOT is unavailable");
 }
-void Sm12xMoe::run(const uint16_t*, const int32_t*, const float*, float*, int, cudaStream_t, const uint64_t*, expert::ExpertProjection, const uint8_t*) {
+void Sm12xMoe::run(const uint16_t*, const int32_t*, const float*, float*, int, cudaStream_t, const uint64_t*, expert::ExpertProjection, const uint8_t*, bool) {
   throw std::logic_error("b12x AOT is unavailable");
 }
 #endif

@@ -475,6 +475,74 @@ each pinned I/O buffer holds one such record. On the 1017 TP2 checkpoint,
 128 MiB. Both reservations support the same 11,704 fully resident experts
 at the tested serving budget.
 
+With a native MX image, `DGPP_MX_PACKET=1` selects lossless packet storage
+for routed experts. The default is `0`. Each rank uses its own archive.
+These commands build and verify it from that rank's prepared image.
+
+```sh
+mx_packet_pack pack "$native_image" "$native_image.mxpacket" --threads 16
+mx_packet_pack verify "$native_image" "$native_image.mxpacket" --threads 16
+```
+
+The packer reconstructs and checks every native record before publishing a
+complete archive. The cache reads sector-aligned compressed records and keeps
+them encoded in its resident slots. A GPU decoder reconstructs the native
+weight and scale bytes in bounded execution scratch for the expert kernels.
+By default, every resident slot reserves space for the largest encoded
+expert on its rank. Set `DGPP_MX_PACKET_SIZE_CLASSES=1` with
+`DGPP_MX_PACKET=1` to let the planner choose two slot sizes from that rank's
+archive index. It chooses the largest expert count that fits the budget
+after reserving I/O buffers and execution scratch. Small experts can use
+spare large slots. If a large expert needs an occupied large slot, the cache
+can move its smaller occupant on the GPU. The rank metrics expose both
+slot capacities, their occupancy and bytes copied for these moves.
+
+`DGPP_MX_PACKET=admit` reads the same archive and retains the reconstructed
+native bytes at admission. A resident hit then passes its native address to
+the expert kernels. The rank metrics expose GPU packet decodes and resident
+payload bytes for both settings.
+
+With compressed residency, `DGPP_MX_PACKET_DIRECT` selects the routed weight
+reader. The default `0` expands an expert into ordinary native execution
+scratch. The experimental `v1` reader consumes the same rANS packets inside
+the compute kernel for supported small decode groups. It writes FP32
+partial sums and reduces them in K order. This changes the stock b12x
+accumulation order and can change the final BF16 activation. The `v1`
+setting is an arithmetic diagnostic. Unsupported shapes use the ordinary
+execution path.
+
+The `b12x` reader uses an independently addressable tile archive. Build
+the direct-code grouped and paired exports against the b12x version linked
+into the server. Prepare the rank image from the native V2 source with
+`mx_packet_pack pack "$native_image" "$native_image.mxpacket.direct" --format direct`
+and check it with `mx_packet_pack verify "$native_image" "$native_image.mxpacket.direct" --format direct`.
+Set `DGPP_MX_PACKET=1` and `DGPP_MX_PACKET_DIRECT=b12x` on each rank.
+The direct kernels restore weight codes and scales into the consuming
+block's shared memory or registers. Rank metrics count routed executions,
+rows and full-record fallback expansions separately for prefill and decode.
+
+The same reader accepts a scale-only archive produced and verified with
+`--format flat`. It loads the original contiguous FP4 code plane and expands
+two-bit scale selectors for projections whose native exponents fit the
+four-value window. Both archive layouts use the `.mxpacket.direct` suffix.
+Use a separate image directory for each layout you want to keep.
+
+With the direct b12x reader and resident-first W4A8 prefill,
+`DGPP_MX_PACKET_DIRECT_PREFILL_GROUP=1` submits the resident experts in a
+single group. Their encoded addresses stay valid through the down projection.
+Cold groups use bounded I/O pages. The default is `0`. Rank metrics report
+the number of W4A8 groups, resident groups, expert assignments and uploaded
+descriptor bytes.
+
+`DGPP_EXPERT_POOL_VMM` selects the allocation of the persistent expert
+pool. The default `off` uses `cudaMalloc`. On a CUDA device with virtual
+memory management, `plain` maps an ordinary device allocation and
+`compressed` requests generic hardware compression. The latter requires a
+confirmed grant from the driver. Each rank logs the useful and mapped
+byte counts at startup. The cache keeps the same slot count and the expert
+kernels read the same logical layout. The data pattern and the instructions
+used to populate the allocation affect hardware compression.
+
 On integrated GPUs, `engine.expert_streaming.mapped_native_decode` allows
 a missed decode expert to execute directly from its native-image I/O buffer.
 An admitted expert is then copied once into its resident cache slot. The

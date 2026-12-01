@@ -3113,6 +3113,72 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
     append_json_uint(&out, x.memory.budget_bytes);
     out.append(",\"allocated_bytes\":");
     append_json_uint(&out, x.memory.allocated_bytes());
+    out.append(",\"cache_slots\":");
+    append_json_uint(&out, x.memory.cache_slots);
+    out.append(",\"cache_slot_bytes\":");
+    append_json_uint(&out, x.memory.cache_slot_bytes);
+    if (x.memory.packet_native_bytes) {
+      out.append(",\"packet_pool_bytes\":");
+      append_json_uint(&out, x.memory.cache_pool_bytes());
+      if (x.memory.packet_pool.enabled()) {
+        out.append(",\"packet_small_slots\":");
+        append_json_uint(&out, x.memory.packet_pool.small_slots);
+        out.append(",\"packet_large_slots\":");
+        append_json_uint(&out, x.memory.packet_pool.large_slots);
+        out.append(",\"packet_small_slot_bytes\":");
+        append_json_uint(&out, x.memory.packet_pool.small_stride);
+        out.append(",\"packet_large_slot_bytes\":");
+        append_json_uint(&out, x.memory.packet_pool.large_stride);
+        out.append(",\"packet_small_slots_used\":");
+        append_json_uint(&out, x.packet_pool_usage.small_live);
+        out.append(",\"packet_large_slots_used\":");
+        append_json_uint(&out, x.packet_pool_usage.large_live);
+        out.append(",\"packet_relocations\":");
+        append_json_uint(&out, x.packet_pool_usage.relocations);
+        out.append(",\"packet_relocation_bytes\":");
+        append_json_uint(&out, x.packet_pool_usage.relocation_bytes);
+      }
+      out.append(",\"packet_residency\":");
+      append_json_string(&out, x.memory.compressed_packet_pool() ? "compressed" : "native");
+      out.append(",\"packet_decode_records\":");
+      append_json_uint(&out, x.cache.packet_decode_records);
+      out.append(",\"packet_hit_decodes\":");
+      append_json_uint(&out, x.cache.packet_hit_decodes);
+      out.append(",\"packet_miss_decodes\":");
+      append_json_uint(&out, x.cache.packet_miss_decodes);
+      if (x.memory.packet_direct != expert::PacketDirect::kOff) {
+        out.append(",\"packet_direct_consumer\":");
+        append_json_string(&out, x.memory.packet_direct == expert::PacketDirect::kB12x ? "b12x" : "v1");
+        out.append(",\"packet_direct_decode_experts\":");
+        append_json_uint(&out, x.cache.packet_direct_decode_experts);
+        out.append(",\"packet_direct_prefill_experts\":");
+        append_json_uint(&out, x.cache.packet_direct_prefill_experts);
+        out.append(",\"packet_fallback_decode_expansions\":");
+        append_json_uint(&out, x.cache.packet_fallback_decode_expansions);
+        out.append(",\"packet_fallback_prefill_expansions\":");
+        append_json_uint(&out, x.cache.packet_fallback_prefill_expansions);
+        if (x.memory.packet_direct == expert::PacketDirect::kB12x) {
+          out.append(",\"packet_prefill_w4a8_groups\":");
+          append_json_uint(&out, x.cache.packet_prefill_w4a8_groups);
+          out.append(",\"packet_prefill_w4a8_experts\":");
+          append_json_uint(&out, x.cache.packet_prefill_w4a8_experts);
+          out.append(",\"packet_prefill_w4a8_rows\":");
+          append_json_uint(&out, x.cache.packet_prefill_w4a8_rows);
+          out.append(",\"packet_prefill_w4a8_bulk_groups\":");
+          append_json_uint(&out, x.cache.packet_prefill_w4a8_bulk_groups);
+          out.append(",\"packet_prefill_w4a8_bulk_experts\":");
+          append_json_uint(&out, x.cache.packet_prefill_w4a8_bulk_experts);
+          out.append(",\"packet_prefill_w4a8_binding_bytes\":");
+          append_json_uint(&out, x.cache.packet_prefill_w4a8_binding_bytes);
+          out.append(",\"packet_prefill_w4a8_view_bytes\":");
+          append_json_uint(&out, x.cache.packet_prefill_w4a8_view_bytes);
+        }
+      }
+      out.append(",\"packet_resident_payload_bytes\":");
+      append_json_uint(&out, x.packet_resident_payload_bytes);
+      out.append(",\"packet_resident_native_bytes\":");
+      append_json_uint(&out, x.packet_resident_native_bytes);
+    }
     out.append(",\"resident_chunks\":");
     append_json_uint(&out, x.resident_chunks);
     out.append(",\"total_chunks\":");
