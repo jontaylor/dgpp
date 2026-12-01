@@ -15,6 +15,7 @@
 #include "common/dtypes.hpp"
 #include "kernels/moe_mxfp4_native.hpp"
 #include "kernels/mxfp8_gemm.hpp"
+#include "kernels/sm12x_moe.hpp"
 #include "loaders/mx_direct_codec.hpp"
 #include "loaders/mx_direct_format.hpp"
 
@@ -224,7 +225,7 @@ void force_flat_reads(cudaGraph_t graph, cudaGraphExec_t exec, const std::array<
   got.poison(0x5a, stream);
 }
 
-void check(const std::array<Fixture, experts>& f, bool mapped) {
+void check(const std::array<Fixture, experts>& f, bool mapped, Sm12xMoe* runtime) {
   cudaStream_t stream;
   DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   Device<uint8_t> native(experts * page);
@@ -337,10 +338,20 @@ void check(const std::array<Fixture, experts>& f, bool mapped) {
         triple[2] = encoded;
       }
       table.write(bindings, stream);
+      const uint64_t* w13 = table.p;
+      const uint64_t* w2 = table.p + experts * 3;
+      if (runtime && mode == 0) {
+        constexpr int routed = 384;
+        std::array<expert::PacketSource, routed> sources{};
+        for (int e = 0; e < experts; ++e) sources[e] = {blobs[e], f[e].blob.size()};
+        const auto bound = runtime->upload_packet_bindings(sources, stream);
+        if (bound.size() != routed * 6) throw std::runtime_error("wrong production W4A8 directory extent");
+        w13 = bound.data(); w2 = bound.data() + routed * 3;
+      }
       for (int which = 0; which < 2; ++which) {
         auto& separate = which ? up : gate;
         separate.fill(0x5a, stream);
-        launch_moe_mxfp4_direct_bf16(a.p, as.p, segments.p, segs.size(), max_rows, table.p,
+        launch_moe_mxfp4_direct_bf16(a.p, as.p, segments.p, segs.size(), max_rows, w13,
             which, separate.p, bf_stride, I, H, stream, map.p);
         DGPP_CUDA_OK(cudaStreamSynchronize(stream));
         compare_rows(which ? ref_up : ref_gate, separate, segs, I, bf_stride, which ? "up BF16" : "gate BF16");
@@ -348,7 +359,7 @@ void check(const std::array<Fixture, experts>& f, bool mapped) {
       got.poison(0x5a, stream);
       quantize_separate(gate.p, up.p, got);
       launch_moe_mxfp4_direct_down(got.codes.p, got.scales.p, segments.p, segs.size(), max_rows,
-          table.p + experts * 3, got.down.p, stride, H, I, stream);
+          w2, got.down.p, stride, H, I, stream);
       DGPP_CUDA_OK(cudaStreamSynchronize(stream));
       compare_rows(ref_separate.codes, got.codes, segs, I, I, "separate SwiGLU E4M3");
       compare_rows(ref_separate.scales, got.scales, segs, I / 32, I / 32, "separate SwiGLU E8M0");
@@ -357,10 +368,10 @@ void check(const std::array<Fixture, experts>& f, bool mapped) {
         if (capacity && max_rows <= 16) continue;
         got.poison(0x5a, stream);
         auto launch = [&] {
-          launch_moe_mxfp4_direct_gate_up(a.p, as.p, segments.p, segs.size(), max_rows, table.p,
+          launch_moe_mxfp4_direct_gate_up(a.p, as.p, segments.p, segs.size(), max_rows, w13,
               I, H, map.p, 10.f, got.codes.p, got.scales.p, stream);
           launch_moe_mxfp4_direct_down(got.codes.p, got.scales.p, segments.p, segs.size(), max_rows,
-              table.p + experts * 3, got.down.p, stride, H, I, stream, nullptr,
+              w2, got.down.p, stride, H, I, stream, nullptr,
               tiles.p, tile_count.p, capacity);
         };
         // Capture the compact mixed path too, to exercise leases through replay.
@@ -389,6 +400,9 @@ void check(const std::array<Fixture, experts>& f, bool mapped) {
         if (force_flat)
           std::printf("ACTUAL_FLAT_PATH_PASS backing=%s M=%d kernels=2 W13_and_W2_mutation=observed restored=exact\n",
                       mapped ? "mapped" : "device", max_rows <= 16 ? 16 : 128);
+        if (force_flat && runtime)
+          std::printf("PRODUCTION_W4A8_TABLE_PASS backing=%s M=%d tag=1 projections=2\n",
+                      mapped ? "mapped" : "device", max_rows <= 16 ? 16 : 128);
       }
 
     }
@@ -403,10 +417,11 @@ void check(const std::array<Fixture, experts>& f, bool mapped) {
 }  // namespace
 
 int main(int argc, char** argv) try {
-  const bool require_flat = argc > 1 && std::strcmp(argv[1], "--require-flat") == 0;
+  const bool production = argc > 1 && std::strcmp(argv[1], "--prebound-runtime") == 0;
+  const bool require_flat = production || (argc > 1 && std::strcmp(argv[1], "--require-flat") == 0);
   const int first = require_flat ? 2 : 1;
   if (argc != first && argc != first + 4)
-    throw std::invalid_argument("usage: moe_mxfp4_prefill_direct_test [--require-flat] [native0 blob0 native1 blob1]");
+    throw std::invalid_argument("usage: moe_mxfp4_prefill_direct_test [--require-flat|--prebound-runtime] [native0 blob0 native1 blob1]");
   int devices = 0;
   const cudaError_t status = cudaGetDeviceCount(&devices);
   if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver ||
@@ -419,6 +434,11 @@ int main(int argc, char** argv) try {
   setenv("DGPP_MOE_MX_NATIVE_STAGES", "2", 1);
   setenv("DGPP_MOE_MX_NATIVE_TAIL_SKIP", "1", 1);
   prepare_moe_mxfp4_direct_materialize();
+  std::unique_ptr<Sm12xMoe> runtime;
+  if (production) {
+    setenv("DGPP_MX_PACKET_FLAT_PREBOUND", "1", 1);
+    runtime = std::make_unique<Sm12xMoe>(32, true, expert::PacketDirect::kB12x);
+  }
   auto run = [&](bool flat) {
     std::array<Fixture, experts> fixtures;
     for (int e = 0; e < experts; ++e) {
@@ -428,7 +448,7 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("--require-flat requires MXF1 on every live expert");
       verify_fixture(fixtures[e]);
     }
-    for (bool mapped : {false, true}) check(fixtures, mapped);
+    for (bool mapped : {false, true}) check(fixtures, mapped, runtime.get());
   };
   if (argc == first && !require_flat) run(false);
   run(true);

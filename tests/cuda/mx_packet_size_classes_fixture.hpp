@@ -264,6 +264,23 @@ void exercise_size_classes(const std::string& native_path, const std::string& pa
                   (previous.bytes != after_bindings[3].bytes) &&
               table[1] == after_bindings[3].bytes && std::equal(table.begin(), table.begin()+3, table.begin()+3),
               "directory lost a changed length at an identical physical address");
+      if (id.mx_direct_tiles && mx_direct::flat_prebound_requested()) {
+        previous.write_flat_b12x_binding(table.data(), table.data()+3, true);
+        const auto changed = after_bindings[3].write_flat_b12x_binding(table.data(), table.data()+3, false);
+        require(changed == (previous.bytes != after_bindings[3].bytes), "flat same-base length change");
+        auto empty = after_bindings[0];
+        require(empty.write_flat_b12x_binding(table.data(), table.data()+3, false) &&
+                std::all_of(table.begin(),table.end(),[](auto word){ return word == 0; }), "flat eviction");
+        if (classes) {
+          const auto before = mx_direct::b12x_flat_binding(prior[borrower].data,prior[borrower].bytes);
+          const auto moved = after_bindings[borrower];
+          moved.write_flat_b12x_binding(table.data(),table.data()+3,true);
+          const auto delta = reinterpret_cast<uintptr_t>(moved.data) - reinterpret_cast<uintptr_t>(prior[borrower].data);
+          for (size_t d = 0; d < 2; ++d)
+            require(table[3*d] == before[d][0]+delta && table[3*d+1] == before[d][1]+delta &&
+                    table[3*d+2] == 0, "flat relocated borrower retained a stale projection");
+        }
+      }
       if (classes) {
         require(after_bindings[borrower].data != prior[borrower].data &&
                 cache.prepared_layer_revision(cache.experts()[ids[borrower]].layer) > revision,

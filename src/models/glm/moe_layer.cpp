@@ -2046,7 +2046,7 @@ bool GlmMoeLayer::packet_decode(int rows) const {
 }
 bool GlmMoeLayer::enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens,
     const uint64_t* table, ExpertDemand* demand, cudaStream_t stream,
-    cudaEvent_t before_demand, cudaEvent_t after_routed, bool resident_wave) {
+    cudaEvent_t before_demand, cudaEvent_t after_routed, bool resident_wave, bool* captured_flat_prebound) {
   if (!sm12x_moe_ || tokens > decode_slots_ || !shared_lane_takes(true, tokens) ||
       shared_aside_takes(true, tokens) || !has_shared() || w_.shared_nvfp4())
     throw std::logic_error("GPU paging requires prepared b12x and the FP8 shared lane");
@@ -2091,8 +2091,9 @@ bool GlmMoeLayer::enqueue_paged_device(const uint16_t* hidden, uint16_t* out, in
   if (!encoded && cfg_.packet_direct != expert::PacketDirect::kOff) table = sm12x_moe_->native_miss_table();
   const auto* verify_input = sm12x_moe_->prepare_verify_input(hidden, tokens, stream);
   sm12x_moe_->prepare_device(table, d_ids_, demand, tokens, stream, resident_wave, encoded);
-  sm12x_moe_->run(hidden, d_ids_, d_weights_, d_slot_down_, tokens, stream, table,
-                   expert::ExpertProjection::kAll, verify_input, encoded);
+  const bool prebound = sm12x_moe_->run(hidden, d_ids_, d_weights_, d_slot_down_, tokens, stream, table,
+                                        expert::ExpertProjection::kAll, verify_input, encoded);
+  if (captured_flat_prebound) *captured_flat_prebound = prebound;
   if (resident_wave) launch_expert_resident_gate(demand, stream);
   if (after_routed) DGPP_CUDA_OK(cudaEventRecord(after_routed, stream));
   DGPP_CUDA_OK(cudaStreamWaitEvent(stream, sh_lane_join_));
@@ -2282,8 +2283,13 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
       }
       if (encoded) {
         sm12x_moe_->prepare(h_ids_, {}, tokens, stream, ids, sources);
-        sm12x_moe_->run(hidden, d_ids_, d_weights_, slots, tokens, stream, nullptr,
-                        expert::ExpertProjection::kAll, nullptr, true);
+        const bool prebound = sm12x_moe_->run(hidden, d_ids_, d_weights_, slots, tokens, stream, nullptr,
+                                              expert::ExpertProjection::kAll, nullptr, true);
+        if (prebound) {
+          const auto path = graph_finishes ? expert::FlatDispatch::kGraphService :
+                            prefill ? expert::FlatDispatch::kEagerPrefill : expert::FlatDispatch::kEagerDecode;
+          cache.record_flat_dispatch(path, ids.size(), routed_rows);
+        }
         cache.record_packet_dispatch(prefill, ids.size(), routed_rows, graph_finishes);
       } else {
         sm12x_moe_->prepare(h_ids_, addresses, tokens, stream, ids);

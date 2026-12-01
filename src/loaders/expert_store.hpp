@@ -109,6 +109,7 @@ class ExpertStore {
   MxPacketSizes packet_sizes_;
   IoMode mode_;
   bool verify_record_checksums_;
+  bool validate_prebound_flat_ = false;
   int fd_ = -1, trace_fd_ = -1;
   mutable std::atomic<uint64_t> calls_{0}, bytes_{0}, failures_{0};
 };

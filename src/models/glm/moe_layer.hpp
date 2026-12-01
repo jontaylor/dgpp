@@ -141,7 +141,8 @@ class GlmMoeLayer {
   // the engine services it on a separate stream before the GPU continues.
   bool enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens,
                             const uint64_t* table, ExpertDemand* demand, cudaStream_t stream,
-                            cudaEvent_t before_demand = nullptr, cudaEvent_t after_routed = nullptr, bool resident_wave = false);
+                            cudaEvent_t before_demand = nullptr, cudaEvent_t after_routed = nullptr, bool resident_wave = false,
+                            bool* captured_flat_prebound = nullptr);
   // Publish the current logical-to-physical views and residency before graph
   // execution. The caller orders consumption and reuse of this layer's sources.
   static void seed_global_exl3(const GlmMoeWeights& w, int experts, expert::Exl3PrefillReader& reader);

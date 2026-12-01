@@ -39,7 +39,8 @@ class Sm12xMoe {
   // Unweighted FP32 output [rows,top_k+1,H]; shared slots are untouched.
   // A captured device route uses its layer's published binding table.
   // Host-prepared waves use the private bindings uploaded by prepare().
-  void run(const uint16_t* input, const int32_t* ids, const float* weights,
+  // Returns true only after submitting the specialized prebound b12x AOT.
+  bool run(const uint16_t* input, const int32_t* ids, const float* weights,
            float* slots, int rows, cudaStream_t stream, const uint64_t* bindings = nullptr,
            expert::ExpertProjection part = expert::ExpertProjection::kAll,
            const uint8_t* verify_input = nullptr, bool encoded = false);

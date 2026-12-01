@@ -127,6 +127,7 @@ struct Dsv41Model::PagedGraphs {
     bool segment_recorded = false;  // the TP plan can outlive a failed CUDA instantiation
     bool projects_draft = false;
     bool direct_packets = false;
+    bool flat_prebound = false;
     uint16_t *cur = nullptr, *next = nullptr;
     float *pre = nullptr, *pre_next = nullptr;
     std::vector<const uint16_t*> inputs;
@@ -303,7 +304,7 @@ struct Dsv41Model::PagedGraphs {
   }
   void publish(expert::ExpertCache& cache, const std::vector<std::vector<size_t>>& mapping,
                int hidden, int inter, int scale_group, bool pending_experts = false, bool encoded = false,
-               cudaStream_t graph_entry = nullptr) {
+               cudaStream_t graph_entry = nullptr, bool flat_prebound = false) {
     if (encoded || graph_entry) cache.join_packet_transfers();
     const bool first = !published_revision;
     if (!first && published_revision == cache.prepared_revision()) {
@@ -322,8 +323,12 @@ struct Dsv41Model::PagedGraphs {
         cache.packet_bindings(mapping[l], sources);
         auto* table = host_tables + l * words;
         bool changed = first;
-        for (int e = 0; e < experts; ++e)
-          changed |= sources[e].write_binding(table + 3*e, table + 3*(experts + e), cache.memory().packet_direct, first);
+        for (int e = 0; e < experts; ++e) {
+          auto* w13 = table + 3*e;
+          auto* w2 = table + 3*(experts + e);
+          changed |= flat_prebound ? sources[e].write_flat_b12x_binding(w13, w2, first) :
+                                     sources[e].write_binding(w13, w2, cache.memory().packet_direct, first);
+        }
         if (changed) changed_layers.push_back(l);
         continue;
       }
@@ -375,6 +380,8 @@ std::string_view mx_packet_mode() {
 expert::PacketDirect mx_packet_direct_mode() {
   const auto* value = std::getenv("DGPP_MX_PACKET_DIRECT");
   const std::string_view mode = value ? value : "";
+  if (mx_direct::flat_prebound_requested() && (mx_packet_mode() != "1" || mode != "b12x"))
+    throw std::invalid_argument("DGPP_MX_PACKET_FLAT_PREBOUND requires DGPP_MX_PACKET=1 and DGPP_MX_PACKET_DIRECT=b12x");
   if (mode.empty() || mode == "0") return expert::PacketDirect::kOff;
   if (mx_packet_mode() != "1") throw std::invalid_argument("DGPP_MX_PACKET_DIRECT requires DGPP_MX_PACKET=1");
   if (mode == "v1" || mode == "1") return expert::PacketDirect::kV1;
@@ -2748,12 +2755,16 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
       if (early && early->attention_lookahead == 2)
         DGPP_CUDA_OK(cudaEventRecord(early->next_attention_window, stream_));
     } else {
+      bool flat_prebound = false;
       const bool direct = moe_->enqueue_paged_device(x_, ffn_out, T, p.tables + layer * PagedGraphs::words,
                                 p.demands + layer, stream_,
                                 early && early->attention_lookahead == 1 ? early->next_attention_window : nullptr,
-                                early && early->attention_lookahead == 2 ? early->next_attention_window : nullptr, p.gpu_resident_wave);
-      if (layer && direct != p.capturing->direct_packets) throw std::logic_error("inconsistent target graph packet format");
+                                early && early->attention_lookahead == 2 ? early->next_attention_window : nullptr,
+                                p.gpu_resident_wave, &flat_prebound);
+      if (layer && (direct != p.capturing->direct_packets || flat_prebound != p.capturing->flat_prebound))
+        throw std::logic_error("inconsistent target graph packet format");
       p.capturing->direct_packets = direct;
+      p.capturing->flat_prebound = flat_prebound;
     }
   } else if (expert_cache_ && !(draft && cfg_.runtime_resident_draft_experts)) {
     if (rows.capture) throw std::logic_error("Dsv41Model: expert paging cannot execute in a captured walk");
@@ -3018,7 +3029,7 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
       }
       for (size_t j = 0; j < hit_experts.size(); ++j)
         hit_experts[j] = expert_cache_map_[accounted].at(p.demands[accounted].ids[j]);
-      expert_cache_->record_native_hits(hit_experts, g.direct_packets);
+      expert_cache_->record_native_hits(hit_experts, g.direct_packets, g.flat_prebound);
     }
     if (p.profile_publish) {
       const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3044,7 +3055,7 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
       // launching stream, before handing the backend to the independent gate service.
       if (g.direct_packets)
         p.publish(*expert_cache_, expert_cache_map_, cfg_.hidden_size, cfg_.moe_intermediate_size / world_, 32,
-                  false, true, stream_);
+                  false, true, stream_, g.flat_prebound);
       expert_cache_->set_execution_context(p.service);
     }
     if (boundary_) boundary_->graph_segment_arm(g.variant);
@@ -3154,7 +3165,7 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
           // become visible after both the bindings and the expert outputs.
           if (!direct_store || g.direct_packets)
             p.publish(*expert_cache_, expert_cache_map_, cfg_.hidden_size, cfg_.moe_intermediate_size / world_,
-                      cfg_.experts_nvfp4 ? 16 : 32, /*pending_experts=*/true, g.direct_packets);
+                      cfg_.experts_nvfp4 ? 16 : 32, /*pending_experts=*/true, g.direct_packets, nullptr, g.flat_prebound);
           else if (!p.release_mailboxes)
             DGPP_CUDA_OK(cudaStreamSynchronize(p.service));
           if (p.layer_stamps) {

@@ -1,4 +1,5 @@
 #include "loaders/expert_store.hpp"
+#include "loaders/mx_direct_binding.hpp"
 #include "loaders/mx_packet_format.hpp"
 
 #include <algorithm>
@@ -346,6 +347,10 @@ ExpertStore::ExpertStore(const std::string& path, const StoreIdentity& expected,
                          IoMode mode, bool verify_record_checksums)
     : identity_(expected), mode_(mode), verify_record_checksums_(verify_record_checksums) {
   if (mode != IoMode::kBuffered && mode != IoMode::kDirect) error("unknown I/O mode");
+  validate_prebound_flat_ = expected.mx_direct_tiles && mx_direct::flat_prebound_requested();
+  if (validate_prebound_flat_ && (!expected.mx_packet || !expected.native_mx || expected.world != 2 ||
+      expected.hidden != mx_direct::kFlatHidden || expected.chunk_intermediate != mx_direct::kFlatIntermediate))
+    error("prebound MXF1 requires the TP2 native MX packet geometry");
   const int metadata = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (metadata < 0) error("open image failed");
   int body = -1;
@@ -451,6 +456,8 @@ void ExpertStore::read(size_t index, std::span<uint8_t> destination, ExpertProje
       offset = add(offset, static_cast<uint64_t>(n));
       remaining = remaining.subspan(static_cast<size_t>(n));
     }
+    if (validate_prebound_flat_)
+      mx_direct::validate_b12x_flat_record(destination.first(record.layout.allocation_bytes));
     if (verify_record_checksums_) {
       const auto checked = identity_.mx_packet ? destination.first(record.layout.allocation_bytes) : destination;
       if (hash(checked) != record.checksum) error("record checksum mismatch");
@@ -524,6 +531,12 @@ void ExpertStore::read_adjacent(size_t first, std::span<const std::span<uint8_t>
       vectors[i].iov_base = static_cast<uint8_t*>(vectors[i].iov_base) + consumed;
       vectors[i].iov_len -= consumed;
     }
+  }
+  if (validate_prebound_flat_) {
+    try {
+      for (size_t j = 0; j < destinations.size(); ++j)
+        mx_direct::validate_b12x_flat_record(destinations[j].first(records_[first+j].layout.allocation_bytes));
+    } catch (...) { failures_.fetch_add(1, std::memory_order_relaxed); throw; }
   }
 }
 ReadStats ExpertStore::stats() const {

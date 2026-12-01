@@ -16,6 +16,7 @@
 #include "loaders/expert_read_queue.hpp"
 #include "loaders/expert_pressure.hpp"
 #include "loaders/mx_packet_pool.hpp"
+#include "loaders/mx_direct_binding.hpp"
 
 namespace dgpp::expert {
 // Diagnostic A/B escape hatch; enabled by default.
@@ -24,6 +25,8 @@ bool early_demand_enabled();
 bool ready_worker_enabled();
 bool group_reads_enabled();
 enum class PacketDirect : uint8_t { kOff, kV1, kB12x };
+enum class FlatDispatch : unsigned { kGraphHit, kGraphService, kEagerDecode, kEagerPrefill };
+struct FlatDispatchCounts { uint64_t waves = 0, experts = 0, routed_rows = 0; };
 struct PacketSource {
   const uint8_t* data = nullptr;
   size_t bytes = 0;  // exact blob length, excluding disk and pool padding
@@ -35,6 +38,14 @@ struct PacketSource {
     if (!force && std::equal(words.begin(), words.end(), w13)) return false;
     std::copy(words.begin(), words.end(), w13);
     std::copy(words.begin(), words.end(), w2);
+    return true;
+  }
+  bool write_flat_b12x_binding(uint64_t* w13, uint64_t* w2, bool force) const {
+    const auto pair = mx_direct::b12x_flat_binding(data, bytes);
+    if (!force && std::equal(pair[0].begin(), pair[0].end(), w13) &&
+                  std::equal(pair[1].begin(), pair[1].end(), w2)) return false;
+    std::copy(pair[0].begin(), pair[0].end(), w13);
+    std::copy(pair[1].begin(), pair[1].end(), w2);
     return true;
   }
 };
@@ -225,6 +236,7 @@ struct CacheStats {
   // Rows count routed assignments (one row selecting six experts counts six).
   // Graph fields are a subset of the decode totals, from completed all-hit layers.
   uint64_t packet_direct_decode_experts = 0, packet_direct_decode_rows = 0;
+  std::array<FlatDispatchCounts, 4> flat_prebound{};
   uint64_t packet_direct_prefill_experts = 0, packet_direct_prefill_rows = 0;
   uint64_t packet_direct_graph_experts = 0, packet_direct_graph_rows = 0;
   uint64_t packet_direct_service_experts = 0, packet_direct_service_rows = 0;
@@ -335,7 +347,8 @@ class ExpertCache {
   uint64_t prepared_layer_revision(uint32_t layer) const;
   void set_execution_context(void* context);
   // Account for GPU-executed native hits after the walk has completed.
-  void record_native_hits(std::span<const size_t> selected, bool packet_consumer = false);
+  void record_native_hits(std::span<const size_t> selected, bool packet_consumer = false, bool flat_prebound = false);
+  void record_flat_dispatch(FlatDispatch path, size_t experts, size_t routed_rows);
   void record_packet_dispatch(bool prefill, size_t experts, size_t routed_rows, bool graph_service = false);
   void record_packet_prefill_w4a8(size_t experts, size_t rows, bool bulk, size_t binding_bytes, size_t view_bytes);
   // Prepare a complete routed set before pinning any members. Returns false

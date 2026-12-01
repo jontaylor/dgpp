@@ -211,12 +211,19 @@ def replace_once(source, old, new):
     return source.replace(old, new)
 
 
-def bind_tile(body):
+def bind_tile(body, flat_prebound=False):
     # DGPP's MX specialization has already inserted the three-word binding
     # lookup. Select the reader once per output tile; the packed-weight
     # pipeline carries a constexpr choice down to its producer.
     prefix, _ = body.split("        if cutlass.const_expr(self.trellis_pair_dynamic):")
     call = body[body.rindex("        self._run_tile_with_pair_override("):]
+    flat_call = replace_once(call, "            -1,", "            2,")
+    if flat_prebound:
+        prefix = replace_once(prefix, "        b_i32_flat = cute.make_tensor(", """        compact_scales = (scales_addr & Int64(1)) != Int64(0)
+        scales_addr = scales_addr & Int64(-2)
+        b_i32_flat = cute.make_tensor(""")
+        return (prefix + "        if compact_scales:\n" + textwrap.indent(flat_call, "    ") +
+                "        else:\n" + textwrap.indent(call, "    "))
     prefix = replace_once(prefix, "        b_i32_flat = cute.make_tensor(", DIRECT_BIND +
                           "        b_i32_flat = cute.make_tensor(")
     compact_call = replace_once(call, "            -1,", "            1,")
@@ -227,13 +234,12 @@ def bind_tile(body):
                 cute.make_layout((blob_words,), stride=(1,)))
 """
     compact_call = replace_once(compact_call, "            b_i32_flat,", "            b_i32_blob,")
-    flat_call = replace_once(call, "            -1,", "            2,")
     return (prefix + "        if tile_record:\n" + encoded_tensor + textwrap.indent(compact_call, "    ") +
             "        elif compact_scales:\n" + textwrap.indent(flat_call, "    ") +
             "        else:\n" + textwrap.indent(call, "    "))
 
 
-def stage_tile(body):
+def stage_tile(body, flat_prebound=False):
     # Preserve routed A copies, the five-stage ring (four in the paired
     # helper), commits, waits, barriers and every downstream MMA operation.
     start = body.index("        for i in cutlass.range_constexpr(\n            0 if self.b_region_variable")
@@ -254,13 +260,15 @@ def stage_tile(body):
                     cp_async4_shared_global(dst, src)
             else:
 """ + textwrap.indent("            if tid < Int32(self.s_sh_stage):" + scales, "    ")
+    if flat_prebound:
+        return body[:start] + native + body[end:]
     return (body[:start] + """        if cutlass.const_expr(dynamic_pair_override == 1):
             self._stage_direct_mx(b_i32_flat, smem_base, tid, pipe, tile_idx, output_n_tile)
         else:
 """ + textwrap.indent(native, "    ") + body[end:])
 
 
-def scale_registers(body):
+def scale_registers(body, flat_prebound=False):
     before, native = body.split("        s_addr = (")
     native, ret = native.split("        return q0, q1, q2, q3, s0, s1, s2, s3")
     if "pair = ld_shared_u32(s_addr)" not in native or str(57 * 0x01010101) not in native:
@@ -276,13 +284,25 @@ def scale_registers(body):
             lanes = (ids | (ids << Uint32(8))) & Uint32(0x00ff00ff)
             base = Uint32(0x20002000)
 """
+    if flat_prebound:
+        compact = replace_once(compact, """            word = ld_shared_u32(addr & Int32(-4))
+            ids = (word >> ((addr & Int32(2)) * Int32(8)).to(Uint32)) & Uint32(65535)""",
+                               "            ids = flat_shared_ids(addr)")
     for j in range(4):
         compact += f"            s{j} = base | (((lanes >> Uint32({2*j})) & Uint32(0x00030003)) << Uint32(7))\n"
     return (before + compact + "        else:\n" + textwrap.indent("        s_addr = (" + native, "    ") +
             "        return q0, q1, q2, q3, s0, s1, s2, s3" + ret)
 
 
-def install_reader(kernel, output):
+FLAT_INTRINSIC = '''@dsl_user_op
+def flat_shared_ids(addr: Int32, *, loc=None, ip=None):
+    return Uint32(llvm.inline_asm(T.i32(), [addr.ir_value(loc=loc, ip=ip)],
+        "ld.volatile.shared.u16 $0, [$1];", "=r,r,~{memory}", has_side_effects=True,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+'''
+
+
+def install_reader(kernel, output, flat_prebound=False):
     source = (output / "raw_fp32_kernel_class.py").read_text()
     cls = ast.parse(source).body[0]
     lines = source.splitlines(keepends=True)
@@ -293,23 +313,27 @@ def install_reader(kernel, output):
             continue
         begin = node.body[0].lineno - 1
         body = "".join(lines[begin:node.end_lineno])
-        lines[begin:node.end_lineno] = [changes.pop(node.name)(body)]
+        lines[begin:node.end_lineno] = [changes.pop(node.name)(body, flat_prebound)]
     if changes:
         raise ValueError(f"missing b12x methods {changes.keys()}")
-    result = replace_once("".join(lines), "        self.shared_words = self.shared_int4 * 4",
+    result = "".join(lines)
+    if not flat_prebound:
+        result = replace_once(result, "        self.shared_words = self.shared_int4 * 4",
                           """        self.mx_direct_shared = self.shared_int4 * 16
         self.shared_words = self.shared_int4 * 4 + 264""")
+    key = "dgpp_flat_prebound_v1" if flat_prebound else "dgpp_mxd1_mxf1_v1"
     result = replace_once(result, 'def __cache_key__(self) -> tuple[object, ...]:\n        return (',
-                          'def __cache_key__(self) -> tuple[object, ...]:\n        return ("dgpp_mxd1_mxf1_v1",')
+                          f'def __cache_key__(self) -> tuple[object, ...]:\n        return ("{key}",')
+    code = FLAT_INTRINSIC if flat_prebound else DIRECT_INTRINSICS
     intrinsics = output / "direct_codes_intrinsics.py"
-    intrinsics.write_text(DIRECT_INTRINSICS)
-    exec(compile(DIRECT_INTRINSICS, str(intrinsics), "exec"), kernel.__dict__)
+    intrinsics.write_text(code)
+    exec(compile(code, str(intrinsics), "exec"), kernel.__dict__)
     path = output / "direct_codes_kernel_class.py"
-    path.write_text(result + "\n" + DIRECT_STAGE)
+    path.write_text(result if flat_prebound else result + "\n" + DIRECT_STAGE)
     exec(compile(path.read_text(), str(path), "exec"), kernel.__dict__)
 
 
-def export(output, routing, control=False):
+def export(output, routing, control=False, flat_prebound=False):
     os.environ.update(CUDA_VISIBLE_DEVICES="", CUTE_DSL_ARCH="sm_121a", B12X_COMPILE_DISK_CACHE="0")
     import torch
     import b12x.moe._shared.kernels.w4a16.kernel as kernel
@@ -332,10 +356,13 @@ def export(output, routing, control=False):
     namespace = {"__name__": "__main__", "__file__": str(driver), "props": props}
     with patch.object(sys, "argv", flags):
         exec(compile(setup, str(driver), "exec"), namespace)
-    if not control:
+    if flat_prebound:
+        install_reader(kernel, output, flat_prebound=True)
+    elif not control:
         install_reader(kernel, output)
     exec(compile(ast.get_source_segment(source, export_fn), str(driver), "exec"), namespace)
-    name = "dgpp_b12x_mxfp4_direct_codes_fp32" + ("_paired" if routing == "paired" else "")
+    name = "dgpp_b12x_mxfp4_flat_fp32" if flat_prebound else "dgpp_b12x_mxfp4_direct_codes_fp32"
+    name += "_paired" if routing == "paired" else ""
     if control:
         name += "_control"
 
@@ -360,9 +387,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--routing", choices=("grouped", "paired"), default="grouped")
-    parser.add_argument("--control", action="store_true", help="Export the unmodified shipping reader")
+    readers = parser.add_mutually_exclusive_group()
+    readers.add_argument("--control", action="store_true", help="Export the unmodified shipping reader")
+    readers.add_argument("--flat-prebound", action="store_true", help="Export the prebound MXF1 b12x reader")
     args = parser.parse_args()
-    export(args.output, args.routing, args.control)
+    export(args.output, args.routing, args.control, args.flat_prebound)
 
 
 if __name__ == "__main__":

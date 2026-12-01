@@ -4,6 +4,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
@@ -30,6 +32,7 @@ uint64_t mul(uint64_t a, uint64_t b) {
 }
 std::atomic<uint64_t> next_binding_identity{1};
 constexpr size_t absent = std::numeric_limits<size_t>::max();
+constexpr std::array flat_paths{"graph_hit", "graph_service", "eager_decode", "eager_prefill"};
 }
 uint64_t CacheMemory::cache_pool_bytes() const {
   return packet_pool.enabled() ? packet_pool.bytes() : mul(cache_slot_bytes, cache_slots);
@@ -746,7 +749,18 @@ ExpertCache::ExpertCache(std::shared_ptr<const ExpertStore> source, CacheConfig 
     }
   }
 }
-ExpertCache::~ExpertCache() = default;
+ExpertCache::~ExpertCache() {
+  const auto& c = state_->counters;
+  for (size_t i = 0; i < c.flat_prebound.size(); ++i) {
+    const auto& count = c.flat_prebound[i];
+    if (count.waves)
+      std::fprintf(stderr, "MXF1_PREBOUND_TOTAL rank=%u path=%s waves=%" PRIu64 " experts=%" PRIu64
+          " routed_rows=%" PRIu64 " decoded_weight_scratch_bytes=0 fallback_decode=%" PRIu64 " fallback_prefill=%" PRIu64
+          " store_materialized_records=%" PRIu64 "\n",
+          state_->store->identity().rank, flat_paths[i], count.waves, count.experts, count.routed_rows,
+          c.packet_fallback_decode_expansions, c.packet_fallback_prefill_expansions, state_->storage->packet_decode_records());
+  }
+}
 const CacheMemory& ExpertCache::memory() const { return state_->memory; }
 uint64_t ExpertCache::binding_identity() const { return state_->binding_identity; }
 const ChunkLayout& ExpertCache::execution_layout() const { return state_->full; }
@@ -865,7 +879,7 @@ void ExpertCache::set_execution_context(void* context) {
     s.graph_retention_pending = false;
   }
 }
-void ExpertCache::record_native_hits(std::span<const size_t> selected, bool packet_consumer) {
+void ExpertCache::record_native_hits(std::span<const size_t> selected, bool packet_consumer, bool flat_prebound) {
   auto& s = *state_; s.check();
   if (!selected.empty() && (packet_consumer ? s.memory.packet_direct == PacketDirect::kOff :
                                              s.memory.compressed_packet_pool()))
@@ -886,6 +900,7 @@ void ExpertCache::record_native_hits(std::span<const size_t> selected, bool pack
   s.counters.requests += experts;
   s.counters.full_hits += experts;
   if (packet_consumer) {
+    if (flat_prebound) record_flat_dispatch(FlatDispatch::kGraphHit, experts, selected.size());
     s.counters.packet_direct_graph_experts += experts;
     s.counters.packet_direct_graph_rows += selected.size();
     s.counters.packet_direct_resident_experts += experts;
@@ -896,6 +911,15 @@ void ExpertCache::record_native_hits(std::span<const size_t> selected, bool pack
   }
   s.counters.chunk_lookups += chunks;
   s.counters.chunk_hits += chunks;
+}
+void ExpertCache::record_flat_dispatch(FlatDispatch path, size_t experts, size_t routed_rows) {
+  const auto i = static_cast<unsigned>(path);
+  auto& c = state_->counters.flat_prebound.at(i);
+  if (++c.waves == 1)
+    std::fprintf(stderr, "MXF1_PREBOUND_DISPATCH rank=%u path=%s experts=%zu routed_rows=%zu decoded_weight_scratch_bytes=0\n",
+                 state_->store->identity().rank, flat_paths[i], experts, routed_rows);
+  c.experts += experts;
+  c.routed_rows += routed_rows;
 }
 void ExpertCache::record_packet_dispatch(bool prefill, size_t experts, size_t routed_rows, bool graph_service) {
   auto& c = state_->counters;
