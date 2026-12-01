@@ -14,6 +14,56 @@ It is not an implementation of every OpenAI platform feature. Features depend
 on the checkpoint, tokenizer and engine; `/v1/models` reports DGPP capability
 extensions. Model sampling defaults come from the checkpoint configuration.
 
+## Streamed Responses and Codex compaction
+
+`POST /v1/responses` accepts full-history text requests with `stream: true`.
+It uses the same model, scheduler, tokenization, tool grammar and prefix pool as
+Chat Completions. Functions, client-executed custom tools, namespace groups,
+tool results and reasoning items can be replayed in subsequent requests.
+Use the served model ID and omit `store` or set it to `false`.
+Server-stored conversations, hosted tools, multimodal Responses input and
+`POST /v1/responses/compact` are outside this endpoint's supported surface.
+
+For a stock OpenCodex custom provider, keep its existing DGPP base URL and
+authentication and set the following provider fields:
+
+```json
+{
+  "adapter": "openai-responses",
+  "supportsNativeCompactionTrigger": true,
+  "decodesNativeCompactionBlobs": true,
+  "unsupportedHostedTools": ["web_search"]
+}
+```
+
+Codex can keep pointing to OpenCodex. Set
+`model_providers.opencodex.capabilities.remote_compaction = "v2"` on the client.
+The gateway can filter hosted search before forwarding. DGPP also accepts an
+optional `web_search` or `web_search_preview` declaration in `tools` or
+`additional_tools` and omits it from the model's tool catalog. Explicitly
+requiring hosted search returns HTTP 400. Client-executed search functions
+remain usable, including functions named `web_search`.
+
+A last input item of `{"type":"compaction_trigger"}` requests a handoff. DGPP
+preserves the catalog in the rendered prompt and forbids new tool calls during
+summary generation. It emits Responses progress events while waiting. A successful
+handoff returns one `compaction` item. A token cap or failed generation returns
+an incomplete or failed response without issuing a checkpoint.
+
+Replay the entire checkpoint item with the next turn on the same provider.
+DGPP's versioned envelopes carry their own text, survive process restarts, and
+use base64 encoding. Treat them as sensitive conversation data. The proxy and
+clients may need protection for those data in transit and at rest.
+
+Inspect `usage.input_tokens_details.cached_tokens` and the retired-request
+prefill time to verify reuse. Exact prefix matching includes tool descriptions,
+system instructions and previous reasoning. The renderer accounts for the
+ordinary-turn code-mode guidance added by OpenCodex v2.100.12. A reconnect
+that changes the actual tool descriptions can invalidate an older snapshot.
+
+The [loopback bridge](../scripts/opencodex_compaction_bridge.py) remains available
+for DGPP installations that only offer Chat Completions.
+
 ## Chat Completions
 
 | Surface | DGPP behavior |

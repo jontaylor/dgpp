@@ -97,6 +97,7 @@
 #include "sched/scheduler.hpp"
 #include "text/tool_parser.hpp"
 #include "serve/http_server.hpp"
+#include "serve/responses.hpp"
 #include "serve/prometheus.hpp"
 #include "serve/rank_metrics.hpp"
 
@@ -468,6 +469,7 @@ class GenerationService : public HttpHandler,
     uint64_t call_seed = 0;  // tool_call ids: the tag and the choice
     std::string model;
     int64_t created_unix = 0;
+    std::unique_ptr<ResponsesOutput> responses;
     bool chat = false;       // chat route (the parser path) vs legacy
     bool stream = false;
     bool include_usage = false;
@@ -617,6 +619,7 @@ class GenerationService : public HttpHandler,
   // prefix (tool_choice required / named), the parser's schemas and the
   // seeded function name. Responds 400 and returns false on any refusal.
   struct ChatPlan {
+    bool compact = false;
     dgpp::minijson::Value globals;
     dgpp::text::GrammarSpec grammar;  // the pick's constraint (inactive: none)
     bool tools_requested = false;

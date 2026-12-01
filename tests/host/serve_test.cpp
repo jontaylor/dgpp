@@ -1,3 +1,4 @@
+#include "common/base64.hpp"
 // Generation-service tests using the real HTTP server with a deterministic
 // FakeEngine and FakeFrontend. These run without a GPU or model cache and
 // cover response formats, request validation and lifecycle behavior:
@@ -5237,6 +5238,129 @@ DGPP_TEST(serve_timings_decodeRatesHandlePrefillOnlyAndSpeculativeChoices) {
       }
     }
   }
+}
+
+DGPP_TEST(serve_responses_optional_hosted_search) {
+  const auto ordinary = dgpp::serve::translate_responses(dgpp::minijson::parse(
+      R"({"stream":true,"input":"hello","tools":[{"type":"web_search","external_web_access":false}],"tool_choice":"auto"})").root);
+  require(ordinary.tools.empty() && !ordinary.chat.find("tools") && !ordinary.chat.find("tool_choice"),
+          "an optional hosted search declaration alone permits an ordinary text response");
+  const auto mixed = dgpp::serve::translate_responses(dgpp::minijson::parse(
+      R"({"stream":true,"input":[{"type":"additional_tools","tools":[{"type":"web_search_preview"},{"type":"function","name":"web_search"}]},{"role":"user","content":"search"}],"tool_choice":"required"})").root);
+  require(mixed.tools.size() == 1 && mixed.tools.contains("web_search") &&
+              mixed.chat.at("tools").items().size() == 1 &&
+              mixed.chat.at("tool_choice").as_string() == "required",
+          "a client function named web_search remains callable and required");
+  try {
+    dgpp::serve::translate_responses(dgpp::minijson::parse(
+        R"({"stream":true,"input":"search","tools":[{"type":"web_search"}],"tool_choice":{"type":"web_search"}})").root);
+  } catch (const std::invalid_argument& error) {
+    require(std::string_view(error.what()).find("requires hosted web search") != std::string_view::npos,
+            "explicit search selection reports the unavailable capability");
+    return;
+  }
+  require(false, "explicit hosted search cannot silently become a text response");
+}
+
+DGPP_TEST(serve_responses_native_checkpoint_and_tool_roundtrip) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+  const auto post = [&](const std::string& body, const std::string& terminal) {
+    Client client(rig.port());
+    client.send_all(
+        "POST /v1/responses HTTP/1.1\r\nHost: t\r\nContent-Type: "
+        "application/json\r\nContent-Length: " +
+        std::to_string(body.size()) + "\r\n\r\n" + body);
+    return client.read_until(terminal, 5000);
+  };
+  const std::string common =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"max_output_tokens":80,"tools":[{"type":"web_search"},{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}],"input":[)";
+  const std::string user = R"({"role":"user","content":"abcd"})";
+  const std::string compact_request = common + user + R"(,{"type":"compaction_trigger"}]})";
+  const auto prepared =
+      dgpp::serve::translate_responses(dgpp::minijson::parse(compact_request).root);
+  const auto compact_len =
+      5 + prepared.chat.at("messages").items().back().at("content").as_string().size();
+  rig.engine.script(compact_len, script_of(rig, "THOUGHT</think>Keep Cobalt."));
+  const auto saved =
+      post(common + user + R"(,{"type":"compaction_trigger"}]})", "event: response.completed");
+  const auto marker = std::string("dgpp-c1:") + dgpp::encode_base64("Keep Cobalt.");
+  require(saved.find(marker) != std::string::npos && saved.find("THOUGHT") == std::string::npos,
+          "completed summary envelope without leaking scratch text: " + saved.substr(0, 800));
+  require(rig.frontend.last_globals().find("lookup") != std::string::npos,
+          "compact rendered the tool catalog");
+  require(rig.engine.grammars().back().mode == dgpp::text::GrammarSpec::Mode::kForbidCalls,
+          "compact forbids calls");
+  const std::string replay =
+      common + R"({"type":"compaction","encrypted_content":")" + marker + R"("},)" + user + "]}";
+  const auto replay_len =
+      5 +
+      std::string("Conversation handoff from the preceding context window:\nKeep Cobalt.").size();
+  rig.engine.script(replay_len, script_of(rig, "</think><tool_call>lookup</tool_call>"));
+  const auto after = post(replay, "event: response.completed");
+  require(after.find(R"("type":"function_call")") != std::string::npos,
+          "resumed native tools: " + after.substr(0, 800));
+  require(rig.frontend.last_globals().find("Keep Cobalt.") != std::string::npos,
+          "replayed summary");
+  rig.engine.script(compact_len, script_of(rig, std::string(120, 'x'), false));
+  const auto partial =
+      post(common + user + R"(,{"type":"compaction_trigger"}]})", "event: response.incomplete");
+  require(partial.find("response.incomplete") != std::string::npos &&
+              partial.find("dgpp-c1:") == std::string::npos,
+          "token cap must never mint a checkpoint");
+  const auto bad =
+      post(common + R"({"type":"compaction","encrypted_content":"foreign"}]})", "400 Bad Request");
+  require(bad.find("400 Bad Request") != std::string::npos, "unknown envelopes fail clearly");
+}
+
+DGPP_TEST(serve_responses_compaction_progress_before_first_token) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 0, {},
+                 std::nullopt, 0, 0, false, false, "{}", 1);
+  rig.gate = true;
+  Client client(rig.port());
+  const std::string request =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[{"role":"user","content":"keep Cobalt"},{"type":"compaction_trigger"}]})";
+  client.send_all(
+      "POST /v1/responses HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: " +
+      std::to_string(request.size()) + "\r\n\r\n" + request);
+  const auto stream = client.read_until("event: response.in_progress", 3500);
+  require(stream.find("event: response.created") < stream.find("event: response.in_progress") &&
+              stream.find("event: response.in_progress") != std::string::npos,
+          "Responses progress reaches Codex during queueing/prefill");
+  rig.gate = false;
+}
+
+DGPP_TEST(serve_responses_codeModePrefixIsStatelessAndScoped) {
+  const std::string input_hint =
+      "JavaScript source for unified exec. Use await tools.exec_command(...) for shell commands "
+      "and text(...) to return textual output; do not provide a bare shell command.";
+  const std::string prefix =
+      R"({"model":"spark","stream":true,"instructions":"Keep the caller's existing instructions.","tools":[{"type":"function","name":"exec","parameters":{"type":"object","properties":{"input":{"type":"string","description":")";
+  const std::string tail =
+      R"("}}}}],"input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]})";
+  const auto body = prefix + input_hint + tail;
+  const auto compact = dgpp::serve::translate_responses(dgpp::minijson::parse(body).root);
+  const auto system = compact.chat.at("messages").items().front().at("content").as_string();
+  require(
+      system.starts_with("Keep the caller's existing instructions.\n\nNothing in the isolate") &&
+          system.find("Host contract for the nested helpers:") != std::string_view::npos,
+      "restores stock code-mode instructions");
+  const auto hint = compact.chat.at("tools")
+                        .items()
+                        .front()
+                        .at("function")
+                        .at("parameters")
+                        .at("properties")
+                        .at("input")
+                        .at("description")
+                        .as_string();
+  require(hint.starts_with("JavaScript source for unified exec;") &&
+              hint.find("Nothing in the isolate") != std::string_view::npos,
+          "restores matching exec parameter");
+  const auto other_body = prefix + "Another application's tool named exec." + tail;
+  const auto other = dgpp::serve::translate_responses(dgpp::minijson::parse(other_body).root);
+  require(other.chat.at("messages").items().front().at("content").as_string() ==
+              "Keep the caller's existing instructions.",
+          "unrelated tool named exec leaves caller instructions intact");
 }
 
 int main() {

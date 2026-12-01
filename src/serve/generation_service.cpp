@@ -793,7 +793,9 @@ void GenerationService::preparation_loop() {
     result.started = std::chrono::steady_clock::now();
     if (!stopped && !job->cancelled.load()) {
       try {
-        if (job->request.path == "/v1/chat/completions") {
+        if (job->request.path == "/v1/responses") {
+          prepare_chat_completions(job->request, result);
+        } else if (job->request.path == "/v1/chat/completions") {
           if (!job->file_processed && FileInputs::needed(job->request))
             result.needs_file = true;
           else
@@ -1412,6 +1414,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
     }
     g.parallel = parallel;
     if (g.active() && !constraints_available()) {
+      if (plan->compact) return refuse("compaction with tools requires a tool-call mask", "tools");
       // tool_choice none is served by leaving the tools out of the render
       // on any engine (the grammar is belt and braces), and auto with
       // parallel calls asked for no guarantee; required, named and
@@ -1943,7 +1946,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
   // ---- the template globals ----------------------------------------------
   std::vector<Member> globals;
   globals.push_back(Member{"messages", Value::make_array(std::move(msgs))});
-  if (have_tools && choice != Choice::kNone) {
+  if (have_tools && (choice != Choice::kNone || plan->compact)) {
     // Keep function fields in their original wrapped or flat shape, plus
     // DeepSeek-V4.1 namespaces so rendered names agree with the tool grammar.
     // Omit unrelated metadata, such as BFCL's function-level response schemas.
@@ -2041,7 +2044,7 @@ void GenerationService::handle(const HttpRequest& req,
     enqueue_file_work(req, w, false);
     return;
   }
-  if (p == "/v1/chat/completions" || p == "/v1/completions") {
+  if (p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/responses") {
     if (req.method != "POST") {
       respond_error(w, 405, req.method + " is not allowed here; use POST",
                     "invalid_request_error");
@@ -2290,7 +2293,16 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
                   "invalid_request_error", "body");
     return;
   }
-  const dgpp::minijson::Value& body = parsed.root;
+  std::optional<ResponsesRequest> responses;
+  if (req.path == "/v1/responses") {
+    try {
+      responses = translate_responses(parsed.root);
+    } catch (const std::invalid_argument& e) {
+      respond_error(w, 400, e.what(), "invalid_request_error", "input");
+      return;
+    }
+  }
+  const auto& body = responses ? responses->chat : parsed.root;
   if (!body.is_object()) {
     respond_error(w, 400, "the request body must be a JSON object",
                   "invalid_request_error", "body");
@@ -2410,6 +2422,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
 
   // The conversation, the tools and the template knobs (M6 6f).
   ChatPlan plan;
+  plan.compact = responses && responses->compact;
   if (!parse_chat(body, w, &plan)) return;
 
   // The prompt: render the chat template over the globals, encode. A
@@ -2470,7 +2483,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
     char suffix[17];
     std::snprintf(suffix, sizeof(suffix), "%016llx",
                   static_cast<unsigned long long>(tag));
-    rid = "chatcmpl-" + std::string(suffix);
+    rid = (responses ? "resp_" : "chatcmpl-") + std::string(suffix);
   }
   const int64_t created = std::time(nullptr);
   auto group = std::make_shared<ChoiceGroup>();
@@ -2491,6 +2504,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
     record->call_seed = tag ^ (static_cast<uint64_t>(choice) << 48);
     record->model = cfg_.model_id;
     record->created_unix = created;
+    if (responses) record->responses = std::make_unique<ResponsesOutput>(rid, cfg_.model_id, created, *responses);
     record->chat = true;
     record->custom_tools = plan.custom_tools;
     record->stream = stream;
@@ -3460,7 +3474,11 @@ void GenerationService::enqueue_group(
     ++stats_.requests_shed;
     return;
   }
-  if (records.front()->stream) records.front()->writer->begin_stream();
+  if (records.front()->stream) {
+    auto& first = *records.front();
+    first.writer->begin_stream();
+    if (first.responses) first.responses->begin(*first.writer);
+  }
   for (size_t i = 0; i < records.size(); ++i) {
     pending_admissions_.push_back(PendingAdmission{records[i], std::move(requests[i])});
     if (trace_admission_events())
@@ -3521,7 +3539,7 @@ void GenerationService::push_content(StreamRecord& r, std::string text) {
   if (text.empty()) return;
   r.content += text;
   mark_content_logprobs(r);
-  if (r.stream) {
+  if (r.stream && !(r.responses && r.responses->compact)) {
     ParserEvent ev;
     ev.kind = ParserEvent::Kind::kContent;
     ev.text = std::move(text);
@@ -3555,7 +3573,7 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
   // The fold knob: reasoning rides as content text, the model's own
   // "</think>" included where it produced it — exactly the decode a
   // client of a server without a reasoning parser would see.
-  if (cfg_.reasoning_in_content) {
+  if (cfg_.reasoning_in_content && !r.responses) {
     if (ev.kind == ParserEvent::Kind::kReasoning) {
       ev.kind = ParserEvent::Kind::kContent;
     } else if (ev.kind == ParserEvent::Kind::kReasoningClosed) {
@@ -3565,6 +3583,7 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
   }
   switch (ev.kind) {
     case ParserEvent::Kind::kReasoning:
+      if (r.responses && r.responses->compact) return;
       r.reasoning += ev.text;
       break;
     case ParserEvent::Kind::kContent:
@@ -3605,7 +3624,7 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
     case ParserEvent::Kind::kReasoningClosed:
       return;  // structural only
   }
-  if (r.stream) r.pending.push_back(std::move(ev));
+  if (r.stream && !(r.responses && r.responses->compact)) r.pending.push_back(std::move(ev));
 }
 
 void GenerationService::on_token(const std::string& id, int64_t token,
@@ -4074,6 +4093,10 @@ void GenerationService::flush_chat_stream(StreamRecord& r) {
     events.swap(r.pending);
     lp_json = take_content_logprobs(r);
   }
+  if (r.responses) {
+    for (const auto& ev : events) r.responses->consume(*r.writer, ev);
+    return;
+  }
   for (const ParserEvent& ev : events) {
     std::string delta;
     switch (ev.kind) {
@@ -4241,7 +4264,10 @@ void GenerationService::pump_records() {
                            : !r->generation_error.empty() ? "invalid_tool_output" : failed ? "engine_failure"
                            : shutdown ? "server_shutdown"
                                       : "overloaded";
-        if (g.ended) {
+        if (r->responses && r->writer->stream_open()) {
+          r->responses->fail(*r->writer, code, msg);
+          g.ended = true;
+        } else if (g.ended) {
           // A sibling choice already answered for the request.
         } else if (r->stream && r->writer->stream_open()) {
           if (shutdown && !r->reject_overloaded) {
@@ -4273,6 +4299,12 @@ void GenerationService::pump_records() {
           respond_error(*r->writer, 503, msg, "server_error", "", code);
           g.ended = true;
         }
+      } else if (r->responses) {
+        flush_chat_stream(*r);
+        r->responses->finish(*r->writer, r->reason != Scheduler::Result::Reason::kEos &&
+                r->reason != Scheduler::Result::Reason::kStop, r->prompt_tokens, g.cached_tokens,
+                g.completion_tokens, g.reasoning_tokens, r->content, !r->calls.empty());
+        g.ended = true;
       } else if (r->stream) {
         // Flush any straggler events, then this choice's terminal chunk.
         // The final chunk carries any remaining visible-token logprobs.
@@ -4400,8 +4432,10 @@ void GenerationService::pump_records() {
   // clock per connection; sibling choices cannot cause duplicate pings. This
   // runs on the HTTP thread even while an engine pass is blocked in prefill.
   for (auto& r : live) {
-    if (r->stream && r->writer != nullptr && !r->writer_dead && !r->group->ended)
-      r->writer->ping_if_idle(r->group->sse_ping_interval);
+    if (!r->stream || !r->writer || r->writer_dead || r->group->ended) continue;
+    if (r->responses) {
+      if (r->writer->stream_idle(r->group->sse_ping_interval)) r->responses->progress(*r->writer);
+    } else r->writer->ping_if_idle(r->group->sse_ping_interval);
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
