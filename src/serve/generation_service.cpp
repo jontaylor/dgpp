@@ -432,6 +432,12 @@ std::string text_completion_body(const std::string& id, int64_t created,
   return out;
 }
 
+int64_t request_context_limit(const ServiceConfig& cfg) {
+  if (cfg.position_ceiling > 0 && cfg.kv_pool_tokens > 0)
+    return std::min(cfg.position_ceiling, cfg.kv_pool_tokens);
+  return std::max(cfg.position_ceiling, cfg.kv_pool_tokens);
+}
+
 // The model object, with the served surfaces as extensions: the sampling
 // defaults (what an omitted field becomes), whether stochastic requests
 // are executable on this engine at all, and the tool/reasoning surface.
@@ -527,10 +533,7 @@ std::string model_object(const ServiceConfig& scfg, const std::string& model_id,
   // past the pool asks for tokens the process never allocated — the two
   // numbers together are the honest answer, which is why all three ride the
   // response (docs/qwen_yarn_release_check.md reads them first).
-  if (scfg.position_ceiling > 0 || scfg.kv_pool_tokens > 0) {
-    const int64_t limit = scfg.position_ceiling > 0 && scfg.kv_pool_tokens > 0
-                              ? std::min(scfg.position_ceiling, scfg.kv_pool_tokens)
-                              : std::max(scfg.position_ceiling, scfg.kv_pool_tokens);
+  if (const int64_t limit = request_context_limit(scfg); limit > 0) {
     out.append(",\"context\":{\"request_limit_tokens\":");
     append_json_int(&out, limit);
     out.append(",\"position_ceiling_tokens\":");
@@ -2184,6 +2187,40 @@ bool GenerationService::parse_max_tokens(const minijson::Value& body, PreparedRe
   return true;
 }
 
+bool GenerationService::fit_output_budget(PreparedRequest& w, int64_t prompt_tokens, int& steps) {
+  // Resolve the cap after rendering and tokenization, including template and image tokens.
+  const int64_t limit = request_context_limit(cfg_);
+  if (limit > 0 && prompt_tokens >= limit) {
+    respond_error(w, 400, "the rendered prompt uses " + std::to_string(prompt_tokens) +
+                  " tokens and leaves no room for output within the " + std::to_string(limit) +
+                  "-token request context limit", "invalid_request_error", "prompt", "context_length_exceeded");
+    return false;
+  }
+  if (limit > 0) steps = static_cast<int>(std::min<int64_t>(steps, limit - prompt_tokens));
+
+  // Some engines expose only block counts. Use total capacity here;
+  // the scheduler handles temporary contention with other requests.
+  const int64_t blocks = engine_->pool_blocks_total();
+  const auto fits = [&](int64_t output) {
+    return engine_->blocks_for_tokens(prompt_tokens + output) <= blocks;
+  };
+  if (fits(steps)) return true;
+  if (!fits(1)) {
+    respond_error(w, 400, "the rendered prompt of " + std::to_string(prompt_tokens) +
+                  " tokens leaves no room for output in the model's KV pool",
+                  "invalid_request_error", "prompt", "context_length_exceeded");
+    return false;
+  }
+  int64_t low = 1, high = steps - 1;
+  while (low < high) {
+    const int64_t mid = low + (high - low + 1) / 2;
+    if (fits(mid)) low = mid;
+    else high = mid - 1;
+  }
+  steps = static_cast<int>(low);
+  return true;
+}
+
 bool GenerationService::parse_ignore_eos(const minijson::Value& body, PreparedRequest& w,
                                          bool* ignore) {
   *ignore = false;
@@ -2409,32 +2446,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
   popts.start_in_reasoning = opens_thinking;
   popts.model_may_open_thinking = markers_.prompt_leaves_thinking_to_model(prompt);
 
-  // The positional ceiling (review item 7): a pool past it seats more
-  // requests, never a longer one — beyond the ceiling the model has no
-  // positions to encode and the engine stages no rows.
-  if (cfg_.position_ceiling > 0 &&
-      static_cast<int64_t>(prompt.size()) + steps > cfg_.position_ceiling) {
-    respond_error(
-        w, 400,
-        "the request's token budget (prompt " + std::to_string(prompt.size()) +
-            " + max_tokens " + std::to_string(steps) + ") exceeds the model's " +
-            std::to_string(cfg_.position_ceiling) + "-token positional ceiling",
-        "invalid_request_error", "max_tokens", "context_length_exceeded");
-    return;
-  }
-  // Full-reserve admission arithmetic — a request that can never fit is
-  // a 400, never a scheduler deadlock.
-  const int64_t reserve =
-      engine_->blocks_for_tokens(static_cast<int64_t>(prompt.size()) + steps);
-  if (reserve > engine_->pool_blocks_total()) {
-    respond_error(
-        w, 400,
-        "the request's token budget (prompt " +
-            std::to_string(prompt.size()) + " + max_tokens " +
-            std::to_string(steps) + ") exceeds the model's KV capacity",
-        "invalid_request_error", "max_tokens", "context_length_exceeded");
-    return;
-  }
+  if (!fit_output_budget(w, prompt.size(), steps)) return;
 
   // Charge the source JSON again per choice as a conservative allowance
   // for retained metadata, schemas and grammar strings.
@@ -2664,24 +2676,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
                   "invalid_request_error", "prompt");
     return;
   }
-  if (cfg_.position_ceiling > 0 &&
-      static_cast<int64_t>(ids.size()) + steps > cfg_.position_ceiling) {
-    respond_error(w, 400,
-                  "the request's token budget (prompt " + std::to_string(ids.size()) +
-                      " + max_tokens " + std::to_string(steps) + ") exceeds the model's " +
-                      std::to_string(cfg_.position_ceiling) + "-token positional ceiling",
-                  "invalid_request_error", "max_tokens", "context_length_exceeded");
-    return;
-  }
-  const int64_t reserve =
-      engine_->blocks_for_tokens(static_cast<int64_t>(ids.size()) + steps);
-  if (reserve > engine_->pool_blocks_total()) {
-    respond_error(w, 400,
-                  "the request's token budget exceeds the model's KV capacity",
-                  "invalid_request_error", "max_tokens",
-                  "context_length_exceeded");
-    return;
-  }
+  if (!fit_output_budget(w, ids.size(), steps)) return;
 
   if (!reserve_prepared_payload(w, ids.size() * sizeof(int64_t))) return;
 

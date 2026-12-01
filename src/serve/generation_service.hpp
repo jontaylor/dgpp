@@ -584,6 +584,7 @@ class GenerationService : public HttpHandler,
   void count_live(dgpp::sched::Scheduler::Meters* m,
                   const std::vector<dgpp::PrefillMonitor::Request>& prefills) const;
   bool validate_chat_parameters(const minijson::Value& body, PreparedRequest& w);
+  bool fit_output_budget(PreparedRequest& w, int64_t prompt_tokens, int& steps);
   bool parse_max_tokens(const minijson::Value& body, PreparedRequest& w, int* steps, bool chat);
   // OpenAI's ignore_eos: generate to the token limit whatever is drawn.
   bool parse_ignore_eos(const minijson::Value& body, PreparedRequest& w, bool* ignore);
