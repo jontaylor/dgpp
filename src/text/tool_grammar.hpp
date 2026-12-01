@@ -260,6 +260,14 @@ class GrammarState {
   bool active() const { return vocab_ != nullptr && spec().active() && !dead_; }
   const GrammarSpec& spec() const { return definition_->spec; }
 
+  // The draft confidence head predicts ordinary text. Tool names, JSON and
+  // forced delimiters have different acceptance under the grammar mask.
+  bool drafting_free_text() const {
+    return active() && !think_openable_ &&
+           (state_ == State::kThink ||
+            (dsml() && state_ == State::kTop && !top_lt_ && spec().mode == GrammarSpec::Mode::kAuto));
+  }
+
   // The mask for the next position. An unconstrained position (a free
   // state with nothing forbidden, or an inactive grammar) leaves
   // out->allowed == 0.

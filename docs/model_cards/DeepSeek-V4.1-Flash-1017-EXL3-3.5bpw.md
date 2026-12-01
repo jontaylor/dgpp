@@ -258,6 +258,116 @@ outputs. The separate increment from capturing the batched draft was
 within the observed variation. The largest individual prompt tested
 here was 50,484 tokens.
 
+### Sampled DSpark with concurrent tool-using agents
+
+A tool grammar stays active throughout an agent request, including ordinary
+reasoning. With mapped batch confidence enabled, a batch can shorten each
+sampled slot's neural proposal during reasoning or ordinary
+DeepSeek text before an optional tool call. Each rank sends its proposed
+keep decision alongside the draft token picks in the existing collective.
+Both ranks must agree to keep the optional row. The target still samples
+each reached position with the request's RNG and grammar. Tool syntax and
+JSON positions retain their existing draft policy. A single drafting slot
+uses the scalar chooser. The batched rule applies from two drafting slots
+through the engine's decode capacity. The startup log reports that capacity,
+and shutdown reports optional proposals considered and dropped for every
+batch size that used the rule.
+
+On public traffic the five-proposal policy verified twelve target rows on
+all 659 observed two-agent passes. In a separate 230-pass sample, proposals
+four and five contributed 87 of 1,019 output tokens. A fixed depth of three
+therefore needed to save about 12 ms from the observed 139 ms pass to break
+even on the same positions. Adaptive depth can retain those proposals when
+their estimated acceptance justifies the extra work.
+
+Two captured prompts of 393,874 and 187,302 tokens rendered and tokenized
+identically to their saved inputs. Each private TP2 boot attached the same
+two prefix snapshots, warmed the 18 and 38 remaining tokens, then ran three
+seed pairs at temperature 1 and top-p 1 with the original seven tool schemas.
+The table uses scheduler engine-time deltas from intervals containing only
+two-request decode steps. The service column sums wall time through both
+responses for each of the three pairs, including their one-request tails.
+
+| Batched draft policy | Engine C2 tok/s, by seed pair | Pooled C2 ms/pass | Service wall seconds, three pairs |
+|---|---|---:|---:|
+| Five proposals | 29.7 / 30.6 / 33.9 | 138.0 | 175.0 |
+| Three proposals | 34.1 / 35.1 / 39.5 | 111.8 | 162.2 |
+| Confidence, opening build | 38.0 / 39.7 / 43.8 | 104.4 | 151.6 |
+| Confidence, repeat build | 37.9 / 39.5 / 43.6 | 104.4 | 151.9 |
+
+All six output digests matched across the four boots. Five responses ended
+in tool calls and one reached the 1,536-token test cap in each configuration.
+The separate forced London and Paris tool calls returned the correct arguments.
+The route traces for the long prompts showed 39.2 distinct target experts
+per layer at five proposals and 28.3 under adaptive drafting. Mean demanded
+expert payload fell from 49.8 to 42.1 MiB per two-request pass on each rank.
+The two fixed-depth runs used binary `983da2771f56`. The adaptive opening
+and repeat binaries were `3a7527ca3469` and `c180137c9627`, from changes
+based on `d0554253`. Both ranks had zero process swap and matched operation
+streams within each boot.
+
+A separate pair of cold-start boots recomputed both full prompts before the
+same test. Plain sampling returned 38.4 pooled C2 engine tok/s versus 32.2
+with five proposals. Messages matched between those two boots. Recomputing
+the prompts produced different continuations than restoring the saved KV,
+so the plain result has a separate control.
+
+#### Warm agent decode from C1 through C16
+
+Sixteen distinct production prompts from two agent histories covered 100,483 to
+393,874 tokens. The TP2 runs used the original seven tool schemas, identical
+restored prefix lengths, temperature 1, top-p 1, and the same request seeds in
+each build. One sweep ran in ascending concurrency with a 256-token output
+limit. The second rotated prompt membership and seeds and ran in descending
+order with a 384-token limit. Both allowed requests to finish early.
+
+Engine throughput below counts intervals in which every decode step processed
+the stated number of concurrent requests. Pooling both sweeps by engine time
+excludes prefill and the portions of a batch after an agent finished. These are
+warm agent replays. The control binary was
+`983da2771f562ab62738426e2f1b7bdfef8dfdf1fbed5685b20b70022c51a22f`
+and the adaptive binary was
+`bf70cf3eb2f710ab307784489540064b1fe49466fd15977815e3a9f0306ff536`,
+built on `d0554253` with serving patch SHA-256 `2c61073e862050bbebaa5ef0c0225927d81f2824fae0ee66f0ea0dd52c9f5b0b`.
+
+| Active requests | Control tok/s | Adaptive tok/s | Change | Control ms/pass | Adaptive ms/pass |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 30.56 | 30.80 | +0.8% | 70.4 | 69.8 |
+| 2 | 40.09 | 48.60 | +21.2% | 128.0 | 102.8 |
+| 3 | 53.24 | 61.78 | +16.0% | 187.4 | 154.8 |
+| 4 | 47.88 | 58.84 | +22.9% | 220.9 | 175.1 |
+| 5 | 42.07 | 54.61 | +29.8% | 255.9 | 191.9 |
+| 6 | 52.76 | 64.84 | +22.9% | 290.7 | 232.5 |
+| 7 | 48.38 | 61.49 | +27.1% | 325.9 | 249.5 |
+| 8 | 52.35 | 64.20 | +22.6% | 360.1 | 280.8 |
+| 9 | 53.26 | 67.64 | +27.0% | 392.7 | 298.2 |
+| 10 | 54.55 | 69.80 | +28.0% | 420.1 | 319.3 |
+| 11 | 51.54 | 73.86 | +43.3% | 525.5 | 355.5 |
+| 12 | 55.80 | 77.29 | +38.5% | 539.9 | 378.3 |
+| 13 | 47.41 | 71.15 | +50.1% | 564.0 | 364.4 |
+| 14 | 54.10 | 76.29 | +41.0% | 602.9 | 412.4 |
+| 15 | 55.00 | 77.61 | +41.1% | 637.9 | 440.3 |
+| 16 | 57.13 | 76.09 | +33.2% | 649.9 | 472.7 |
+
+Both seed sets gained engine throughput and finished sooner at each width from
+C2 through C16. C1 used the scalar path in both builds. Across all 32 batches,
+total service time through the final responses, including warm prefix handling
+and the lower-concurrency tails, fell from 1,682.4 to 1,341.6 seconds (20.3%).
+All 272 response digests matched. In both builds, 61 responses ended with a
+tool call and 211 reached their output limit. This measures the time through
+those limits. The short sweeps do not establish arbitrary agent task completion
+times or cold-prefill performance.
+
+Both ranks reported identical keep/drop counts at every actual drafting width
+from 2 to 16 and matched operation streams on shutdown. Their route traces
+also agreed on the number of target rows per full-width pass. At C8 the mean
+fell from 48.0 to 30.4 rows. At C16 it fell from 96.0 to 60.0, and rank 0's
+demanded expert reads fell from 46.8 to 37.2 per pass. Each build returned
+the expected function and arguments on 133 additional forced tool calls
+spread over C3–C16. No requests were suspended and both serving processes
+reported zero swap. The selected policy uses adaptive depth during free text
+at every batched width tested.
+
 ## The numerics
 
 A product with an EXL3 matrix is `svh ∘ H_N (H_K (x ∘ suh) · W_inner)`

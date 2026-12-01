@@ -1632,6 +1632,12 @@ dgpp_set_common(dsv41_model_test)
 add_test(NAME dsv41_model_test COMMAND dsv41_model_test)
 add_test(NAME dsv41_model_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_model_test>
          WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/sampled_tool_depth)
+add_test(NAME dsv41_sampled_tool_depth COMMAND ${CMAKE_COMMAND} -E env
+         DGPP_TEST_FILTER=dsv41_sampled_tool_batches DGPP_DSV41_MAPPED_CONFIDENCE=1
+         DGPP_DSV41_BATCH_DRAFT_CONFIDENCE=1 DGPP_DSV41_BATCH_DRAFT_MIN_DEPTH=2 DGPP_DSV41_BATCH_DRAFT_DEPTH=5
+         $<TARGET_FILE:dsv41_model_test> WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/sampled_tool_depth)
+set_tests_properties(dsv41_sampled_tool_depth PROPERTIES PASS_REGULAR_EXPRESSION "1 tests, 0 failed, 1 passed, 0 skipped")
 
 # The forward against the python reference dump (numpy: the repo's .venv
 # when present, else the system python).

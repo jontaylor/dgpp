@@ -950,10 +950,8 @@ DGPP_TEST(dsv41_paged_nvfp4_model_dspark_block_chain_verify_and_rollback_are_bit
   check_paged_dspark(true);
 }
 
-DGPP_TEST(dsv41_paged_eager_dspark_preserves_tool_and_json_constraints) {
+dgpp::text::GrammarVocab fixture_dsml_grammar(int vocab_size) {
   using namespace dgpp::text;
-  const Fixture fx = make_fixture(true);
-  const int vocab_size = fx.cfg.vocab_size;
   constexpr int think_open = 480, think_close = 481, dsml = 482, eos = 511;
   std::vector<std::string> texts(static_cast<size_t>(vocab_size), "x");
   for (int b = 0; b < 256; ++b) texts[b] = std::string(1, static_cast<char>(b));
@@ -965,7 +963,16 @@ DGPP_TEST(dsv41_paged_eager_dspark_preserves_tool_and_json_constraints) {
   markers.think_open = {think_open, "<think>"};
   markers.think_close = {think_close, "</think>"};
   markers.dsml = {dsml, "｜DSML｜"};
-  GrammarVocab vocab(std::move(texts), markers, {eos}, vocab_size, eos);
+  return GrammarVocab(std::move(texts), markers, {eos}, vocab_size, eos);
+}
+
+DGPP_TEST(dsv41_paged_eager_dspark_preserves_tool_and_json_constraints) {
+  using namespace dgpp::text;
+  const Fixture fx = make_fixture(true);
+  const int vocab_size = fx.cfg.vocab_size;
+  const auto vocab = fixture_dsml_grammar(vocab_size);
+  const auto think_close = static_cast<int32_t>(vocab.markers().think_close.id);
+  const auto eos = vocab.eos_ids().front();
   std::vector<GrammarSpec> constraints(2);
   constraints[0].mode = GrammarSpec::Mode::kJson;
   constraints[0].json_schema = R"({"const":{"path":"/home/jon/dgpp","ok":true}})";
@@ -1031,6 +1038,67 @@ DGPP_TEST(dsv41_paged_eager_dspark_preserves_tool_and_json_constraints) {
             "both constrained requests actually speculate and accept drafts");
     require(engine.prefix_snapshot_ready(req), "speculation keeps draft state ready for prefix snapshots");
     engine.close(req);
+  }
+}
+
+DGPP_TEST(dsv41_sampled_tool_batches_obey_each_collective_depth_decision) {
+  const char* batch = std::getenv("DGPP_DSV41_BATCH_DRAFT_CONFIDENCE");
+  if (!batch || std::string_view(batch) != "1")
+    dgpp::test::skip("requires batched draft confidence and mapped confidence");
+  const auto fx = make_fixture(true);
+  auto paging = fixture_paging(fx, dgpp::expert::Policy::kWholeExpert, true);
+  constexpr int slots = 16;
+  dgpp::Dsv41Model model(fx.cfg, fx.dir, 96, 2048, dgpp::Dsv41Residency::Resident,
+                         nullptr, 0, 1, slots, true, 6 * slots, false, &paging);
+  require(model.host_confidence() != nullptr, "mapped confidence is available");
+  const auto vocab = fixture_dsml_grammar(fx.cfg.vocab_size);
+  dgpp::DecodeSample draw = [](const auto&, const auto&, auto& rng, const auto&, const auto*, const float*) {
+    ++rng.counter;
+    dgpp::sample::Result result;
+    result.token = 'x';
+    return result;
+  };
+  dgpp::EagerEngineAdapter<dgpp::Dsv41Model> engine(&model, slots, dgpp::make_w1_pick(fx.cfg.vocab_size), draw, &vocab);
+  int width = 0;
+  bool only_last = false;
+  engine.configure_eager_mtp(5, [&](const auto& rows) {
+    std::vector<int32_t> picks(rows.size(), 'x');
+    // Emulate TP agreement. At the third proposal keep only the last
+    // request. At its fourth, discard its optional row too.
+    if (static_cast<int>(rows.size()) == 2 * width) {
+      std::fill(picks.begin() + width, picks.end(), 0);
+      picks.back() = 1;
+      only_last = true;
+    } else if (only_last) {
+      require(rows.size() == 2, "one token and its width decision remain");
+      picks[1] = 0;
+      only_last = false;
+    }
+    return picks;
+  });
+  dgpp::text::GrammarSpec tool;
+  tool.mode = dgpp::text::GrammarSpec::Mode::kAuto;
+  dgpp::text::GrammarTool lookup;
+  lookup.name = "lookup";
+  tool.tools.push_back(lookup);
+  dgpp::sample::Params params;
+  params.temperature = 1;
+  require(engine.decode_batch_capacity() == slots, "all test widths fit");
+  for (width = 2; width <= slots; ++width) {
+    std::vector<int> reqs;
+    for (int req = width - 1; req >= 0; --req) {
+      reqs.push_back(req);
+      engine.configure_sampling(req, params, req + 7);
+      engine.configure_constraint(req, tool);
+      engine.prefill(req, {'A', vocab.markers().think_open.id});
+      engine.reserve(req, 64);
+    }
+    const auto emitted = engine.step_batch(reqs);
+    for (int i = 0; i < width; ++i) {
+      require(emitted[i] == std::vector<int32_t>(i + 1 == width ? 4 : 3, 'x'),
+              "sampled grammar slot retains its own verified prefix at C" + std::to_string(width));
+      engine.close(reqs[i]);
+    }
   }
 }
 

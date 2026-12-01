@@ -87,6 +87,12 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
   }
 
   ~EagerEngineAdapter() override {
+    for (size_t slots = 2; slots < sampled_tool_depth_.size(); ++slots) {
+      const auto& counts = sampled_tool_depth_[slots];
+      if (counts.considered)
+        DGPP_LOG_INFO("DSpark sampled tool depth: slots={} optional proposals={} dropped={}",
+                      slots, counts.considered, counts.dropped);
+    }
     if (batch_draft_early_rows_)
       DGPP_LOG_INFO("DSpark optional draft score: pruned {} groups and skipped {} complete calls",
                     batch_draft_early_rows_, batch_draft_early_calls_);
@@ -138,6 +144,13 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
         model_->set_eager_draft_outputs(depth, schedule || adaptive_neural_depth_ >= 3 || batched_draft_confidence_,
                                         batched_neural_depth_);
       mtp_schedule_ = schedule;
+      if (batched_draft_confidence_ && !schedule) {
+        const int capacity = decode_batch_capacity();
+        sampled_tool_depth_.resize(static_cast<size_t>(capacity) + 1);
+        if (capacity >= 2)
+          DGPP_LOG_INFO("DSpark sampled tool depth: free-text confidence enabled for 2..{} drafting slots, "
+                        "minimum {} proposals, cap {}", capacity, batched_draft_min_depth_, batched_neural_depth_);
+      }
       mtp_row_ms_ = row_ms; mtp_base_ms_ = base_ms; mtp_min_depth_ = min_depth;
       mtp_lambda_floor_ = lambda > 0 ? lambda : verify_reservation_lambda(base_ms, row_ms);
       mtp_lambda_ = mtp_lambda_floor_; mtp_adapt_ = adapt;
@@ -1174,6 +1187,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
       const float* mapped_confidence = nullptr;
       if constexpr (requires { model_->host_confidence(); })
         if (batched_draft_confidence_ && !mtp_schedule_) mapped_confidence = model_->host_confidence();
+      std::vector<int> depth_vote(reqs.size(), -1);
       const int depth = batched_neural_depth_ ? batched_neural_depth_ : mtp_depth_;
       // At C4/C8 a target row costs roughly 3 ms and aggregate decode
       // delivers roughly 0.1 tokens/ms.
@@ -1251,11 +1265,34 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
           if (active[q]) local.push_back(mtp_row_max(out, static_cast<int>(q), grammars[q].get()));
         if (c == 0) for (int req : reqs) mtp_drafts_[req].clear();
         if (local.empty()) break;
+        // A tool-enabled request usually spends most of its time in free
+        // reasoning. Decide whether to keep this optional proposal just as
+        // for unmasked text. Fold the decision with the token picks so a
+        // threshold tie on TP cannot give the ranks different feed shapes.
+        if (mapped_confidence && c >= batched_draft_min_depth_) {
+          for (size_t q = 0; q < reqs.size(); ++q) {
+            depth_vote[q] = -1;
+            if (!active[q] || state_[reqs[q]].params.temperature <= 0 ||
+                !grammars[q] || !grammars[q]->drafting_free_text()) continue;
+            const int kept = scheduled_verify_depth(mapped_confidence + q * block, c + 1, 1.0f, row_value);
+            depth_vote[q] = static_cast<int>(local.size());
+            local.push_back({int(kept == c + 1), 0.f});
+          }
+        }
         const auto picks = mtp_pick_rows_(local);
         if (picks.size() != local.size()) throw std::runtime_error("eager DSpark batch: picker count mismatch");
         size_t at = 0;
         for (size_t q = 0; q < reqs.size(); ++q) if (active[q]) {
           const auto token = picks[at++];
+          if (depth_vote[q] >= 0) {
+            auto& counts = sampled_tool_depth_[reqs.size()];
+            ++counts.considered;
+            if (!picks[depth_vote[q]]) {
+              ++counts.dropped;
+              active[q] = false;
+              continue;
+            }
+          }
           mtp_drafts_[reqs[q]].push_back(token);
           if (trace_batch_draft_confidence() && mapped_confidence && !grammars[q])
             DGPP_LOG_INFO("draft confidence offer: slot={} pos={} index={} logit={:.9g}",
@@ -1646,6 +1683,8 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
   int mtp_depth_ = 0;
   int adaptive_neural_depth_ = 0, batched_neural_depth_ = 0;
   bool batched_draft_confidence_ = false;
+  struct DepthCounts { uint64_t considered = 0, dropped = 0; };
+  std::vector<DepthCounts> sampled_tool_depth_;
   int batched_draft_min_depth_ = 2;
   uint64_t batch_draft_early_rows_ = 0, batch_draft_early_calls_ = 0;
   bool mtp_schedule_ = false, mtp_adapt_ = true;

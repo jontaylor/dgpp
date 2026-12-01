@@ -578,6 +578,18 @@ DGPP_TEST(tool_grammar_literal_proposals_follow_only_shared_dsml_structure) {
   }
 }
 
+DGPP_TEST(tool_grammar_draft_width_distinguishes_reasoning_from_tool_syntax) {
+  const GrammarVocab vocab = dsml_vocab();
+  GrammarState state(&vocab, spec_of(GrammarSpec::Mode::kAuto), true);
+  require(state.drafting_free_text(), "normal reasoning can shorten its draft");
+  state.advance(vocab.markers().think_close.id);
+  require(state.drafting_free_text(), "ordinary text before an optional tool call");
+  state.advance('<');
+  require(!state.drafting_free_text(), "preserve the opening delimiter");
+  state.advance(kDsmlTag);
+  require(!state.drafting_free_text(), "preserve the tool syntax");
+}
+
 DGPP_TEST(tool_grammar_dsml_required_call_walks_the_tagged_shape) {
   const GrammarVocab vocab = dsml_vocab();
   require(vocab.usable() && vocab.markers().tool_format() == dgpp::text::ToolFormat::kDsml,
