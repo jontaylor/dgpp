@@ -2887,6 +2887,14 @@ if(DGPP_B12X_AOT_DIR AND EXISTS "${DGPP_B12X_AOT_DIR}/dgpp_b12x_mxfp4_nibble_fp3
     add_executable(mx_flat_prebound_dispatch_test tests/cuda/mx_flat_prebound_dispatch_test.cpp)
     target_link_libraries(mx_flat_prebound_dispatch_test PRIVATE dgpp_sm12x_moe CUDA::cuda_driver)
     dgpp_set_common(mx_flat_prebound_dispatch_test)
+
+    add_executable(mx_packet_eager_decode_test EXCLUDE_FROM_ALL
+        tests/cuda/mx_packet_eager_decode_test.cpp tests/cuda/mx_packet_eager_decode_fixture.cpp)
+    target_link_libraries(mx_packet_eager_decode_test PRIVATE dgpp_models_moe dgpp_mx_packet_codec CUDA::cuda_driver)
+    target_link_options(mx_packet_eager_decode_test PRIVATE
+        "-Wl,--wrap=cudaMemcpyAsync,--wrap=cudaGraphLaunch,--wrap=cudaStreamEndCapture"
+        "-Wl,--wrap=_ZN4dgpp8Sm12xMoe3runEPKtPKiPKfPfiP11CUstream_stPKmNS_6expert16ExpertProjectionEPKhb")
+    dgpp_set_common(mx_packet_eager_decode_test)
   endif()
   target_compile_definitions(glm_moe_test PRIVATE DGPP_TEST_B12X_MX_NIBBLES=1)
   add_test(NAME glm_moe_test_mx_nibbles COMMAND ${CMAKE_COMMAND} -E env DGPP_MOE_B12X=1

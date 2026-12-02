@@ -527,6 +527,12 @@ two-bit scale selectors for projections whose native exponents fit the
 four-value window. Both archive layouts use the `.mxpacket.direct` suffix.
 Use a separate image directory for each layout you want to keep.
 
+On eager b12x decode, `DGPP_MX_PACKET_EAGER_DECODE_GROUP=1` submits the
+resident encoded experts together and starts reads for missing experts before
+that group runs. An all-resident call captures or reuses the shared, routed and
+fold graph after uploading the current bindings. This applies to both generic
+and prebound readers. The default `0` uses execution-slot-sized waves.
+
 With the direct b12x reader and resident-first W4A8 prefill,
 `DGPP_MX_PACKET_DIRECT_PREFILL_GROUP=1` submits the resident experts in a
 single group. Their encoded addresses stay valid through the down projection.

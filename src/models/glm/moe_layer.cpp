@@ -2118,8 +2118,8 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
   // A paused graph has already produced its input before publishing demand.
   const auto* verify_input = ready ? sm12x_moe_->prepared_verify_input(tokens)
                                   : sm12x_moe_->prepare_verify_input(hidden, tokens, stream);
-  auto run_wave = [&](expert::ExpertProjection part = expert::ExpertProjection::kAll) {
-    sm12x_moe_->run(hidden, d_ids_, d_weights_, slots, tokens, stream, nullptr, part, verify_input);
+  auto run_wave = [&](expert::ExpertProjection part = expert::ExpertProjection::kAll, bool encoded = false) {
+    return sm12x_moe_->run(hidden, d_ids_, d_weights_, slots, tokens, stream, nullptr, part, verify_input, encoded);
   };
   std::vector<size_t> routed;
   for (const int e : active_experts) routed.push_back(cache_experts[static_cast<size_t>(e)]);
@@ -2159,6 +2159,61 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
     DGPP_CUDA_OK(cudaStreamWaitEvent(stream, sh_lane_join_));
     launch_moe_slot_accum(out, slots, d_weights_, tokens, H, K, stream);
   };
+  using Group = expert::EagerPacketGroup;
+  auto account_encoded = [&](size_t experts, size_t rows, bool prebound, Group group) {
+    if (prebound) {
+      const auto path = graph_finishes ? expert::FlatDispatch::kGraphService :
+                        prefill ? expert::FlatDispatch::kEagerPrefill : expert::FlatDispatch::kEagerDecode;
+      cache.record_flat_dispatch(path, experts, rows);
+    }
+    cache.record_packet_dispatch(prefill, experts, rows, graph_finishes);
+    if (!prefill && !graph_finishes) cache.record_eager_packet_group(group, experts);
+  };
+  // prepare() uploads the current route and bindings before every launch. The
+  // graph captures their stable device address, the chosen reader and the fold.
+  auto launch_eager_graph = [&](bool encoded) {
+    auto& binding = paged_bindings_[cache_experts.front()];
+    if (binding.cache_identity != cache.binding_identity()) {
+      for (auto& [rows, graph] : binding.decode_graphs) DGPP_CUDA_OK(cudaGraphExecDestroy(graph.exec));
+      binding.decode_graphs.clear();
+      binding.cache_identity = cache.binding_identity();
+    }
+    std::array<uint64_t,18> signature{};
+    for (size_t m = 0; m < 3; ++m) {
+      const auto& q = w_.shared[m];
+      signature[m*6] = reinterpret_cast<uintptr_t>(q.payload);
+      signature[m*6+1] = reinterpret_cast<uintptr_t>(q.scales);
+      signature[m*6+2] = q.rows; signature[m*6+3] = q.cols;
+      signature[m*6+4] = q.scale_block_rows; signature[m*6+5] = q.scale_block_cols;
+    }
+    auto& graph = binding.decode_graphs[tokens];
+    if (graph.exec && (graph.hidden != hidden || graph.out != out ||
+                       graph.shared_signature != signature || graph.encoded != encoded)) {
+      DGPP_CUDA_OK(cudaGraphExecDestroy(graph.exec)); graph.exec = nullptr;
+    }
+    const bool captured = !graph.exec;
+    if (captured) {
+      cudaGraph_t captured_graph = nullptr;
+      DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+      try {
+        shared();
+        graph.flat_prebound = run_wave(expert::ExpertProjection::kAll, encoded);
+        finish();
+      } catch (...) {
+        (void)cudaStreamEndCapture(stream, &captured_graph);
+        if (captured_graph) (void)cudaGraphDestroy(captured_graph);
+        throw;
+      }
+      DGPP_CUDA_OK(cudaStreamEndCapture(stream, &captured_graph));
+      const auto status = cudaGraphInstantiate(&graph.exec, captured_graph, nullptr, nullptr, 0);
+      DGPP_CUDA_OK(cudaGraphDestroy(captured_graph)); DGPP_CUDA_OK(status);
+      graph.hidden = hidden; graph.out = out; graph.shared_signature = signature; graph.encoded = encoded;
+    }
+    DGPP_CUDA_OK(cudaGraphLaunch(graph.exec, stream));
+    if (encoded)
+      account_encoded(routed.size(), h_ids_.size(), graph.flat_prebound,
+                      captured ? Group::kGraphCapture : Group::kGraphReplay);
+  };
   if (resident) {
     std::vector<expert::ExpertExecutionLease> leases;
     leases.reserve(routed.size());
@@ -2175,42 +2230,7 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
       return;
     }
     sm12x_moe_->prepare(h_ids_, addresses, tokens, stream);
-    auto& binding = paged_bindings_[cache_experts.front()];
-    if (binding.cache_identity != cache.binding_identity()) {
-      for (auto& [rows, graph] : binding.decode_graphs) DGPP_CUDA_OK(cudaGraphExecDestroy(graph.exec));
-      binding.decode_graphs.clear();
-      binding.cache_identity = cache.binding_identity();
-    }
-    std::array<uint64_t,18> signature{};
-    for (size_t m = 0; m < 3; ++m) {
-      const auto& q = w_.shared[m];
-      signature[m*6] = reinterpret_cast<uintptr_t>(q.payload);
-      signature[m*6+1] = reinterpret_cast<uintptr_t>(q.scales);
-      signature[m*6+2] = q.rows; signature[m*6+3] = q.cols;
-      signature[m*6+4] = q.scale_block_rows; signature[m*6+5] = q.scale_block_cols;
-    }
-    auto& graph = binding.decode_graphs[tokens];
-    if (graph.exec && (graph.hidden != hidden || graph.out != out || graph.shared_signature != signature)) {
-      DGPP_CUDA_OK(cudaGraphExecDestroy(graph.exec)); graph.exec = nullptr;
-    }
-    if (!graph.exec) {
-      cudaGraph_t captured = nullptr;
-      DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-      try {
-        shared();
-        run_wave();
-        finish();
-      } catch (...) {
-        (void)cudaStreamEndCapture(stream, &captured);
-        if (captured) (void)cudaGraphDestroy(captured);
-        throw;
-      }
-      DGPP_CUDA_OK(cudaStreamEndCapture(stream, &captured));
-      const auto status = cudaGraphInstantiate(&graph.exec, captured, nullptr, nullptr, 0);
-      DGPP_CUDA_OK(cudaGraphDestroy(captured)); DGPP_CUDA_OK(status);
-      graph.hidden = hidden; graph.out = out; graph.shared_signature = signature;
-    }
-    DGPP_CUDA_OK(cudaGraphLaunch(graph.exec, stream));
+    launch_eager_graph(false);
     cache.release_native_leases(leases);
     return;
   }
@@ -2219,12 +2239,28 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
   // before admitting misses, which may relocate their cache slots.
   std::vector<size_t> complete, missing;
   std::vector<int> complete_ids;
-  // Packet residents require bounded V2 scratch just like streamed inputs.
-  // The ready executor can decode a whole resident wave in a single launch.
   const bool packets = cache.memory().compressed_packet_pool();
+  const bool encoded = packets && packet_decode(tokens);
+  static const bool group_eager_decode = [] {
+    const char* flag = std::getenv("DGPP_MX_PACKET_EAGER_DECODE_GROUP");
+    return flag && std::string_view(flag) == "1";
+  }();
+  const bool group_residents = group_eager_decode && !graph_finishes && !prefill && encoded &&
+                               cache.memory().packet_direct == expert::PacketDirect::kB12x;
+  std::vector<expert::PacketSource> sources(encoded ? E : 0);
+  auto prepare_encoded = [&](std::span<const int> ids, const auto& source_at) {
+    std::fill(sources.begin(), sources.end(), source_at(0));
+    size_t rows = h_counts_[ids.front()];
+    for (size_t i = 1; i < ids.size(); ++i) {
+      sources[ids[i]] = source_at(i);
+      rows += h_counts_[ids[i]];
+    }
+    sm12x_moe_->prepare(h_ids_, {}, tokens, stream, ids, sources);
+    return rows;
+  };
   for (size_t j = 0; j < routed.size(); ++j) {
     const auto e = routed[j];
-    if (!packets && cache.residency().chunks[e] == cache.experts()[e].records.size()) {
+    if ((!packets || group_residents) && cache.residency().chunks[e] == cache.experts()[e].records.size()) {
       complete.push_back(e);
       complete_ids.push_back(active_experts[j]);
     } else missing.push_back(j);
@@ -2233,15 +2269,29 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
   // resident experts run. No speculative device allocation or cache binding
   // changes occur here.
   if (!projections && !missing.empty()) {
-    if (expert::group_reads_enabled()) {
+    if (group_residents || expert::group_reads_enabled()) {
       std::vector<size_t> next;
-      const size_t count = std::min(missing.size(), cache.memory().execution_slots);
+      const size_t capacity = group_residents ? cache.demand_group_capacity() : cache.memory().execution_slots;
+      const size_t count = std::min(missing.size(), capacity);
       for (size_t j = 0; j < count; ++j) next.push_back(routed[missing[j]]);
       (void)cache.prime_group(next, prefill);
     } else (void)cache.prefetch(routed[missing.front()]);
   }
+  if (group_residents && missing.empty()) {
+    cache.execute_resident_packets(complete, [&](auto resident_sources) {
+      prepare_encoded(complete_ids, [&](size_t i) { return resident_sources[i]; });
+      launch_eager_graph(true);
+    });
+    return;
+  }
   shared();
-  if (!complete.empty()) {
+  if (group_residents && !complete.empty()) {
+    cache.execute_resident_packets(complete, [&](auto resident_sources) {
+      const auto rows = prepare_encoded(complete_ids, [&](size_t i) { return resident_sources[i]; });
+      const bool prebound = run_wave(expert::ExpertProjection::kAll, true);
+      account_encoded(complete.size(), rows, prebound, Group::kResident);
+    });
+  } else if (!complete.empty()) {
     if (!cache.prepare_resident(complete)) throw std::logic_error("b12x resident subset changed during preparation");
     std::vector<expert::ExpertExecutionLease> leases;
     leases.reserve(complete.size());
@@ -2263,20 +2313,12 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
   if ((packets || independent_ready || projections) && !missing.empty()) {
     std::vector<size_t> selected;
     for (auto j : missing) selected.push_back(routed[j]);
-    const bool encoded = packets && packet_decode(tokens);
-    std::vector<expert::PacketSource> sources(encoded ? E : 0);
     cache.execute_ready(selected, [&](std::span<const size_t> inputs,
                                      std::span<const expert::ExpertExecutionLease> leases) {
       std::vector<int> ids;
-      int routed_rows = 0;
       for (size_t i = 0; i < inputs.size(); ++i) {
         const int id = active_experts[missing[inputs[i]]];
-        if (encoded) {
-          const auto source = leases[i].packet_source();
-          if (!i) std::fill(sources.begin(), sources.end(), source);
-          sources[id] = source;
-          routed_rows += h_counts_[id];
-        } else {
+        if (!encoded) {
           const auto* data = leases[i].packed_data();
           if (!i) std::fill(addresses.begin(), addresses.end(), data);
           addresses[id] = data;
@@ -2284,15 +2326,9 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
         ids.push_back(id);
       }
       if (encoded) {
-        sm12x_moe_->prepare(h_ids_, {}, tokens, stream, ids, sources);
-        const bool prebound = sm12x_moe_->run(hidden, d_ids_, d_weights_, slots, tokens, stream, nullptr,
-                                              expert::ExpertProjection::kAll, nullptr, true);
-        if (prebound) {
-          const auto path = graph_finishes ? expert::FlatDispatch::kGraphService :
-                            prefill ? expert::FlatDispatch::kEagerPrefill : expert::FlatDispatch::kEagerDecode;
-          cache.record_flat_dispatch(path, ids.size(), routed_rows);
-        }
-        cache.record_packet_dispatch(prefill, ids.size(), routed_rows, graph_finishes);
+        const auto rows = prepare_encoded(ids, [&](size_t i) { return leases[i].packet_source(); });
+        const bool prebound = run_wave(expert::ExpertProjection::kAll, true);
+        account_encoded(ids.size(), rows, prebound, Group::kBounded);
       } else {
         sm12x_moe_->prepare(h_ids_, addresses, tokens, stream, ids);
         run_wave();

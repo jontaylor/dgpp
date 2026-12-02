@@ -344,7 +344,7 @@ class SiteEnvTest(unittest.TestCase):
         flags = {"DGPP_MOE_MX_NATIVE_PREFILL": "1", "DGPP_MOE_MX_NATIVE_TILE_ROWS": "128",
                  "DGPP_MOE_MX_NATIVE_STAGES": "2", "DGPP_MOE_MX_NATIVE_TAIL_SKIP": "1",
                  "DGPP_MX_VERIFY_SINGLETONS": "1", "DGPP_MX_NATIVE_VERIFY": "1",
-                 "DGPP_MX_GROUPED_WIDE_VERIFY": "1",
+                 "DGPP_MX_GROUPED_WIDE_VERIFY": "1", "DGPP_MX_PACKET_EAGER_DECODE_GROUP": "1",
                  "DGPP_AUDIT_PREFIX_REUSE": "1",
                  "DGPP_CSA2_LISTED_PREFILL": "1", "DGPP_MX_FUSED_ACTIVATION": "3", "DGPP_CSA2_PREFILL_MERGE4": "1", "DGPP_CSA2_PREFILL_SPLITS": "4",
                  "DGPP_EAGER_PICK_TRANSPORT": "stream-gather", "DGPP_DSV41_PICK_PREFETCH_MIB": "20",

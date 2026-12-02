@@ -26,6 +26,7 @@ bool ready_worker_enabled();
 bool group_reads_enabled();
 enum class PacketDirect : uint8_t { kOff, kV1, kB12x };
 enum class FlatDispatch : unsigned { kGraphHit, kGraphService, kEagerDecode, kEagerPrefill };
+enum class EagerPacketGroup { kBounded, kResident, kGraphCapture, kGraphReplay };
 struct FlatDispatchCounts { uint64_t waves = 0, experts = 0, routed_rows = 0; };
 struct PacketSource {
   const uint8_t* data = nullptr;
@@ -241,6 +242,8 @@ struct CacheStats {
   uint64_t packet_direct_graph_experts = 0, packet_direct_graph_rows = 0;
   uint64_t packet_direct_service_experts = 0, packet_direct_service_rows = 0;
   uint64_t packet_direct_resident_experts = 0, packet_direct_mapped_experts = 0;
+  uint64_t packet_eager_decode_groups = 0, packet_eager_resident_groups = 0, packet_eager_resident_experts = 0;
+  uint64_t packet_eager_graph_captures = 0, packet_eager_graph_replays = 0;
   // Submitted direct W13/W2 prefill pairs. Bulk groups use one pool reader
   // fence for the entire resident prefix. Bytes count descriptor H2D copies.
   uint64_t packet_prefill_w4a8_groups = 0, packet_prefill_w4a8_experts = 0, packet_prefill_w4a8_rows = 0;
@@ -354,6 +357,7 @@ class ExpertCache {
   void record_native_hits(std::span<const size_t> selected, bool packet_consumer = false, bool flat_prebound = false);
   void record_flat_dispatch(FlatDispatch path, size_t experts, size_t routed_rows);
   void record_packet_dispatch(bool prefill, size_t experts, size_t routed_rows, bool graph_service = false);
+  void record_eager_packet_group(EagerPacketGroup group, size_t experts);
   void record_packet_prefill_w4a8(size_t experts, size_t rows, bool bulk, size_t binding_bytes, size_t view_bytes);
   void record_packet_wide_verify_w4a8(size_t experts, size_t rows, bool bulk, size_t binding_bytes, size_t view_bytes);
   // Prepare a complete routed set before pinning any members. Returns false

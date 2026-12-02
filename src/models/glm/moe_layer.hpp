@@ -502,6 +502,7 @@ class GlmMoeLayer {
     const uint16_t* hidden = nullptr;
     uint16_t* out = nullptr;
     std::array<uint64_t, 18> shared_signature{};
+    bool encoded = false, flat_prebound = false;
   };
   struct PagedBindings {
     uint64_t cache_identity = 0;

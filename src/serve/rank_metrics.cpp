@@ -103,6 +103,11 @@ void write_rank_metrics(prom::Writer& w, const RankIdentity& id,
         w.counter("dgpp_rank_expert_packet_direct_service_experts_total", "Direct compressed expert executions in graph miss service.", c.packet_direct_service_experts, labels);
         w.counter("dgpp_rank_expert_packet_direct_mapped_experts_total", "Direct executions using mapped compressed input.", c.packet_direct_mapped_experts, labels);
         w.counter("dgpp_rank_expert_packet_direct_resident_experts_total", "Direct executions using compressed pool slots.", c.packet_direct_resident_experts, labels);
+        w.counter("dgpp_rank_expert_packet_eager_decode_groups_total", "Encoded eager decode groups submitted, including graph launches.", c.packet_eager_decode_groups, labels);
+        w.counter("dgpp_rank_expert_packet_eager_resident_groups_total", "Encoded eager decode groups submitted under one pool reader.", c.packet_eager_resident_groups, labels);
+        w.counter("dgpp_rank_expert_packet_eager_resident_experts_total", "Resident experts in those eager decode groups.", c.packet_eager_resident_experts, labels);
+        w.counter("dgpp_rank_expert_packet_eager_graph_captures_total", "First launches of captured all-resident eager decode graphs.", c.packet_eager_graph_captures, labels);
+        w.counter("dgpp_rank_expert_packet_eager_graph_replays_total", "Reuses of captured all-resident eager decode graphs.", c.packet_eager_graph_replays, labels);
         w.counter("dgpp_rank_expert_packet_fallback_decode_expansions_total", "Full native records materialized for ordinary decode with a direct reader enabled.", c.packet_fallback_decode_expansions, labels);
         w.counter("dgpp_rank_expert_packet_fallback_prefill_expansions_total", "Full native records materialized for ordinary prefill with a direct reader enabled.", c.packet_fallback_prefill_expansions, labels);
         if (x.memory.packet_direct == expert::PacketDirect::kB12x) {

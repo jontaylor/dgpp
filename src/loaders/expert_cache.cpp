@@ -930,6 +930,15 @@ void ExpertCache::record_packet_dispatch(bool prefill, size_t experts, size_t ro
     c.packet_direct_service_rows += routed_rows;
   }
 }
+void ExpertCache::record_eager_packet_group(EagerPacketGroup group, size_t experts) {
+  auto& c = state_->counters;
+  ++c.packet_eager_decode_groups;
+  if (group == EagerPacketGroup::kBounded) return;
+  ++c.packet_eager_resident_groups;
+  c.packet_eager_resident_experts += experts;
+  c.packet_eager_graph_captures += group == EagerPacketGroup::kGraphCapture;
+  c.packet_eager_graph_replays += group == EagerPacketGroup::kGraphReplay;
+}
 void ExpertCache::record_packet_prefill_w4a8(size_t experts, size_t rows, bool bulk,
                                             size_t binding_bytes, size_t view_bytes) {
   record_packet_dispatch(true, experts, rows);
@@ -1170,9 +1179,9 @@ void ExpertCache::execute_resident_packets(std::span<const size_t> selected,
   auto& s = *state_;
   s.check();
   if (s.memory.packet_direct != PacketDirect::kB12x)
-    throw std::invalid_argument("expert cache: resident packet prefill requires MXD1");
+    throw std::invalid_argument("expert cache: resident packet group requires direct b12x");
   if (s.counters.active_execution_slots || s.counters.active_native_leases)
-    throw std::logic_error("expert cache: resident packet prefill requires quiescent leases");
+    throw std::logic_error("expert cache: resident packet group requires quiescent leases");
   if (selected.empty()) return;
   std::vector<PacketSource> sources;
   sources.reserve(selected.size());

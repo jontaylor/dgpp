@@ -3158,6 +3158,16 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
         out.append(",\"packet_fallback_prefill_expansions\":");
         append_json_uint(&out, x.cache.packet_fallback_prefill_expansions);
         if (x.memory.packet_direct == expert::PacketDirect::kB12x) {
+          out.append(",\"packet_eager_decode_groups\":");
+          append_json_uint(&out, x.cache.packet_eager_decode_groups);
+          out.append(",\"packet_eager_resident_groups\":");
+          append_json_uint(&out, x.cache.packet_eager_resident_groups);
+          out.append(",\"packet_eager_resident_experts\":");
+          append_json_uint(&out, x.cache.packet_eager_resident_experts);
+          out.append(",\"packet_eager_graph_captures\":");
+          append_json_uint(&out, x.cache.packet_eager_graph_captures);
+          out.append(",\"packet_eager_graph_replays\":");
+          append_json_uint(&out, x.cache.packet_eager_graph_replays);
           out.append(",\"packet_prefill_w4a8_groups\":");
           append_json_uint(&out, x.cache.packet_prefill_w4a8_groups);
           out.append(",\"packet_prefill_w4a8_experts\":");
