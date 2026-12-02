@@ -2167,7 +2167,10 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
       cache.record_flat_dispatch(path, experts, rows);
     }
     cache.record_packet_dispatch(prefill, experts, rows, graph_finishes);
-    if (!prefill && !graph_finishes) cache.record_eager_packet_group(group, experts);
+    if (!prefill) {
+      if (graph_finishes) cache.record_service_packet_group(group == Group::kResident, experts);
+      else cache.record_eager_packet_group(group, experts);
+    }
   };
   // prepare() uploads the current route and bindings before every launch. The
   // graph captures their stable device address, the chosen reader and the fold.
@@ -2245,8 +2248,14 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
     const char* flag = std::getenv("DGPP_MX_PACKET_EAGER_DECODE_GROUP");
     return flag && std::string_view(flag) == "1";
   }();
-  const bool group_residents = group_eager_decode && !graph_finishes && !prefill && encoded &&
-                               cache.memory().packet_direct == expert::PacketDirect::kB12x;
+  static const bool group_service_decode = [] {
+    const char* flag = std::getenv("DGPP_MX_PACKET_SERVICE_DECODE_GROUP");
+    return flag && std::string_view(flag) == "1";
+  }();
+  // A complete-layer demand leaves every routed slot to the service stream.
+  // Partial execution and split projections retain their own ownership rules.
+  const bool group_residents = !prefill && encoded && cache.memory().packet_direct == expert::PacketDirect::kB12x &&
+      (ready ? group_service_decode && !ready->executed_bindings && !projections : group_eager_decode);
   std::vector<expert::PacketSource> sources(encoded ? E : 0);
   auto prepare_encoded = [&](std::span<const int> ids, const auto& source_at) {
     std::fill(sources.begin(), sources.end(), source_at(0));
@@ -2277,7 +2286,7 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
       (void)cache.prime_group(next, prefill);
     } else (void)cache.prefetch(routed[missing.front()]);
   }
-  if (group_residents && missing.empty()) {
+  if (!graph_finishes && group_residents && missing.empty()) {
     cache.execute_resident_packets(complete, [&](auto resident_sources) {
       prepare_encoded(complete_ids, [&](size_t i) { return resident_sources[i]; });
       launch_eager_graph(true);
@@ -2291,6 +2300,9 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
       const bool prebound = run_wave(expert::ExpertProjection::kAll, true);
       account_encoded(complete.size(), rows, prebound, Group::kResident);
     });
+    // The outer graph owns shared, fold and commit. A stale directory can
+    // pause a layer whose selected experts are now all physically resident.
+    if (missing.empty()) return;
   } else if (!complete.empty()) {
     if (!cache.prepare_resident(complete)) throw std::logic_error("b12x resident subset changed during preparation");
     std::vector<expert::ExpertExecutionLease> leases;

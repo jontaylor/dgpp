@@ -2,6 +2,8 @@
 // Each rank bank holds seven records: LE uint64 flat length, native V2 page,
 // complete MXF1 bytes. The first six have compact scales and the last has raw
 // scales. Native and MXF1 inputs are independently checked byte for byte.
+#include "mx_packet_eager_decode_fixture.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -16,7 +18,6 @@
 #include <unistd.h>
 #include <vector>
 
-#include "loaders/expert_store.hpp"
 #include "loaders/mx_direct_binding.hpp"
 #include "loaders/mx_direct_codec.hpp"
 #include "loaders/mx_packet_format.hpp"
@@ -228,5 +229,65 @@ void prepare(unsigned rank, const fs::path& bank, const fs::path& dir) {
       "EAGER_FIXTURE rank=%u unique_records=%zu resident_set=80 new_misses=2 raw=3 compact=79 "
       "signed_codes_scales_exact=1\n",
       rank, distinct.size());
+}
+std::shared_ptr<expert::ExpertStore> open_store(unsigned rank, const fs::path& dir, bool encoded) {
+  need(rank < 2, "fixture rank");
+  return std::make_shared<expert::ExpertStore>(image(dir, encoded), identity(rank, encoded), E,
+                                               expert::IoMode::kDirect, true);
+}
+
+expert::CacheConfig cache_config(const expert::ExpertStore& store) {
+  using namespace expert;
+  constexpr int Hot = 80, Slots = 12;
+  const auto& id = store.identity();
+  const bool stock = !id.mx_packet;
+  CacheConfig cfg;
+  cfg.packed_fp4 = cfg.reads.require_mx_nibbles = true;
+  cfg.packet_direct = stock ? PacketDirect::kOff : PacketDirect::kB12x;
+  cfg.packet_size_classes = !stock;
+  cfg.execution_slots = Slots;
+  cfg.reads.buffers = 15;
+  cfg.reads.workers = 8;
+  cfg.reads.max_pending = 256;
+  cfg.planner.minimum_fraction = 0;
+  cfg.planner.cooldown_routes = 0;
+  cfg.planner.learn_load_cost = false;
+  cfg.planner.decay_routes = 1e12;
+  cfg.planner.budget_bytes = cfg.reads.staging_budget_bytes = UINT64_MAX;
+  auto mem = expert_cache_memory(id, cfg, store.packet_sizes());
+  const auto pool =
+      stock ? (Hot + 2) * mem.cache_slot_bytes
+            : plan_packet_pool(store.packet_sizes().sorted_blob_bytes, UINT64_MAX, Hot).bytes();
+  cfg.planner.budget_bytes =
+      mem.staging_bytes + mem.execution_slots * mem.execution_slot_bytes + pool;
+  return cfg;
+}
+
+void prepare_cache(expert::ExpertCache& cache) {
+  using namespace expert;
+  constexpr int Hot = 80, Slots = 12;
+  const bool stock = cache.memory().packet_direct == PacketDirect::kOff;
+  cache.initialize();
+  need(cache.memory().cache_slots == size_t(stock ? Hot + 2 : Hot) &&
+           cache.memory().execution_slots == Slots,
+       "fixture slot budget");
+  for (int e = 0; e < (stock ? Hot + 2 : Hot); ++e) {
+    const std::array<size_t, 1> one{size_t(e)};
+    cache.observe(one);
+    if (stock)
+      cache.acquire(e).release();
+    else
+      cache.execute_ready(
+          one, [](auto, auto leases) { need(leases.front().packet_source().data, "seed packet"); },
+          nullptr, {}, false, false, ReadyGrouping::kAvailable, PacketDirect::kB12x);
+  }
+  // Keep the two small victims cold. The large misses must be admitted even
+  // if the two outstanding reads complete in opposite orders on the ranks.
+  for (int i = 0; i < 40; ++i)
+    for (size_t e = 0; e < Hot + 2; ++e)
+      if (e != 1 && e != 2) cache.observe(std::array{e});
+  const auto count = size_t(stock ? Hot + 2 : Hot);
+  for (size_t e = 0; e < E; ++e)
+    need(cache.residency().chunks[e] == unsigned(e < count), "incorrect initial residency");
 }
 }  // namespace eager

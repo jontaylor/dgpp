@@ -108,6 +108,10 @@ void write_rank_metrics(prom::Writer& w, const RankIdentity& id,
         w.counter("dgpp_rank_expert_packet_eager_resident_experts_total", "Resident experts in those eager decode groups.", c.packet_eager_resident_experts, labels);
         w.counter("dgpp_rank_expert_packet_eager_graph_captures_total", "First launches of captured all-resident eager decode graphs.", c.packet_eager_graph_captures, labels);
         w.counter("dgpp_rank_expert_packet_eager_graph_replays_total", "Reuses of captured all-resident eager decode graphs.", c.packet_eager_graph_replays, labels);
+        w.counter("dgpp_rank_expert_packet_service_resident_groups_total", "Encoded routed groups submitted under one pool reader during paused graph service.", c.packet_service_resident_groups, labels);
+        w.counter("dgpp_rank_expert_packet_service_resident_experts_total", "Expert visits in those paused-service resident groups.", c.packet_service_resident_experts, labels);
+        w.counter("dgpp_rank_expert_packet_service_bounded_groups_total", "Encoded routed groups submitted in bounded waves during paused graph service.", c.packet_service_bounded_groups, labels);
+        w.counter("dgpp_rank_expert_packet_service_bounded_experts_total", "Expert visits in those paused-service bounded waves.", c.packet_service_bounded_experts, labels);
         w.counter("dgpp_rank_expert_packet_fallback_decode_expansions_total", "Full native records materialized for ordinary decode with a direct reader enabled.", c.packet_fallback_decode_expansions, labels);
         w.counter("dgpp_rank_expert_packet_fallback_prefill_expansions_total", "Full native records materialized for ordinary prefill with a direct reader enabled.", c.packet_fallback_prefill_expansions, labels);
         if (x.memory.packet_direct == expert::PacketDirect::kB12x) {

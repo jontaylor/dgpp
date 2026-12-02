@@ -533,6 +533,16 @@ that group runs. An all-resident call captures or reuses the shared, routed and
 fold graph after uploading the current bindings. This applies to both generic
 and prebound readers. The default `0` uses execution-slot-sized waves.
 
+When a paged target graph pauses for complete-layer b12x decode,
+`DGPP_MX_PACKET_SERVICE_DECODE_GROUP=1` submits the currently resident
+encoded experts together on the service stream. Reads for true misses start
+before this group runs. Their bounded waves use the same routed slots, and
+the outer graph performs the ordered fold after release. The default `0`
+uses bounded waves for every serviced expert. Both generic and prebound
+readers support this switch independently of eager decode grouping. Per-rank
+`packet_service_resident_groups`, `packet_service_bounded_groups` and their
+corresponding expert counts measure the actual service submissions.
+
 With the direct b12x reader and resident-first W4A8 prefill,
 `DGPP_MX_PACKET_DIRECT_PREFILL_GROUP=1` submits the resident experts in a
 single group. Their encoded addresses stay valid through the down projection.

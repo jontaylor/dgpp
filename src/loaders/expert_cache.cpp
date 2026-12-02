@@ -939,6 +939,16 @@ void ExpertCache::record_eager_packet_group(EagerPacketGroup group, size_t exper
   c.packet_eager_graph_captures += group == EagerPacketGroup::kGraphCapture;
   c.packet_eager_graph_replays += group == EagerPacketGroup::kGraphReplay;
 }
+void ExpertCache::record_service_packet_group(bool resident_group, size_t experts) {
+  auto& c = state_->counters;
+  if (resident_group) {
+    ++c.packet_service_resident_groups;
+    c.packet_service_resident_experts += experts;
+  } else {
+    ++c.packet_service_bounded_groups;
+    c.packet_service_bounded_experts += experts;
+  }
+}
 void ExpertCache::record_packet_prefill_w4a8(size_t experts, size_t rows, bool bulk,
                                             size_t binding_bytes, size_t view_bytes) {
   record_packet_dispatch(true, experts, rows);

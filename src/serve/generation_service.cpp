@@ -3168,6 +3168,14 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
           append_json_uint(&out, x.cache.packet_eager_graph_captures);
           out.append(",\"packet_eager_graph_replays\":");
           append_json_uint(&out, x.cache.packet_eager_graph_replays);
+          out.append(",\"packet_service_resident_groups\":");
+          append_json_uint(&out, x.cache.packet_service_resident_groups);
+          out.append(",\"packet_service_resident_experts\":");
+          append_json_uint(&out, x.cache.packet_service_resident_experts);
+          out.append(",\"packet_service_bounded_groups\":");
+          append_json_uint(&out, x.cache.packet_service_bounded_groups);
+          out.append(",\"packet_service_bounded_experts\":");
+          append_json_uint(&out, x.cache.packet_service_bounded_experts);
           out.append(",\"packet_prefill_w4a8_groups\":");
           append_json_uint(&out, x.cache.packet_prefill_w4a8_groups);
           out.append(",\"packet_prefill_w4a8_experts\":");

@@ -2895,6 +2895,19 @@ if(DGPP_B12X_AOT_DIR AND EXISTS "${DGPP_B12X_AOT_DIR}/dgpp_b12x_mxfp4_nibble_fp3
         "-Wl,--wrap=cudaMemcpyAsync,--wrap=cudaGraphLaunch,--wrap=cudaStreamEndCapture"
         "-Wl,--wrap=_ZN4dgpp8Sm12xMoe3runEPKtPKiPKfPfiP11CUstream_stPKmNS_6expert16ExpertProjectionEPKhb")
     dgpp_set_common(mx_packet_eager_decode_test)
+
+    add_executable(mx_packet_service_decode_test EXCLUDE_FROM_ALL
+        tests/cuda/mx_packet_service_decode_test.cpp tests/cuda/mx_packet_eager_decode_fixture.cpp)
+    target_link_libraries(mx_packet_service_decode_test PRIVATE dgpp_models_dsv41_layers dgpp_bus
+        dgpp_sched dgpp_text dgpp_mx_packet_codec CUDA::cuda_driver)
+    # Use the model's real private PagedGraphs implementation in this fixture.
+    set_source_files_properties(tests/cuda/mx_packet_service_decode_test.cpp PROPERTIES
+        COMPILE_OPTIONS "-fno-access-control;-ffunction-sections;-fdata-sections")
+    target_link_options(mx_packet_service_decode_test PRIVATE "-Wl,--gc-sections"
+        "-Wl,--wrap=cudaMemcpyAsync,--wrap=cudaGraphLaunch,--wrap=cudaStreamBeginCapture"
+        "-Wl,--wrap=_ZN4dgpp8Sm12xMoe7prepareESt4spanIKiLm18446744073709551615EES1_IKPKhLm18446744073709551615EEiP11CUstream_stS3_S1_IKNS_6expert12PacketSourceELm18446744073709551615EE"
+        "-Wl,--wrap=_ZN4dgpp8Sm12xMoe3runEPKtPKiPKfPfiP11CUstream_stPKmNS_6expert16ExpertProjectionEPKhb")
+    dgpp_set_common(mx_packet_service_decode_test)
   endif()
   target_compile_definitions(glm_moe_test PRIVATE DGPP_TEST_B12X_MX_NIBBLES=1)
   add_test(NAME glm_moe_test_mx_nibbles COMMAND ${CMAKE_COMMAND} -E env DGPP_MOE_B12X=1

@@ -20,50 +20,16 @@
 #include "kernels/sm12x_moe.hpp"
 #include "loaders/expert_cache_cuda.hpp"
 #include "models/glm/moe_layer.hpp"
-
-namespace eager {
-void prepare(unsigned rank, const std::filesystem::path& bank, const std::filesystem::path& dir);
-}
+#include "mx_packet_eager_decode_fixture.hpp"
+#include "mx_packet_decode_test_support.hpp"
 
 namespace {
 using namespace dgpp;
 using namespace dgpp::expert;
-constexpr int T = 48, H = 5120, I = 1152, E = 384, K = 6, Hot = 80, Slots = 12;
+using namespace mx_test;
+constexpr int T = 48;
 const size_t host_packet_bytes = Sm12xMoe::pinned_bytes();
-using Clock = std::chrono::steady_clock;
-namespace fs = std::filesystem;
 
-void require(bool value, const char* msg) {
-  if (!value) throw std::runtime_error(msg);
-}
-void driver(CUresult status) {
-  if (status != CUDA_SUCCESS) {
-    const char* msg = nullptr;
-    cuGetErrorString(status, &msg);
-    throw std::runtime_error(msg ? msg : "CUDA driver");
-  }
-}
-struct Stream {
-  cudaStream_t s = nullptr;
-  Stream() { DGPP_CUDA_OK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking)); }
-  ~Stream() { cudaStreamDestroy(s); }
-};
-template <class V>
-struct Device {
-  V* ptr = nullptr;
-  explicit Device(size_t n) { DGPP_CUDA_OK(cudaMalloc(&ptr, n * sizeof(V))); }
-  ~Device() { cudaFree(ptr); }
-  Device(const Device&) = delete;
-  void upload(const std::vector<V>& v) {
-    DGPP_CUDA_OK(cudaMemcpy(ptr, v.data(), v.size() * sizeof(V), cudaMemcpyHostToDevice));
-  }
-};
-template <class V>
-std::vector<V> download(const V* ptr, size_t n) {
-  std::vector<V> v(n);
-  DGPP_CUDA_OK(cudaMemcpy(v.data(), ptr, n * sizeof(V), cudaMemcpyDeviceToHost));
-  return v;
-}
 struct Calls {
   int uploads = 0, eager = 0, capture_aot = 0, graph_launches = 0, captured_nodes = 0;
   bool encoded = false, prebound = false;
@@ -156,136 +122,18 @@ std::vector<int32_t> routes(int pass) {
   require(std::set<int32_t>(ids.begin(), ids.end()).size() == Hot, "distinct target routes");
   return ids;
 }
-struct Inputs {
-  Device<uint16_t> hidden{T * H}, out{T * H}, router{E * H};
-  Device<float> bias{E}, scale{size_t(I / 128) * (H / 128)};
-  Device<uint8_t> shared{size_t(H) * I};
-  Device<int32_t> table{T * K};
-  Device<int64_t> token{T};
-  std::vector<GlmFp4Matrix> matrices = std::vector<GlmFp4Matrix>(E * 3);
-  GlmMoeWeights weights{};
-  GlmMoeConfig cfg{};
-  Inputs() {
-    std::vector<uint16_t> r(size_t(E) * H);
-    for (int e = 0; e < E; ++e) r[size_t(e) * H + 5 * e] = 0x3c00 + (e % 7) * 64;
-    router.upload(r);
-    bias.upload(std::vector<float>(E));
-    shared.upload(std::vector<uint8_t>(H * I, 0x38));
-    scale.upload(std::vector<float>(size_t(I / 128) * (H / 128), 1.f / 2048.f));
-    std::vector<int64_t> tokens(T);
-    std::iota(tokens.begin(), tokens.end(), 0);
-    token.upload(tokens);
-    for (size_t j = 0; j < matrices.size(); ++j) {
-      auto& m = matrices[j];
-      m.rows = j % 3 == 2 ? H : I;
-      m.cols = j % 3 == 2 ? I : H;
-      m.scale_group = 32;
-    }
-    weights.router_gate = router.ptr;
-    weights.router_bias = bias.ptr;
-    weights.experts_fp4 = matrices.data();
-    for (int j = 0; j < 3; ++j) {
-      auto& m = weights.shared[j];
-      m.payload = shared.ptr;
-      m.scales = scale.ptr;
-      m.rows = j == 2 ? H : I;
-      m.cols = j == 2 ? I : H;
-    }
-    cfg.hidden = H;
-    cfg.inter = I;
-    cfg.n_experts = E;
-    cfg.top_k = K;
-    cfg.mx_packed_scales = true;
-    cfg.shared_run_lane = true;
-    cfg.shared_run_lane_min_rows = 1;
-    cfg.router_mode = MoeRouterMode::SqrtSoftplusBias;
-  }
-  void set(int pass, const std::vector<int32_t>& ids) {
-    std::vector<uint16_t> x(T * H);
-    uint32_t v = 9127 + pass;
-    for (auto& e : x) {
-      v = 1664525u * v + 1013904223u;
-      e = ((v >> 16) & 0x8000) | (0x3d80 + (v >> 23));
-    }
-    hidden.upload(x);
-    table.upload(ids);
-  }
-};
-template <class V>
-void compare(const fs::path& path, bool stock, const std::vector<V>& v) {
-  const auto bytes = v.size() * sizeof(V);
-  if (stock) {
-    std::ofstream f(path, std::ios::binary);
-    require(bool(f.write(reinterpret_cast<const char*>(v.data()), bytes)), "write native output");
-  } else {
-    require(fs::file_size(path) == bytes, "native output size");
-    std::vector<V> other(v.size());
-    std::ifstream f(path, std::ios::binary);
-    require(bool(f.read(reinterpret_cast<char*>(other.data()), bytes)), "read native output");
-    if (std::memcmp(v.data(), other.data(), bytes))
-      throw std::runtime_error("native bit mismatch in " + path.filename().string());
-  }
-}
-std::vector<PacketSource> sources(ExpertCache& cache, std::span<const size_t> all) {
-  std::vector<PacketSource> result(all.size());
-  cache.packet_bindings(all, result);
-  return result;
-}
 void run(int rank, std::string mode, const fs::path& dir) {
   const bool stock = mode == "stock", grouped = mode == "grouped";
   require(stock || grouped || mode == "bounded", "expected stock, bounded or grouped");
-  auto native = ExpertStore::open_repack_source((dir / "rank.native-mx").string());
-  auto id = native.identity();
-  require(id.rank == unsigned(rank) && id.world == 2 && native.records().size() == E,
-          "rank fixture geometry");
-  id.mx_packet = id.mx_direct_tiles = !stock;
-  auto store = std::make_shared<ExpertStore>(
-      (dir / (stock ? "rank.native-mx" : "rank.native-mx.mxpacket.direct")).string(), id, E,
-      IoMode::kDirect, true);
-  CacheConfig cfg;
-  cfg.packed_fp4 = cfg.reads.require_mx_nibbles = true;
-  cfg.packet_direct = stock ? PacketDirect::kOff : PacketDirect::kB12x;
-  cfg.packet_size_classes = !stock;
-  cfg.execution_slots = Slots;
-  cfg.reads.buffers = 15;
-  cfg.reads.workers = 8;
-  cfg.reads.max_pending = 256;
-  cfg.planner.minimum_fraction = 0;
-  cfg.planner.cooldown_routes = 0;
-  cfg.planner.learn_load_cost = false;
-  cfg.planner.decay_routes = 1e12;
-  cfg.planner.budget_bytes = cfg.reads.staging_budget_bytes = UINT64_MAX;
-  auto mem = expert_cache_memory(id, cfg, store->packet_sizes());
-  const auto pool =
-      stock ? (Hot + 2) * mem.cache_slot_bytes
-            : plan_packet_pool(store->packet_sizes().sorted_blob_bytes, UINT64_MAX, Hot).bytes();
-  cfg.planner.budget_bytes =
-      mem.staging_bytes + mem.execution_slots * mem.execution_slot_bytes + pool;
+  const auto store = eager::open_store(rank, dir, !stock);
+  const auto& id = store->identity();
+  const auto cfg = eager::cache_config(*store);
   Stream stream;
-  Inputs in;
+  Inputs in(T);
   ExpertCache cache(store, cfg, cuda_cache_storage(id, stream.s, true));
-  cache.initialize();
-  require(cache.memory().cache_slots == size_t(stock ? Hot + 2 : Hot) &&
-              cache.memory().execution_slots == Slots,
-          "fixture slot budget");
+  eager::prepare_cache(cache);
   std::vector<size_t> mapping(E);
   std::iota(mapping.begin(), mapping.end(), 0);
-  for (int e = 0; e < (stock ? Hot + 2 : Hot); ++e) {
-    const std::array<size_t, 1> one{size_t(e)};
-    cache.observe(one);
-    if (stock)
-      cache.acquire(e).release();
-    else
-      cache.execute_ready(
-          one,
-          [](auto, auto leases) { require(leases.front().packet_source().data, "seed packet"); },
-          nullptr, {}, false, false, ReadyGrouping::kAvailable, PacketDirect::kB12x);
-  }
-  // Keep the two small victims cold. The large misses must be admitted even
-  // if the two outstanding reads complete in opposite orders on the ranks.
-  for (int i = 0; i < 40; ++i)
-    for (size_t e = 0; e < Hot + 2; ++e)
-      if (e != 1 && e != 2) cache.observe(std::array{e});
   in.cfg.packet_direct = cfg.packet_direct;
   GlmMoeLayer layer(in.weights, in.cfg, T, T);
   layer.set_hash_routing(in.table.ptr, in.token.ptr, T);
@@ -318,6 +166,12 @@ void run(int rank, std::string mode, const fs::path& dir) {
     calls.encoded = !stock;
     calls.prebound = !stock && mx_direct::flat_prebound_requested();
     observing = &calls;
+    if (!pass) {
+      std::printf(
+          "EAGER_LAYER_READY rank=%d mode=%s prebound=%d format=%s resident=%d direct_io=1 T=48\n",
+          rank, mode.c_str(), calls.prebound, stock ? "native_v2" : "mxf1", stock ? 82 : 80);
+      std::fflush(stdout);
+    }
     const auto start = Clock::now();
     layer.enqueue_paged(in.hidden.ptr, in.out.ptr, T, cache, mapping, stream.s,
                         MoeExpertKernel::kGemv);
