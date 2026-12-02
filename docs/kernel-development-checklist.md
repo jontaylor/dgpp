@@ -27,6 +27,9 @@ while known baseline optimizations are missing.
 - [ ] **Replay real route distributions.** Include uneven expert populations,
   hot experts, reuse and sparsely populated tails. Uniform groups alone hid
   important differences. Check representative low- and high-skew layers.
+- [ ] **Cross both verifier row limits.** Sum the pending and offered tokens
+  across active requests. Test on either side of the graph and kernel limits.
+  Record which reader ran and how many weights it converted to canonical layout.
 - [ ] **Keep gate/up and down inputs realistic.** Gate/up share token inputs;
   down consumes distinct expert-specific activations. Do not invent reuse in
   the benchmark that the model cannot exploit.
@@ -142,6 +145,10 @@ while known baseline optimizations are missing.
   independent; do not serialize it behind routed expert preparation.
 - [ ] **Preserve read/copy/compute overlap.** Avoid a new wait-for-all barrier
   before executing ready experts; retain buffer ownership until consumers finish.
+- [ ] **Count launches for resident experts.** Use more distinct resident
+  experts than execution slots, first with all hits and then with a true miss.
+  Compare the number of routed kernel launches and binding uploads with the
+  existing path. Check the next graph replay after an expert moves.
 - [ ] **Account for scratch in the cache budget.** Reuse disjoint existing scratch
   with size/alignment/lifetime guards where safe. Extra persistent buffers can
   displace hot experts or filesystem cache and reverse a kernel-level win.

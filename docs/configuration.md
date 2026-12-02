@@ -527,6 +527,18 @@ two-bit scale selectors for projections whose native exponents fit the
 four-value window. Both archive layouts use the `.mxpacket.direct` suffix.
 Use a separate image directory for each layout you want to keep.
 
+For a TP2 MXF1 image with hidden size 5,120 and rank-local intermediate
+size 1,152, `DGPP_MX_PACKET_FLAT_PREBOUND=1` selects a dedicated b12x
+decode reader. The default is `0`. DGPP checks the indexed record lengths
+during memory planning and checks each header when it reads the record
+from storage. The cache supplies the code
+and scale addresses for each projection when it publishes a binding. This
+also applies to mapped misses and relocated resident experts. The grouped
+W4A8 prefill reader continues to consume the MXF1 archive directly.
+Build the grouped and paired `--flat-prebound` exports before enabling
+this setting on both ranks. The rank logs report which modules loaded and
+how many experts actually took each decode path. [Build and verification](mxfp4-packet-decoder.md)
+
 On eager b12x decode, `DGPP_MX_PACKET_EAGER_DECODE_GROUP=1` submits the
 resident encoded experts together and starts reads for missing experts before
 that group runs. An all-resident call captures or reuses the shared, routed and
@@ -550,6 +562,14 @@ Cold groups use bounded I/O pages. The default is `0`. Rank metrics report
 the number of W4A8 groups, resident groups, expert assignments and uploaded
 descriptor bytes.
 
+`DGPP_MX_GROUPED_WIDE_VERIFY=1` selects the prepared grouped expert kernel
+when a native MXFP4 verification batch exceeds b12x's 64 target rows.
+The row count includes each request's pending token and its draft tokens.
+The native W4A8 kernels quantize the expert activations to FP8. The direct
+MXF1 and MXD1 readers can consume the encoded records in those kernels.
+The default is `0`, which uses grouped GEMV with canonical weights above
+the b12x limit.
+
 `DGPP_EXPERT_POOL_VMM` selects the allocation of the persistent expert
 pool. The default `off` uses `cudaMalloc`. On a CUDA device with virtual
 memory management, `plain` maps an ordinary device allocation and
@@ -557,7 +577,10 @@ memory management, `plain` maps an ordinary device allocation and
 confirmed grant from the driver. Each rank logs the useful and mapped
 byte counts at startup. The cache keeps the same slot count and the expert
 kernels read the same logical layout. The data pattern and the instructions
-used to populate the allocation affect hardware compression.
+used to populate the allocation affect hardware compression. The
+`compressed` allocator is experimental on GB10. A full-size mapping has
+remained charged after the serving process exited. Use `off` for serving
+the software-compressed MXFP4 formats.
 
 On integrated GPUs, `engine.expert_streaming.mapped_native_decode` allows
 a missed decode expert to execute directly from its native-image I/O buffer.

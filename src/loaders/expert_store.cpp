@@ -157,7 +157,16 @@ mx_packet::ArchiveHeader packet_header(int fd, uint64_t file_bytes, const StoreI
   return h;
 }
 
-std::vector<StoreRecord> packet_records(int fd, const StoreIdentity& id, const mx_packet::ArchiveHeader& h) {
+bool prebound_flat(const StoreIdentity& expected) {
+  const bool enabled = expected.mx_direct_tiles && mx_direct::flat_prebound_requested();
+  if (enabled && (!expected.mx_packet || !expected.native_mx || expected.world != 2 ||
+      expected.hidden != mx_direct::kFlatHidden || expected.chunk_intermediate != mx_direct::kFlatIntermediate))
+    error("prebound MXF1 requires the TP2 native MX packet geometry");
+  return enabled;
+}
+
+std::vector<StoreRecord> packet_records(int fd, const StoreIdentity& id, const mx_packet::ArchiveHeader& h,
+                                        bool validate_flat) {
   std::vector<mx_packet::ArchiveEntry> entries(h.record_count);
   auto index = std::span<uint8_t>(reinterpret_cast<uint8_t*>(entries.data()), entries.size()*sizeof(entries.front()));
   read_all(fd, index, kPage);
@@ -177,6 +186,7 @@ std::vector<StoreRecord> packet_records(int fd, const StoreIdentity& id, const m
         e.blob_bytes % mx_packet::kAlign ||
         e.file_offset != offset || e.extent_bytes != aligned(e.blob_bytes))
       error("invalid MX packet record ordinal, key or extent");
+    if (validate_flat) (void)mx_direct::b12x_flat_layout(e.blob_bytes);
     auto& r = records[i];
     r.file_offset = offset;
     r.checksum = e.blob_checksum;
@@ -331,12 +341,14 @@ MxPacketSizes ExpertStore::plan_packet_sizes(const std::string& path, const Stor
       error("invalid MX packet archive file");
     const auto h = packet_header(fd, st.st_size, expected, count, false);
     MxPacketSizes result{h.max_blob_bytes, h.max_extent_bytes, h.record_count, {}};
-    if (distribution) {
+    const bool validate_flat = prebound_flat(expected);
+    if (distribution || validate_flat) {
       // Preflight precedes checkpoint binding. Use the archive identity to
       // validate the complete native index and all physical record extents.
       auto id = expected;
       std::copy_n(h.checkpoint_sha256, 32, id.checkpoint_sha256.begin());
-      result = packet_population(h, packet_records(fd, id, h));
+      const auto records = packet_records(fd, id, h, validate_flat);
+      if (distribution) result = packet_population(h, records);
     }
     ::close(fd);
     return result;
@@ -347,10 +359,7 @@ ExpertStore::ExpertStore(const std::string& path, const StoreIdentity& expected,
                          IoMode mode, bool verify_record_checksums)
     : identity_(expected), mode_(mode), verify_record_checksums_(verify_record_checksums) {
   if (mode != IoMode::kBuffered && mode != IoMode::kDirect) error("unknown I/O mode");
-  validate_prebound_flat_ = expected.mx_direct_tiles && mx_direct::flat_prebound_requested();
-  if (validate_prebound_flat_ && (!expected.mx_packet || !expected.native_mx || expected.world != 2 ||
-      expected.hidden != mx_direct::kFlatHidden || expected.chunk_intermediate != mx_direct::kFlatIntermediate))
-    error("prebound MXF1 requires the TP2 native MX packet geometry");
+  validate_prebound_flat_ = prebound_flat(expected);
   const int metadata = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (metadata < 0) error("open image failed");
   int body = -1;
@@ -360,7 +369,7 @@ ExpertStore::ExpertStore(const std::string& path, const StoreIdentity& expected,
       error("invalid image file");
     if (expected.mx_packet) {
       const auto h = packet_header(metadata, st.st_size, expected, expected_records, true);
-      records_ = packet_records(metadata, expected, h);
+      records_ = packet_records(metadata, expected, h, validate_prebound_flat_);
       packet_sizes_ = packet_population(h, records_);
     } else {
       std::array<uint8_t, kPage> h{};

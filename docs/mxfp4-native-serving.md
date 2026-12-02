@@ -6,8 +6,9 @@ This carries the [weight-prefetch findings](mxfp4-kernel-attribution.md)
 into a serving-capable expert backend. The comparisons are focused C1
 screens on two GB10 Sparks, not new deployment campaign rows.
 
-Compressed expert stores can supply the prepared W13/S13 and W2/S2 bytes
-before the first projection. [MXFP4 packet format and verification](mxfp4-packet-decoder.md)
+The direct MXFP4 readers keep routed expert weights compressed in the
+resident pool. Each gate/up or down kernel restores the codes and scales
+it needs in its own thread block. [MXFP4 packet format and verification](mxfp4-packet-decoder.md)
 
 ## Implemented paths
 

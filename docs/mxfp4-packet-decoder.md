@@ -16,6 +16,22 @@ On GB10, GPU global allocations share physical LPDDR with the CPU. A global scra
 
 For each request, check the change in the rank metrics for direct expert executions and fallback expansions in **both** prefill and decode. An unsupported dispatch can read the same archive through a separate GPU materializer. Archive bytes, SSD reads, resident allocation and physical LPDDR traffic measure different things. Include independent GPU counters when attributing a throughput change to the memory bus. [Configuration and selection](configuration.md)
 
+On GB10, `lts__d_sectors_fill_sysmem.sum × 32` gives the bytes refilled into
+L2 from system memory. Check it on both ordinary CUDA memory and mapped
+host memory with a known cold read and a warmed working set. Record
+`lts__d_sectors_fill_device.sum` separately. To distinguish repeated
+lookups from additional refills, also record `lts__t_sectors_op_read.sum`
+and `lts__t_sectors_op_read_lookup_miss.sum` on the same routed batches.
+The fill counters observe the L2 boundary. Time the operator and its first
+dependent reduction with profiling disabled.
+
+For speculative verification, count the pending token and offered drafts
+from every active request. A full five-draft offer at concurrency 16
+produces 96 target rows. Above b12x's 64-row capacity, use the wide
+grouped verification setting to exercise the direct W4A8 reader and
+compare it with native MXFP4 using the same activation precision.
+Check per-rank canonical unpacks and fallback expansions at these widths.
+
 Generate the direct grouped and paired b12x objects in the AOT directory before configuring the serving build. The export uses the same FlashInfer and CuTe versions as the stock b12x export.
 
 ```bash
@@ -26,6 +42,15 @@ python3 scripts/b12x_mx_direct.py --output "$DGPP_B12X_AOT_DIR" --routing paired
 ```
 
 Use `--format flat` for both packing and verification to create MXF1. MXF1 and MXD1 use the same serving filename. Use a separate image directory to keep both archives. In MXF1, when all scale nibbles in a projection are in the range 7–10, a 16-bit word holds the eight two-bit selectors for one original 32-bit scale word. Other projections carry their native four-bit scale plane. The header identifies the encoding independently for gate/up and down. [Record layout](../src/loaders/mx_direct_format.hpp)
+
+The dedicated MXF1 decode reader resolves the two projection bindings when the cache publishes an expert. The kernel can then load contiguous FP4 codes and the appropriate scale plane directly. To build it, export both routing modes to the same AOT directory before building the server.
+
+```bash
+python3 scripts/b12x_mx_direct.py --output "$DGPP_B12X_AOT_DIR" --routing grouped --flat-prebound
+python3 scripts/b12x_mx_direct.py --output "$DGPP_B12X_AOT_DIR" --routing paired --flat-prebound
+```
+
+Set `DGPP_MX_PACKET_FLAT_PREBOUND=1` alongside `DGPP_MX_PACKET=1` and `DGPP_MX_PACKET_DIRECT=b12x` on both ranks. `MXF1_PREBOUND_LOADED` identifies the loaded kernels. `MXF1_PREBOUND_DISPATCH` records their first use on each path and `MXF1_PREBOUND_TOTAL` reports each path’s execution counts at teardown. The same MXF1 file serves both readers. [Decode dispatch](../src/kernels/sm12x_moe.cpp) · [Cache accounting](../src/loaders/expert_cache.cpp)
 
 ## On-disk and device layouts
 

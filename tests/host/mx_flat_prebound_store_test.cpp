@@ -43,12 +43,26 @@ void test(const char* packer) {
     builder.write(i, {layout, data});
   }
   builder.finish();
-  auto pid = fork();
-  check(pid >= 0, "fork");
-  if (!pid) { execl(packer, packer, "pack", v2.c_str(), archive.c_str(), "--format", "flat", nullptr); _exit(127); }
-  int status;
-  check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status), "flat packer");
+  const auto pack = [&](const auto& path, const char* format) {
+    const auto pid = fork();
+    check(pid >= 0, "fork");
+    if (!pid) {
+      execl(packer, packer, "pack", v2.c_str(), path.c_str(), "--format", format, nullptr);
+      _exit(127);
+    }
+    int status;
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status), "archive packer");
+  };
+  pack(archive, "flat");
   id.mx_packet = id.mx_direct_tiles = true;
+  const auto tiled = temp.path / "tiled";
+  pack(tiled, "direct");
+  for (bool distribution : {false, true}) {
+    const auto sizes = ExpertStore::plan_packet_sizes(archive, id, 4, distribution);
+    check(sizes.records == 4 && sizes.sorted_blob_bytes.size() == (distribution ? 4u : 0u), "flat index plan");
+    reject([&]{ (void)ExpertStore::plan_packet_sizes(tiled, id, 4, distribution); });
+  }
+  reject([&]{ ExpertStore wrong(tiled, id, 4, IoMode::kBuffered, false); });
   ExpertStore store(archive, id, 4, IoMode::kBuffered, false);
   std::array<Bytes,4> buffers;
   std::array<std::span<uint8_t>,4> destinations;
