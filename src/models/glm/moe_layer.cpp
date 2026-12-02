@@ -1709,7 +1709,9 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
       const char* flag = std::getenv("DGPP_MX_PACKET_DIRECT_PREFILL_GROUP");
       return flag && std::string_view(flag) == "1";
     }();
-    const bool grouped_packet_prefill = encoded_prefill && packet_image && kernel == MoeExpertKernel::kMma && packet_group_enabled;
+    // Both genuine prefill and wide verification have selected the same W4A8
+    // consumer here. Demand policy below still uses the original phase.
+    const bool grouped_packet_prefill = encoded_prefill && packet_image && packet_group_enabled;
     if (encoded_prefill) wave_capacity = std::min(wave_capacity, cache->staging_slots());
     static const bool resident_first_enabled = [] {
       const char* value = std::getenv("DGPP_MOE_RESIDENT_FIRST");
@@ -1844,7 +1846,7 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
       const auto view_bytes = run_group(first, end, rows, max_rows, true, bindings.data());
       if (kernel == MoeExpertKernel::kMma)
         cache->record_packet_prefill_w4a8(end-first, rows, bulk, bindings.size_bytes(), view_bytes);
-      else cache->record_packet_dispatch(false, end-first, rows);
+      else cache->record_packet_wide_verify_w4a8(end-first, rows, bulk, bindings.size_bytes(), view_bytes);
       for (int j = first; j < end; ++j) packet_sources[active_experts[j]] = {};
     };
     for (int wave = 0; wave < n_segs;) {

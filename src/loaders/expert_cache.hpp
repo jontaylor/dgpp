@@ -246,6 +246,10 @@ struct CacheStats {
   uint64_t packet_prefill_w4a8_groups = 0, packet_prefill_w4a8_experts = 0, packet_prefill_w4a8_rows = 0;
   uint64_t packet_prefill_w4a8_bulk_groups = 0, packet_prefill_w4a8_bulk_experts = 0;
   uint64_t packet_prefill_w4a8_binding_bytes = 0, packet_prefill_w4a8_view_bytes = 0;
+  // The same W4A8 consumer can run decoder requests above the b12x row limit.
+  uint64_t packet_wide_verify_w4a8_groups = 0, packet_wide_verify_w4a8_experts = 0, packet_wide_verify_w4a8_rows = 0;
+  uint64_t packet_wide_verify_w4a8_bulk_groups = 0, packet_wide_verify_w4a8_bulk_experts = 0;
+  uint64_t packet_wide_verify_w4a8_binding_bytes = 0, packet_wide_verify_w4a8_view_bytes = 0;
   uint64_t packet_fallback_decode_expansions = 0, packet_fallback_prefill_expansions = 0;
   uint64_t packet_fallback_service_expansions = 0;  // subset of decode
   uint64_t canonical_unpack_enqueue_ns = 0, completion_wait_ns = 0;
@@ -351,6 +355,7 @@ class ExpertCache {
   void record_flat_dispatch(FlatDispatch path, size_t experts, size_t routed_rows);
   void record_packet_dispatch(bool prefill, size_t experts, size_t routed_rows, bool graph_service = false);
   void record_packet_prefill_w4a8(size_t experts, size_t rows, bool bulk, size_t binding_bytes, size_t view_bytes);
+  void record_packet_wide_verify_w4a8(size_t experts, size_t rows, bool bulk, size_t binding_bytes, size_t view_bytes);
   // Prepare a complete routed set before pinning any members. Returns false
   // without changing residency when a member is partial or backend is compact-only.
   bool prepare_resident(std::span<const size_t> experts);

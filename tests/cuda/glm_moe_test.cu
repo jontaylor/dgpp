@@ -4394,7 +4394,7 @@ DGPP_TEST(moe_b12x_mx_nibble_cache_matches_byte_scales) { check_b12x_paging(32, 
 #endif
 DGPP_TEST(moe_b12x_mxfp4_paging_uses_identical_miss_and_native_arithmetic) { check_b12x_paging(32); }
 
-DGPP_TEST(moe_mxd1_prefill_resident_group_matches_native_fold) {
+static void check_mx_packet_grouped_rank_fold(int M, bool wide_verify) {
   using namespace dgpp::expert;
   const char* native_path = std::getenv("DGPP_TEST_NATIVE_MX_IMAGE");
   if (!native_path) dgpp::test::skip("requires a complete rank native V2 image and its .mxpacket.direct sidecar");
@@ -4402,7 +4402,7 @@ DGPP_TEST(moe_mxd1_prefill_resident_group_matches_native_fold) {
   dgpp::mx_packet::ArchiveHeader h{};
   require(bool(std::ifstream(packet_path, std::ios::binary).read(reinterpret_cast<char*>(&h), sizeof(h))),
           "read MXD1 rank header");
-  constexpr int H = 5120, I = 1152, E = 384, K = 6, M = 129;
+  constexpr int H = 5120, I = 1152, E = 384, K = 6;
   require(h.hidden == H && h.intermediate == I && h.record_count >= E, "rank fixture geometry");
   constexpr std::array<int,10> active{0,11,23,63,128,172,245,299,340,383};
   auto c = make_small_case(1, H, I, 1, M, 9127, true, false, 0, 32);
@@ -4441,6 +4441,8 @@ DGPP_TEST(moe_mxd1_prefill_resident_group_matches_native_fold) {
     return v && std::string_view(v) == "1";
   };
   require(enabled("DGPP_MOE_RESIDENT_FIRST"), "rank fixture requires the resident-first serving policy");
+  if (wide_verify && !enabled("DGPP_MX_GROUPED_WIDE_VERIFY"))
+    dgpp::test::skip("requires the grouped wide verification selector");
   const bool grouped = enabled("DGPP_MX_PACKET_DIRECT_PREFILL_GROUP");
   const bool early_shared = enabled("DGPP_EXPERT_SHARED_PREFILL_EARLY");
   std::vector<uint16_t> expected;
@@ -4473,18 +4475,19 @@ DGPP_TEST(moe_mxd1_prefill_resident_group_matches_native_fold) {
             "complete target layer in rank image");
     for (int j : {1,3,4,5,6,8,9}) {
       const std::array one{mapping[active[j]]};
-      cache.observe(one, true);
+      cache.observe(one, !wide_verify);
       if (encoded)
         cache.execute_ready(one, [](auto, auto leases) { require(leases.front().packet_source().data, "MXD1 seed"); },
-                            nullptr, {}, true, false, ReadyGrouping::kCompletePacketWave, cfg.packet_direct);
+                            nullptr, {}, !wide_verify, false, ReadyGrouping::kCompletePacketWave, cfg.packet_direct);
       else cache.acquire(one[0]).release();
     }
     c.cfg.packet_direct = cfg.packet_direct;
-    GlmMoeLayer layer(c.dev_w, c.cfg, M, 8);
+    GlmMoeLayer layer(c.dev_w, c.cfg, M, wide_verify ? M : 8);
     for (int pass = 0; pass < 2; ++pass) {
       const auto before = cache.telemetry();
       DGPP_CUDA_OK(cudaMemsetAsync(c.d_out, 0xcd, size_t(M)*H*2, stream));
-      layer.enqueue_paged(c.d_hidden, c.d_out, M, cache, mapping, stream, dgpp::MoeExpertKernel::kMma);
+      layer.enqueue_paged(c.d_hidden, c.d_out, M, cache, mapping, stream,
+                          wide_verify ? dgpp::MoeExpertKernel::kGemv : dgpp::MoeExpertKernel::kMma);
       DGPP_CUDA_OK(cudaStreamSynchronize(stream));
       const auto& ids = layer.last_ids();
       std::vector<int> counts(E);
@@ -4502,6 +4505,29 @@ DGPP_TEST(moe_mxd1_prefill_resident_group_matches_native_fold) {
       if (!encoded) continue;
       const auto& a = after.cache;
       const auto& b = before.cache;
+      if (wide_verify) {
+        const auto groups = a.packet_wide_verify_w4a8_groups - b.packet_wide_verify_w4a8_groups;
+        require(groups && a.packet_wide_verify_w4a8_experts - b.packet_wide_verify_w4a8_experts == active.size() &&
+                a.packet_wide_verify_w4a8_rows - b.packet_wide_verify_w4a8_rows == uint64_t(M*K) &&
+                a.packet_direct_decode_rows - b.packet_direct_decode_rows == uint64_t(M*K) &&
+                a.packet_direct_resident_experts - b.packet_direct_resident_experts == (pass ? 10u : 7u) &&
+                a.packet_direct_mapped_experts - b.packet_direct_mapped_experts == (pass ? 0u : 3u) &&
+                a.packet_wide_verify_w4a8_bulk_groups - b.packet_wide_verify_w4a8_bulk_groups == unsigned(grouped) &&
+                a.packet_wide_verify_w4a8_bulk_experts - b.packet_wide_verify_w4a8_bulk_experts == (grouped ? (pass ? 10u : 7u) : 0u) &&
+                a.packet_prefill_w4a8_groups == b.packet_prefill_w4a8_groups &&
+                a.packet_direct_prefill_rows == b.packet_direct_prefill_rows &&
+                a.packet_decode_records == b.packet_decode_records && a.canonical_unpacks == b.canonical_unpacks &&
+                a.packet_fallback_decode_expansions == b.packet_fallback_decode_expansions,
+                "wide W4A8 dispatch and decode accounting");
+        require(a.packet_wide_verify_w4a8_binding_bytes - b.packet_wide_verify_w4a8_binding_bytes == groups*E*6*sizeof(uint64_t) &&
+                a.packet_wide_verify_w4a8_view_bytes - b.packet_wide_verify_w4a8_view_bytes ==
+                    (grouped ? (early_shared ? 0u : 3u) : groups*(E+1)*3)*sizeof(dgpp::MoeExpertView),
+                "wide W4A8 binding/shared descriptor bytes");
+        if (pass) require(groups == (grouped ? 1u : 5u), "all-resident wide group count");
+        std::printf("WIDE_WRAPPER_PASS rank=%u rows=%d hot=%d grouped=%d groups=%zu direct_rows=%d\n",
+                    id.rank, M, pass, grouped, size_t(groups), M*K);
+        continue;
+      }
       const auto groups = a.packet_prefill_w4a8_groups - b.packet_prefill_w4a8_groups;
       const auto views = a.packet_prefill_w4a8_view_bytes - b.packet_prefill_w4a8_view_bytes;
       const auto bindings = a.packet_prefill_w4a8_binding_bytes - b.packet_prefill_w4a8_binding_bytes;
@@ -4521,6 +4547,12 @@ DGPP_TEST(moe_mxd1_prefill_resident_group_matches_native_fold) {
                   size_t(groups), size_t(bindings), size_t(views));
     }
   }
+}
+
+DGPP_TEST(moe_mxd1_prefill_resident_group_matches_native_fold) { check_mx_packet_grouped_rank_fold(129, false); }
+
+DGPP_TEST(moe_mxfp4_wide_verify_resident_group_matches_native_fold) {
+  for (const int rows : {66, 96}) check_mx_packet_grouped_rank_fold(rows, true);
 }
 
 DGPP_TEST(moe_paged_expert_waves_are_bitwise_the_resident_chain) {

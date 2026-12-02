@@ -944,6 +944,20 @@ void ExpertCache::record_packet_prefill_w4a8(size_t experts, size_t rows, bool b
   c.packet_prefill_w4a8_binding_bytes += binding_bytes;
   c.packet_prefill_w4a8_view_bytes += view_bytes;
 }
+void ExpertCache::record_packet_wide_verify_w4a8(size_t experts, size_t rows, bool bulk,
+                                            size_t binding_bytes, size_t view_bytes) {
+  record_packet_dispatch(false, experts, rows);
+  auto& c = state_->counters;
+  ++c.packet_wide_verify_w4a8_groups;
+  c.packet_wide_verify_w4a8_experts += experts;
+  c.packet_wide_verify_w4a8_rows += rows;
+  if (bulk) {
+    ++c.packet_wide_verify_w4a8_bulk_groups;
+    c.packet_wide_verify_w4a8_bulk_experts += experts;
+  }
+  c.packet_wide_verify_w4a8_binding_bytes += binding_bytes;
+  c.packet_wide_verify_w4a8_view_bytes += view_bytes;
+}
 const ChunkLayout& ExpertCache::chunk_layout() const { return state_->store->records().front().layout; }
 ExpertExecutionLease ExpertCache::acquire(size_t expert, bool canonical, bool chunk_direct, bool prefill) {
   auto& s = *state_;

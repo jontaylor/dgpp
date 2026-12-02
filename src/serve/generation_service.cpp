@@ -3172,6 +3172,20 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
           append_json_uint(&out, x.cache.packet_prefill_w4a8_binding_bytes);
           out.append(",\"packet_prefill_w4a8_view_bytes\":");
           append_json_uint(&out, x.cache.packet_prefill_w4a8_view_bytes);
+          out.append(",\"packet_wide_verify_w4a8_groups\":");
+          append_json_uint(&out, x.cache.packet_wide_verify_w4a8_groups);
+          out.append(",\"packet_wide_verify_w4a8_experts\":");
+          append_json_uint(&out, x.cache.packet_wide_verify_w4a8_experts);
+          out.append(",\"packet_wide_verify_w4a8_rows\":");
+          append_json_uint(&out, x.cache.packet_wide_verify_w4a8_rows);
+          out.append(",\"packet_wide_verify_w4a8_bulk_groups\":");
+          append_json_uint(&out, x.cache.packet_wide_verify_w4a8_bulk_groups);
+          out.append(",\"packet_wide_verify_w4a8_bulk_experts\":");
+          append_json_uint(&out, x.cache.packet_wide_verify_w4a8_bulk_experts);
+          out.append(",\"packet_wide_verify_w4a8_binding_bytes\":");
+          append_json_uint(&out, x.cache.packet_wide_verify_w4a8_binding_bytes);
+          out.append(",\"packet_wide_verify_w4a8_view_bytes\":");
+          append_json_uint(&out, x.cache.packet_wide_verify_w4a8_view_bytes);
         }
       }
       out.append(",\"packet_resident_payload_bytes\":");

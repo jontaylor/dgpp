@@ -113,6 +113,13 @@ void write_rank_metrics(prom::Writer& w, const RankIdentity& id,
           w.counter("dgpp_rank_expert_packet_prefill_w4a8_bulk_experts_total", "Resident experts submitted in those direct W4A8 prefill groups.", c.packet_prefill_w4a8_bulk_experts, labels);
           w.counter("dgpp_rank_expert_packet_prefill_w4a8_binding_bytes_total", "Bytes of packet bindings uploaded to the GPU for direct W4A8 prefill.", c.packet_prefill_w4a8_binding_bytes, labels);
           w.counter("dgpp_rank_expert_packet_prefill_w4a8_view_bytes_total", "Bytes of ordinary expert descriptors uploaded to the GPU for direct W4A8 prefill.", c.packet_prefill_w4a8_view_bytes, labels);
+          w.counter("dgpp_rank_expert_packet_wide_verify_w4a8_groups_total", "Direct W4A8 gate/up and down groups submitted for wide verification.", c.packet_wide_verify_w4a8_groups, labels);
+          w.counter("dgpp_rank_expert_packet_wide_verify_w4a8_experts_total", "Routed experts in direct W4A8 wide verification groups.", c.packet_wide_verify_w4a8_experts, labels);
+          w.counter("dgpp_rank_expert_packet_wide_verify_w4a8_rows_total", "Routed assignments in direct W4A8 wide verification groups.", c.packet_wide_verify_w4a8_rows, labels);
+          w.counter("dgpp_rank_expert_packet_wide_verify_w4a8_bulk_groups_total", "Direct W4A8 wide verification groups submitted under one resident lease.", c.packet_wide_verify_w4a8_bulk_groups, labels);
+          w.counter("dgpp_rank_expert_packet_wide_verify_w4a8_bulk_experts_total", "Resident experts submitted in those direct W4A8 wide verification groups.", c.packet_wide_verify_w4a8_bulk_experts, labels);
+          w.counter("dgpp_rank_expert_packet_wide_verify_w4a8_binding_bytes_total", "Bytes of packet bindings uploaded to the GPU for direct W4A8 wide verification.", c.packet_wide_verify_w4a8_binding_bytes, labels);
+          w.counter("dgpp_rank_expert_packet_wide_verify_w4a8_view_bytes_total", "Bytes of ordinary expert descriptors uploaded to the GPU for direct W4A8 wide verification.", c.packet_wide_verify_w4a8_view_bytes, labels);
         }
       }
       w.gauge("dgpp_rank_expert_packet_resident_payload_bytes", "Encoded payload bytes held in resident packet slots, excluding slot padding.", static_cast<double>(x.packet_resident_payload_bytes), labels);
