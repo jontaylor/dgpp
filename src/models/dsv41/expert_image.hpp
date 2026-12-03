@@ -25,6 +25,9 @@ std::string dsv41_expert_image_path(const std::string& canonical_path, bool nati
 // reuse the source digest when source descriptors/inode metadata and image
 // inode metadata match, avoiding another payload scan. Missing/stale metadata
 // falls back to the full source hash; anonymous borrowed tensors always hash.
+// An explicitly supplied verified source digest authorizes opening an existing
+// image against its recorded identity without scanning the source payload.
+// Building a missing image still hashes its sources and compares the digest.
 // ModelOpt NVFP4 main experts preserve codes/block scales and translate the
 // exactly invertible weight_scale_2 into the existing kernel's divisor
 // convention. Original weight/input scalar bytes remain in source identity.
@@ -33,5 +36,5 @@ std::shared_ptr<expert::ExpertStore> dsv41_prepare_expert_image(
     const std::string& path, const Dsv41TextConfig& cfg, std::string_view config_json,
     const Dsv41ExpertSources& tensors, int rank, int world, uint64_t chunk_intermediate,
     bool include_draft, expert::IoMode mode, bool native_mx = false, bool mx_packet = false,
-    bool mx_direct_tiles = false);
+    bool mx_direct_tiles = false, std::string_view source_sha256 = {});
 }  // namespace dgpp

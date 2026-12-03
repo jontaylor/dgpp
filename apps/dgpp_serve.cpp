@@ -2024,6 +2024,9 @@ int main(int argc, char** argv) {
   std::string attention_weights = "checkpoint";  // the full GLM-5.3 attention projections: checkpoint | int4
   // The DeepSeek-V4.1 index budget (engine.index_topk / candidate_topk_blocks /
   // candidate_block_size): 0 = the checkpoint's.
+  std::string recurrent_adapter, recurrent_id;
+  dgpp::Dsv41LoopManifest recurrent_manifest;
+  float recurrent_contrast = 0;
   int index_topk = 0, candidate_topk_blocks = 0, candidate_block_size = 0;
   int max_concurrency = 8, queue_limit = 64, default_max_tokens = 256, admission_gather_ms = 3;
   dgpp::serve::FileInputConfig file_inputs;
@@ -2191,6 +2194,8 @@ int main(int argc, char** argv) {
     index_topk = e.index_topk;
     candidate_topk_blocks = e.candidate_topk_blocks;
     candidate_block_size = e.candidate_block_size;
+    recurrent_adapter = e.recurrent_adapter;
+    recurrent_contrast = e.recurrent_contrast;
     default_max_tokens = e.default_max_tokens;
     file_inputs = e.file_inputs;
     queue_limit = e.queue_limit;
@@ -2628,6 +2633,22 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  if (!recurrent_adapter.empty()) {
+    try {
+      if (dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string()) !=
+          dgpp::ModelArchitecture::DeepseekV41)
+        throw std::invalid_argument("recurrent_adapter requires DeepSeek-V4.1");
+      if (!nvme_cache_reuse_binding.empty())
+        throw std::invalid_argument("a recurrent adapter requires a content-bound prefix cache");
+      recurrent_manifest = dgpp::dsv41_loop_identity(recurrent_adapter);
+      if (recurrent_manifest.control && recurrent_contrast != 0)
+        throw std::invalid_argument("a one-pass adapter requires zero recurrent_contrast");
+      recurrent_id = dgpp::adapters::sha256(std::format("dsv41-loop-v1:{}:{}", recurrent_manifest.sha256, recurrent_contrast));
+    } catch (const std::exception& e) {
+      DGPP_LOG_ERROR("recurrent adapter startup: {}", e.what());
+      return 2;
+    }
+  }
   // Admission remains automatic/on/off through the settings handshake.
   // Resolve it from the constructed engine before publishing the warm record.
   // ---- the fabric's first handshake: the head pushes the
@@ -2697,6 +2718,7 @@ int main(int argc, char** argv) {
                    : std::string("off")) +
            (nvme_cache_reuse_binding.empty() ? std::string()
                                              : " nvme_reuse=" + nvme_cache_reuse_binding) +
+           (recurrent_id.empty() ? "" : " recurrent=" + recurrent_id) +
            (runtime_adapter_id.empty() ? "" : " runtime_adapter=" + runtime_adapter_id) +
            (expert_streaming ? " expert_streaming=" + dgpp::serve::expert_paging_json(*expert_streaming) : "");
   };
@@ -2740,6 +2762,7 @@ int main(int argc, char** argv) {
           graph_batch_min_live = std::min(2, max_concurrency);
         dgpp::serve::WorldSettings ws;
         ws.version = DGPP_VERSION;
+        ws.recurrent_id = recurrent_id;
         ws.runtime_adapter_id = runtime_adapter_id;
         ws.model = model_id;
         ws.checkpoint = ckpt;
@@ -2868,6 +2891,8 @@ int main(int argc, char** argv) {
           return 0;
         }
         const std::string own = canonical();
+        if (ws.recurrent_id != recurrent_id)
+          throw std::runtime_error("recurrent adapter or contrast differs across ranks");
         if (ws.runtime_adapter_id != runtime_adapter_id)
           throw std::runtime_error("runtime adapter opt-in/content differs across ranks");
         model_id = ws.model;
@@ -3460,6 +3485,16 @@ int main(int argc, char** argv) {
     std::unique_ptr<ServeFamily> family =
         make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
                     candidate_block_size, activations, 1 + mtp_depth + lookup_tail);
+    if (!recurrent_adapter.empty()) {
+      auto& cfg = dynamic_cast<Dsv41Family&>(*family).cfg;
+      cfg.loop_adapter = recurrent_adapter;
+      cfg.loop_identity = recurrent_manifest.sha256;
+      cfg.loop_control = recurrent_manifest.control;
+      cfg.loop_contrast = recurrent_contrast;
+      DGPP_LOG_INFO("dsv41: {} pass(es) over layers 24..35, recurrent adapter {}, contrast {}",
+                    cfg.loop_control ? 1 : 2, recurrent_id,
+                    recurrent_contrast);
+    }
     auto* dsv41 = dynamic_cast<Dsv41Family*>(family.get());
     const bool prepared_exl3 = dsv41 && world == 2 && dsv41->cfg.exl3_image_rank == rank;
     if (dsv41 && dsv41->cfg.exl3_stage_demands && decode_graph)

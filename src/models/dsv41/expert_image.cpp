@@ -204,7 +204,8 @@ std::string dsv41_expert_image_path(const std::string& canonical_path, bool nati
 std::shared_ptr<expert::ExpertStore> dsv41_prepare_expert_image(
     const std::string& canonical_path, const Dsv41TextConfig& cfg, std::string_view config_json,
     const Dsv41ExpertSources& tensors, int rank, int world, uint64_t chunk_intermediate,
-    bool include_draft, expert::IoMode mode, bool native_mx, bool mx_packet, bool mx_direct_tiles) {
+    bool include_draft, expert::IoMode mode, bool native_mx, bool mx_packet, bool mx_direct_tiles,
+    std::string_view source_sha256) {
   using namespace expert;
   if (canonical_path.empty() || config_json.empty() || cfg.weights_exl3 || cfg.fp4_block_size != 32 ||
       cfg.num_hidden_layers <= 0 || cfg.num_nextn_predict_layers < 0 || cfg.n_routed_experts <= 0 ||
@@ -252,8 +253,16 @@ std::shared_ptr<expert::ExpertStore> dsv41_prepare_expert_image(
                   verify_records ? "on" : "off");
     return store;
   };
+  if (!source_sha256.empty()) {
+    identity.checkpoint_sha256 = digest_bytes(source_sha256);
+    if (std::filesystem::exists(path)) {
+      auto store = open_store();
+      DGPP_LOG_INFO("dsv41 expert image: rank {} opened against pinned expert-source SHA-256 {}", rank, source_sha256);
+      return store;
+    }
+  }
   const auto stamp = source_stamp(cfg, config_json, tensors, layers);
-  if (stamp && std::filesystem::exists(path)) {
+  if (source_sha256.empty() && stamp && std::filesystem::exists(path)) {
     if (const auto saved = cached_digest(path, *stamp)) {
       identity.checkpoint_sha256 = digest_bytes(*saved);
       return open_store();
@@ -303,6 +312,9 @@ std::shared_ptr<expert::ExpertStore> dsv41_prepare_expert_image(
     }
   }
   const auto digest = hash.finish();
+  if (!source_sha256.empty() && digest != source_sha256)
+    throw std::runtime_error("dsv41 expert image: source differs from pinned expert-source SHA-256");
+  DGPP_LOG_INFO("dsv41 expert image: rank {} verified expert-source SHA-256 {}", rank, digest);
   identity.checkpoint_sha256 = digest_bytes(digest);
   if (!native_mx && !std::filesystem::exists(path)) {
     ExpertStoreBuilder builder(path, identity, keys);

@@ -35,6 +35,7 @@
 #include "kernels/gemm.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "models/dsv41/csa2_state.hpp"
+#include "models/dsv41/recurrent.hpp"
 #include "models/exl3_matrix.hpp"
 #include "models/quant_matrix.hpp"
 
@@ -117,6 +118,11 @@ class Csa2Layer {
                               size_t dot_budget = 64ull << 20);
 
   void rebind(const Csa2LayerWeights& w, int layer);
+  void set_recurrent(const LoopLayerFactors* factors, LoopWorkspace work, float scale) {
+    loop_ = factors;
+    loop_work_ = work;
+    loop_scale_ = scale;
+  }
   // The decode walk's in-layer L2 prefetch window (kernels/l2_prefetch.hpp;
   // bit-identical on or off): the output projections wo_a / wo_b under the
   // selection and the attention. Null (the default) or a disabled
@@ -309,6 +315,9 @@ class Csa2Layer {
   IGemm& gemm_;
   Csa2Config cfg_;
   Csa2LayerWeights w_;
+  const LoopLayerFactors* loop_ = nullptr;
+  LoopWorkspace loop_work_{};
+  float loop_scale_ = 0;
   int layer_ = -1;
   int max_tokens_ = 0;
   int64_t max_cache_tokens_ = 0;

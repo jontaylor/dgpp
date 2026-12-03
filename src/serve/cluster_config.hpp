@@ -85,6 +85,8 @@ struct ClusterConfig {
     int index_topk = 0;
     int candidate_topk_blocks = 0;
     int candidate_block_size = 0;
+    std::string recurrent_adapter;
+    float recurrent_contrast = 0;
     // The full GLM-5.3 attention projections' resident form (2026-10-09):
     // "checkpoint" as shipped (int8 g64); "int4" re-encoded to int4 g64 at
     // load (RTN) — −2.1 GB per MTP pass per rank, NOT lossless. Other

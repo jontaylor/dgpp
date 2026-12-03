@@ -592,7 +592,8 @@ dgpp_set_common(dgpp_models_dsv41_loader)
 # The CSA2 attention layer and its caches (plan G4).
 add_library(dgpp_models_csa2 STATIC
   src/models/dsv41/csa2_state.cpp
-  src/models/dsv41/csa2_layer.cu)
+  src/models/dsv41/csa2_layer.cu
+  src/models/dsv41/recurrent.cu)
 target_include_directories(dgpp_models_csa2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_csa2 PUBLIC dgpp_kernels dgpp_common CUDA::cudart)
 dgpp_set_common(dgpp_models_csa2)
@@ -600,6 +601,7 @@ dgpp_set_common(dgpp_models_csa2)
 # The DeepSeek-V4.1 layer objects beyond CSA2 (plan G4/G5): the Engram
 # layer over the mmap'ed tables (and, later, the model).
 add_library(dgpp_models_dsv41_layers STATIC
+  src/models/dsv41/recurrent.cpp
   src/models/dsv41/engram_layer.cpp
   src/models/dsv41/model.cpp)
 target_include_directories(dgpp_models_dsv41_layers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1700,6 +1702,11 @@ add_test(NAME dsv41_engram_layer_test COMMAND dsv41_engram_layer_test)
 add_test(NAME dsv41_engram_layer_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_engram_layer_test>
          WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
 
+add_executable(dsv41_recurrent_test tests/cuda/dsv41_recurrent_test.cpp)
+target_link_libraries(dsv41_recurrent_test PRIVATE dgpp_models_dsv41_layers)
+dgpp_set_common(dsv41_recurrent_test)
+add_test(NAME dsv41_recurrent_test COMMAND dsv41_recurrent_test)
+set_tests_properties(dsv41_recurrent_test PROPERTIES SKIP_RETURN_CODE 2 LABELS "gpu")
 add_executable(dsv41_model_test tests/cuda/dsv41_model_test.cpp)
 target_include_directories(dsv41_model_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
 target_link_libraries(dsv41_model_test PRIVATE dgpp_models_dsv41_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)

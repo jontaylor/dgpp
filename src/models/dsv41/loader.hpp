@@ -327,7 +327,7 @@ class Dsv41LayerStream : public ResidentLayerStream<Dsv41LoaderFamily> {
   const Dsv41EngramTables& load_engram_tables(const Dsv41EngramSidecar* sidecar = nullptr);
   std::shared_ptr<expert::ExpertStore> prepare_expert_image(const std::string& path,
       uint64_t chunk_intermediate, bool include_draft, expert::IoMode mode, bool native_mx = false,
-      bool mx_packet = false, bool mx_direct_tiles = false);
+      bool mx_packet = false, bool mx_direct_tiles = false, std::string_view source_sha256 = {});
 
  protected:
   const std::string& image_dir() const override { return resident_image_dir(); }

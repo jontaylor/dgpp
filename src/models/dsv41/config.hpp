@@ -102,6 +102,10 @@ struct Dsv41TextConfig {
   bool runtime_page_experts = false;
   bool runtime_resident_draft_experts = false;
   // Long single-slot copies require extra ring entries until their verdict.
+  std::string loop_adapter, loop_identity;
+  float loop_contrast = 0;
+  bool loop_control = false;
+  int loop_visits() const { return loop_adapter.empty() || loop_control ? 0 : 12; }
   int runtime_eager_verify_rows = 32;
   int n_routed_experts = 384;
   int n_shared_experts = 1;

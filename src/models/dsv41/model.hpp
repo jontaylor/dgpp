@@ -329,6 +329,12 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   const std::vector<std::vector<float>>& debug_layer_pre() const { return debug_layer_pre_; }
 
  private:
+  std::unique_ptr<Dsv41Recurrent> recurrent_;
+  Dsv41LoopVisit visit_{-1, -1, false, false};
+  int visit_step_ = -1;
+  Dsv41LoopVisit visit_for_step(int step) const;
+  void begin_visit(int step, int rows);
+  MoeSharedOutput recurrent_shared(const Dsv41LayerResident& r, int rows, bool decode);
   bool compact_verify_ = false, exact_batch_head_ = false;
   sample::Candidate* screen_tiles_ = nullptr;
   int pending_full_head_rows_ = 0;

@@ -391,6 +391,7 @@ void Csa2Layer::project_kv(const void* hidden_in, int tokens, const int64_t* pos
     launch_csa2_projection(h, size_t(cfg_.hidden), w_.wkv.payload, w_.wkv.scales, kv_, tokens,
                            kCsa2Latent, cfg_.hidden, stream, 0, 5, 5, cfg_.dense_mma, gemm_ws_,
                            gemm_ws_bytes_, prefill_tile_);
+  if (loop_) loop_lora(loop_->kv, h, cfg_.hidden, kv_, kCsa2Latent, tokens, loop_scale_, loop_work_, stream);
   csa2_rmsnorm_bf16(kv_, kCsa2Latent, w_.kv_norm, kv_, kCsa2Latent, tokens, kCsa2Latent, cfg_.eps, stream);
   csa2_rope_apply(kv_ + (kCsa2Latent - kCsa2Rope), kCsa2Latent, kCsa2Latent, 1, kCsa2Rope, pos, w_.inv_freq, false,
                   tokens, stream);
@@ -438,6 +439,10 @@ bool Csa2Layer::project_q_kv(const void* hidden_in, int tokens, const int64_t* p
     launch_mma_gemv_fp8_bf16_pair(h, w_.wq_a.payload, w_.wq_a.scales, qr_, cfg_.q_lora, size_t(cfg_.q_lora), h,
                                   w_.wkv.payload, w_.wkv.scales, kv_, kCsa2Latent, size_t(kCsa2Latent), size_t(cfg_.hidden),
                                   tokens, cfg_.hidden, 5, 5, stream, gemm_ws_, gemm_ws_bytes_);
+    if (loop_) {
+      loop_lora(loop_->qa, h, cfg_.hidden, qr_, cfg_.q_lora, tokens, loop_scale_, loop_work_, stream);
+      loop_lora(loop_->kv, h, cfg_.hidden, kv_, kCsa2Latent, tokens, loop_scale_, loop_work_, stream);
+    }
     // The two norms and the kv rope in one launch (csa2_norms_rope, 2026-10-20).
     csa2_norms_rope(qr_, cfg_.q_lora, w_.q_norm, cfg_.q_lora, kv_, kCsa2Latent, w_.kv_norm, kCsa2Latent, cfg_.eps,
                     kCsa2Latent - kCsa2Rope, kCsa2Rope, pos, w_.inv_freq, tokens, stream);
@@ -445,6 +450,7 @@ bool Csa2Layer::project_q_kv(const void* hidden_in, int tokens, const int64_t* p
     launch_csa2_projection(h, size_t(cfg_.hidden), w_.wq_a.payload, w_.wq_a.scales, qr_, tokens,
                            cfg_.q_lora, cfg_.hidden, stream, 0, 5, 5, cfg_.dense_mma, gemm_ws_,
                            gemm_ws_bytes_, prefill_tile_);
+    if (loop_) loop_lora(loop_->qa, h, cfg_.hidden, qr_, cfg_.q_lora, tokens, loop_scale_, loop_work_, stream);
     csa2_rmsnorm_bf16(qr_, cfg_.q_lora, w_.q_norm, qr_, cfg_.q_lora, tokens, cfg_.q_lora, cfg_.eps, stream);
     project_kv(hidden_in, tokens, pos, stream);
   }
@@ -473,6 +479,7 @@ bool Csa2Layer::project_q_kv(const void* hidden_in, int tokens, const int64_t* p
                            lh * kCsa2Latent, cfg_.q_lora, stream, 0, 5, 5, cfg_.dense_mma,
                            prefill_tile_ ? gemm_ws_ : nullptr, prefill_tile_ ? gemm_ws_bytes_ : 0,
                            prefill_tile_);
+  if (loop_) loop_lora(loop_->qb, qr_, cfg_.q_lora, q_, q_width, tokens, loop_scale_, loop_work_, stream);
   if (rope_q)
     csa2_rope_apply(q_ + (kCsa2Latent - kCsa2Rope), int64_t(lh) * kCsa2Latent, kCsa2Latent, lh, kCsa2Rope, pos,
                     w_.inv_freq, false, tokens, stream);
@@ -673,7 +680,7 @@ void Csa2Layer::attend_rows(Csa2StatePool& pool, const int32_t* req_ids_win, con
     DGPP_CUDA_OK(cudaEventRecord(side_join_, side_stream_));
     DGPP_CUDA_OK(cudaStreamWaitEvent(stream, side_join_, 0));
   }
-  uint16_t* bf16_out = (!mx_out || keep_attn_out) ? o_ + size_t(row0) * lh * kCsa2Latent : nullptr;
+  uint16_t* bf16_out = (!mx_out || keep_attn_out || loop_) ? o_ + size_t(row0) * lh * kCsa2Latent : nullptr;
   csa2_attn_finish(n_main_pub ? m_main_pub : nullptr, n_main_pub ? l_main_pub : nullptr,
                    n_main_pub ? c_main_pub : nullptr, n_main_pub, m_win_pub, l_win_pub, c_win_pub, n_win_pub,
                    w_.attn_sink, rows, lh, pos, w_.inv_freq, bf16_out, stream, mx_out, woa_weight_lead_);
@@ -727,6 +734,15 @@ void Csa2Layer::project_out(int tokens, void* out, cudaStream_t stream, const ui
                              cfg_.dense_mma, gemm_ws_, gemm_ws_bytes_, prefill_tile_);
     }
   }
+  if (loop_)
+    for (int g = 0; g < lg; ++g)
+      loop_lora(loop_->oa[g], o_ + size_t(g) * K, act_stride, oa_ + g * row_off1, lg * row_off1, tokens, loop_scale_,
+                loop_work_, stream);
+  const auto add_ob = [&] {
+    if (loop_)
+      loop_lora(loop_->ob, oa_, lg * cfg_.o_lora, static_cast<uint16_t*>(out), cfg_.hidden, tokens, loop_scale_,
+                loop_work_, stream);
+  };
   // The TP2 wo_b split gives the four-row projection 160 blocks instead
   // of 80. Keep its reduction choice consistent for all decode row counts.
   const bool with_workspace = prefill_tile_ ||
@@ -740,9 +756,11 @@ void Csa2Layer::project_out(int tokens, void* out, cudaStream_t stream, const ui
   }();
   const int input_width = lg * cfg_.o_lora;
   if (native_wob == 3 && mx_out && !prefill_tile_ && cfg_.dense_mma &&
-      try_launch_wo_b_split_bf16(oa_, w_.wo_b.payload, w_.wo_b.scales, static_cast<uint16_t*>(out),
-                                 tokens, cfg_.hidden, input_width, gemm_ws_, gemm_ws_bytes_, stream))
+      try_launch_wo_b_split_bf16(oa_, w_.wo_b.payload, w_.wo_b.scales, static_cast<uint16_t*>(out), tokens, cfg_.hidden,
+                                 input_width, gemm_ws_, gemm_ws_bytes_, stream)) {
+    add_ob();
     return;
+  }
   if ((native_wob == 1 || native_wob == 2) && mx_out && input_width == 4096 && cfg_.hidden % 32 == 0) {
     // wo_a consumed the larger packed attention tensor on this stream.
     // Reuse its allocation for the rank-local wo_b input (one group).
@@ -751,6 +769,7 @@ void Csa2Layer::project_out(int tokens, void* out, cudaStream_t stream, const ui
       launch_mxfp8_wob_decode(oa_ + size_t(first) * input_width, w_.wo_b.payload, w_.wo_b.scales,
                               static_cast<uint16_t*>(out) + size_t(first) * cfg_.hidden,
                               std::min(8, tokens - first), cfg_.hidden, packed, native_wob == 2, stream);
+    add_ob();
     return;
   }
   launch_csa2_projection(oa_, size_t(lg) * cfg_.o_lora, w_.wo_b.payload, w_.wo_b.scales,
@@ -758,6 +777,7 @@ void Csa2Layer::project_out(int tokens, void* out, cudaStream_t stream, const ui
                          stream, 0, 5, 5, cfg_.dense_mma,
                          with_workspace ? gemm_ws_ : nullptr, with_workspace ? gemm_ws_bytes_ : 0,
                          prefill_tile_);
+  add_ob();
 }
 
 // ---- the decode walk's prefetch windows --------------------------------------------------------

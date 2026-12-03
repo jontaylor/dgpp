@@ -408,6 +408,8 @@ Keep the template's choices unless you have measured both speed and quality.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
+| `engine.recurrent_adapter` | Local directory containing a DeepSeek-V4.1 MXFP4 two-pass adapter or trained one-pass control in `sushi-dsv41-loop-v1` format. The launcher stages and checksums the manifest and three FP32 safetensors files on each rank. | Unset (ordinary one-pass inference) |
+| `engine.recurrent_contrast` | Hidden-state contrast strength in [0, 1] at the exit of the second pass. A nonzero value requires a recurrent adapter. | 0 |
 | `engine.prefill` | DeepSeek-V4.1 prefill mode. `bounded` processes the whole prompt in the encoder and only the final window in the decoder, following the model's serving recipe. `exact` processes every row through every layer for reference comparisons and costs more work. Other families ignore it. | `bounded` |
 | `engine.dory_loops` | Dory1.0-4B: override the recurrent block's loop count. The exact path leaves this unset and runs the checkpoint's own `n_recurrent_loops` (2); the block's weights are shared, so more loops cost time, not memory. Naming a count changes what the engine computes. Other families refuse it at startup. | the checkpoint's value |
 | `engine.dory_kv_cache` | Dory1.0-4B: the recurrent K/V policy. `per_loop` gives every loop of the recurrent block its own paged K/V planes — the exact path. `last_loop` shares one plane per layer and keeps only the last loop's rows: the pool at half the planes, and the earlier loops' history gone (lossy; one cold prefill is unaffected, decode and prefix reuse of a mid-loop state are not). Other families refuse it at startup. | `per_loop` |
@@ -434,6 +436,18 @@ and [AutoRound notes](qwen38_autoround_int4_plan.md) for measured tradeoffs.
 same bounded cache, reconstructed-expert scratch and pinned I/O staging.
 Required fields are `policy`, `budget_bytes` (the total per-rank expert
 subsystem budget) and `image_directory` (local indexed expert images).
+
+`engine.expert_streaming.source_sha256` optionally pins the 64 lowercase hex digits
+of DGPP’s verified routed-expert source digest for an immutable checkpoint release.
+The digest covers the configuration and the selected expert tensor names, shapes,
+dtypes and bytes. Obtain it from a verified preparation log or the fourth line of
+its `.source-stamp` receipt. Rank 0 distributes the same value to every peer.
+Each prepared image opens against that digest and its rank, geometry and record
+index, avoiding the source-payload reread after an SSD copy. Building a missing
+image verifies the source bytes against the pin before publishing it. With this
+key omitted, DGPP validates local source metadata and hashes the expert payload
+when its existing receipt is absent or stale. Update the pin whenever the
+checkpoint or routed-expert population changes.
 
 Prepared TP2 EXL3 shards use the rank-local `dgpp_exl3_resident.json`
 placement. Keep `engine.decode_graph` false and omit

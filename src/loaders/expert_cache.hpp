@@ -71,6 +71,7 @@ struct PagingOptions {
   uint64_t adapt_every_routes = 1024;
   IoMode io_mode = IoMode::kDirect;
   bool native_mx_image = false;
+  std::string source_sha256;  // Verified routed-source digest shared by all rank images.
 };
 struct CacheMemory {
   uint64_t budget_bytes = 0, cache_slot_bytes = 0, cache_slots = 0;

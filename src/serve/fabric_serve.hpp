@@ -124,6 +124,7 @@ std::string encode_journal_warm(
 // when they differed). The effective-config digest on the warm record
 // then holds by construction and stays as an assertion.
 struct WorldSettings {
+  std::string recurrent_id;
   std::string runtime_adapter_id;  // empty keeps ordinary serving unchanged
   std::string version;     // rank 0's dgpp version: a mixed-version world refuses to form
   std::string model;       // the HF model id ("" when rank 0 ran from a directory)

@@ -321,6 +321,37 @@ class Cluster:
                     os.replace(temporary, local)
                 artifact_files.append(local)
             engine["runtime_adapter_path"] = str(destination)
+        if engine.get("recurrent_adapter"):
+            source = Path(expand(engine["recurrent_adapter"]))
+            if not source.is_absolute():
+                source = Path(self.deployment_path).parent / source
+            manifest = (source / "loop.json").read_bytes()
+            bundle = json.loads(manifest)
+            identity = hashlib.sha256(manifest).hexdigest()
+            destination = Path(expand(self.stage_dir)).resolve() / "recurrent-adapters" / identity
+            files = {"entry.safetensors": bundle["entry_sha256"]}
+            for part in ("core", "coda"):
+                files[f"{part}/adapter.safetensors"] = bundle["adapters"][part]["adapter_sha256"]
+            files["loop.json"] = identity
+            for name, expected in files.items():
+                local = destination / name
+                local.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=local.parent, delete=False) as temporary:
+                    temp = Path(temporary.name)
+                    try:
+                        digest = hashlib.sha256()
+                        with (source / name).open("rb") as f:
+                            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                                temporary.write(chunk)
+                                digest.update(chunk)
+                        if digest.hexdigest() != expected:
+                            raise ValueError(f"recurrent adapter checksum mismatch for {name}")
+                        temporary.flush()
+                        os.replace(temp, local)
+                    finally:
+                        temp.unlink(missing_ok=True)
+                artifact_files.append(local)
+            engine["recurrent_adapter"] = str(destination)
         with tempfile.NamedTemporaryFile(mode="w", dir=self.log_dir, delete=False) as resolved:
             json.dump(config, resolved, indent=2)
             resolved.write("\n")
@@ -348,8 +379,8 @@ class Cluster:
                 say(f"STAGE FAILED: {host} has no {self.peer_bin} (run `dgpp-cluster install` there)")
                 return False
             if artifact_files:
-                remote = str(artifact_files[0].parent)
-                if not self.ssh(host, "mkdir -p " + shlex.quote(remote)):
+                parents = sorted({str(file.parent) for file in artifact_files})
+                if not self.ssh(host, shlex.join(["mkdir", "-p", *parents])):
                     return False
                 for file in artifact_files:
                     if not self.scp_to(host, str(file), str(file), timeout=180):

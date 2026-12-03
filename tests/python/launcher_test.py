@@ -465,6 +465,32 @@ class LauncherScanTest(unittest.TestCase):
         self.assertEqual((Path(staged) / "adapter_model.safetensors").read_bytes(), b"factors")
         self.assertTrue(any(call.args[1] == str(Path(staged) / "adapter_model.safetensors") for call in scp.call_args_list))
 
+    def test_recurrent_adapter_stages_checked_weights_in_nested_directories(self):
+        import hashlib
+        cluster = self.cluster(self.namespace("loop", "org/model"), peers=1)
+        source = self.root / "recurrent"
+        hashes = {}
+        for part, name in (("entry", "entry.safetensors"), ("core", "core/adapter.safetensors"),
+                           ("coda", "coda/adapter.safetensors")):
+            f = source / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(part.encode())
+            hashes[part] = hashlib.sha256(f.read_bytes()).hexdigest()
+        (source / "loop.json").write_text(json.dumps({
+            "entry_sha256": hashes["entry"],
+            "adapters": {p: {"adapter_sha256": hashes[p]} for p in ("core", "coda")}}))
+        cluster.cfg["engine"] = {"recurrent_adapter": str(source), "recurrent_contrast": 0.3}
+        with patch.object(cluster, "ssh", return_value=True), patch.object(cluster, "scp_to", return_value=True) as scp:
+            self.assertTrue(cluster.stage())
+            staged = Path(json.loads(Path(cluster.config_path).read_text())["engine"]["recurrent_adapter"])
+            self.assertEqual((staged / "core/adapter.safetensors").read_bytes(), b"core")
+            self.assertTrue(any(call.args[2] == str(staged / "coda/adapter.safetensors") for call in scp.call_args_list))
+            (source / "core/adapter.safetensors").write_bytes(b"wrong")
+            scp.reset_mock()
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                cluster.stage()
+            scp.assert_not_called()
+
     def test_long_startup_timeout_requires_explicit_weight_verification(self):
         cluster = self.cluster(self.namespace("verify", "org/model"))
         for settings, expected in (({}, 600), ({"runtime_adapters": True}, 600),

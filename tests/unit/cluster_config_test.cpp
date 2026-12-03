@@ -33,6 +33,16 @@ std::string engine_json(const std::string& engine) {
 
 }  // namespace
 
+DGPP_TEST(cluster_config_recurrent_adapter_is_opt_in) {
+  auto stock = dgpp::serve::parse_cluster_config(engine_json("{}"), "t");
+  require(stock.engine.recurrent_adapter.empty() && stock.engine.recurrent_contrast == 0, "stock configuration");
+  auto loop =
+      dgpp::serve::parse_cluster_config(engine_json(R"({"recurrent_adapter":"loop","recurrent_contrast":0.3})"), "t");
+  require(loop.engine.recurrent_adapter == "loop" && loop.engine.recurrent_contrast == 0.3f, "recurrent configuration");
+  require(!refusal(engine_json(R"({"recurrent_contrast":0.3})")).empty(), "contrast requires adapter");
+  require(!refusal(engine_json(R"({"recurrent_adapter":"loop","recurrent_contrast":2})")).empty(), "contrast range");
+}
+
 DGPP_TEST(cluster_config_rejects_malformed_number_syntax) {
   for (const char* number : {"1e+", "01"})
     require(refusal(engine_json("{\"repetition_penalty\":" + std::string(number) + "}"))
@@ -579,7 +589,7 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
       {R"({"model":"m","nodes":["h"],"engine":{"collective_transport":"doorbell"}})",
        "'engine.collective_transport' must be \"write\" or \"send\""},
       {R"({"model":"m","nodes":["h"],"engine":{"admission":"fast"}})",
-       "'engine.admission' must be \"full\" or \"grow\""},
+       "'engine.admission' must be \"full\", \"grow\" or \"park\""},
       {R"({"model":"m","nodes":["h"],"engine":{"prefix_cache_gib":-1}})",
        "'engine.prefix_cache_gib' must be >= 0"},
       {R"({"model":"m","nodes":["h"],"engine":{"prefix_min_tokens":-1}})",
@@ -1029,6 +1039,11 @@ DGPP_TEST(cluster_expert_streaming_is_strict_and_requires_supported_eager_recipe
   require(cfg.engine.expert_streaming.has_value(), "expert streaming configuration retained");
   require(cfg.engine.expert_streaming->cache.planner.policy == dgpp::expert::Policy::kAdaptiveFractional,
           "fractional policy selected explicitly");
+  for (const auto& digest : {std::string{}, std::string("0123"), std::string(64, 'G')}) {
+    auto bad = json;
+    bad.insert(bad.find("\"minimum_fraction\""), "\"source_sha256\":\"" + digest + "\",");
+    require(refusal(bad).find("source_sha256") != std::string::npos, "malformed source digest refused");
+  }
   auto speculative = json;
   speculative.insert(speculative.find("\"decode_graph\""), "\"mtp\":true,");
   require(dgpp::serve::parse_cluster_config(speculative, "expert-mtp").engine.mtp,

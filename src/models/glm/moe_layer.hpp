@@ -57,6 +57,17 @@ struct MoeTraceStaging {
 // rows and the GEMV core re-read every expert once per four of them.
 enum class MoeExpertKernel { kGemv, kMma };
 
+// An independent shared-expert projection supplied by the target model.
+// The routed chain waits for the producer only where it consumes the rows.
+struct MoeSharedOutput {
+  const float* rows = nullptr;
+  cudaEvent_t ready = nullptr;
+  explicit operator bool() const { return rows != nullptr; }
+  MoeSharedOutput offset(size_t elements) const {
+    return rows ? MoeSharedOutput{rows + elements, ready} : MoeSharedOutput{};
+  }
+};
+
 class GlmMoeLayer {
  public:
   // weights: device-visible pointers (e.g. GlmLayerStream's GlmMoeResident
@@ -133,16 +144,16 @@ class GlmMoeLayer {
     expert::ProjectionReads* projections = nullptr;
     const uint64_t* executed_bindings = nullptr;  // frozen layer table used by the GPU's completed wave
   };
-  void enqueue_paged(const uint16_t* hidden, uint16_t* out, int tokens,
-                     expert::ExpertCache& cache, std::span<const size_t> cache_experts,
-                     cudaStream_t stream, MoeExpertKernel kernel = MoeExpertKernel::kGemv,
-                     MoeTraceStaging* trace = nullptr, const ReadyRoutes* ready = nullptr);
+  void enqueue_paged(const uint16_t* hidden, uint16_t* out, int tokens, expert::ExpertCache& cache,
+                     std::span<const size_t> cache_experts, cudaStream_t stream,
+                     MoeExpertKernel kernel = MoeExpertKernel::kGemv, MoeTraceStaging* trace = nullptr,
+                     const ReadyRoutes* ready = nullptr, MoeSharedOutput shared_output = {});
   // Capturable resident path. A missing binding publishes a demand mailbox;
   // the engine services it on a separate stream before the GPU continues.
-  bool enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens,
-                            const uint64_t* table, ExpertDemand* demand, cudaStream_t stream,
-                            cudaEvent_t before_demand = nullptr, cudaEvent_t after_routed = nullptr, bool resident_wave = false,
-                            bool* captured_flat_prebound = nullptr);
+  bool enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens, const uint64_t* table,
+                            ExpertDemand* demand, cudaStream_t stream, cudaEvent_t before_demand = nullptr,
+                            cudaEvent_t after_routed = nullptr, bool resident_wave = false,
+                            bool* captured_flat_prebound = nullptr, MoeSharedOutput shared_output = {});
   // Publish the current logical-to-physical views and residency before graph
   // execution. The caller orders consumption and reuse of this layer's sources.
   static void seed_global_exl3(const GlmMoeWeights& w, int experts, expert::Exl3PrefillReader& reader);
@@ -312,9 +323,10 @@ class GlmMoeLayer {
   void check_expert_geometry() const;
   void copy_route_trace(MoeTraceStaging* trace, int tokens, cudaStream_t stream, int output_row = 0);
   // enqueue()/enqueue_f32(): exactly one of out_bf16 / out_f32 is set.
-  void enqueue_host(const uint16_t* hidden, uint16_t* out_bf16, float* out_f32,
-                    int tokens, cudaStream_t stream, MoeExpertKernel kernel,
-                    expert::ExpertCache* cache = nullptr, std::span<const size_t> cache_experts = {}, const ReadyRoutes* ready = nullptr);
+  void enqueue_host(const uint16_t* hidden, uint16_t* out_bf16, float* out_f32, int tokens, cudaStream_t stream,
+                    MoeExpertKernel kernel, expert::ExpertCache* cache = nullptr,
+                    std::span<const size_t> cache_experts = {}, const ReadyRoutes* ready = nullptr,
+                    MoeSharedOutput shared_output = {});
   void accumulate_grouped(uint16_t* out_bf16, float* out_f32, int shared_row0, int tokens,
                           cudaStream_t stream);
   // enqueue_decode / enqueue_decode_f32: exactly one of out_bf16 (the
@@ -514,9 +526,10 @@ class GlmMoeLayer {
   };
   std::map<size_t, PagedBindings> paged_bindings_;
   std::unique_ptr<Sm12xMoe> sm12x_moe_;
-  void enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int tokens,
-      cudaStream_t stream, expert::ExpertCache& cache, std::span<const size_t> cache_experts,
-      std::span<const int> active_experts, const ReadyRoutes* ready, bool prefill);
+  void enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int tokens, cudaStream_t stream,
+                           expert::ExpertCache& cache, std::span<const size_t> cache_experts,
+                           std::span<const int> active_experts, const ReadyRoutes* ready, bool prefill,
+                           MoeSharedOutput shared_output);
 
   // host staging
   std::vector<int32_t> h_ids_;

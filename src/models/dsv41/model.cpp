@@ -158,7 +158,7 @@ struct Dsv41Model::PagedGraphs {
   ExpertDemand* release_mailboxes = nullptr;
   uint64_t exl3_early_promotion_layers = 0;
   uint64_t *tables = nullptr, *host_tables = nullptr;
-  int layers;
+  int layers, weight_layers;
   Graph* capturing = nullptr;
   uint64_t passes = 0, misses = 0;
   uint64_t projection_waves = 0, projection_pending = 0;
@@ -180,7 +180,7 @@ struct Dsv41Model::PagedGraphs {
   uint64_t publish_bytes = 0, profiled_walk_ns = 0;
   uint64_t* layer_stamps = nullptr;
   std::ofstream layer_trace;
-  PagedGraphs(int n, int rank, bool exl3) : layers(n) {
+  PagedGraphs(int n, int rank, bool exl3, int extra = 0) : layers(n), weight_layers(n - extra) {
     const char* overlap_destroy = std::getenv("DGPP_EXL3_OVERLAP_TARGET_DESTROY");
     overlap_target_destroy = exl3 && overlap_destroy && std::string_view(overlap_destroy) == "1";
     const char* profile = std::getenv("DGPP_EXPERT_PROFILE_PUBLISH");
@@ -241,9 +241,9 @@ struct Dsv41Model::PagedGraphs {
       const char* timing = std::getenv("DGPP_EXL3_DECODE_TIMING");
       time_exl3 = timing && std::string_view(timing) == "1";
     } else {
-      DGPP_CUDA_OK(cudaHostAlloc(&host_tables, n * words * sizeof(uint64_t), cudaHostAllocDefault));
-      DGPP_CUDA_OK(cudaMalloc(&tables, n * words * sizeof(uint64_t)));
-      std::fill_n(host_tables, n * words, uint64_t{0});
+      DGPP_CUDA_OK(cudaHostAlloc(&host_tables, weight_layers * words * sizeof(uint64_t), cudaHostAllocDefault));
+      DGPP_CUDA_OK(cudaMalloc(&tables, weight_layers * words * sizeof(uint64_t)));
+      std::fill_n(host_tables, weight_layers * words, uint64_t{0});
     }
     if (const char* prefix = std::getenv("DGPP_EXPERT_LAYER_TRACE"); prefix && *prefix) {
       layer_trace.open(std::string(prefix) + ".r" + std::to_string(rank) + ".p" +
@@ -316,7 +316,7 @@ struct Dsv41Model::PagedGraphs {
     uint64_t transferred = 0;
     std::array<const uint8_t*, experts> addresses;
     changed_layers.clear();
-    for (int l = 0; l < layers; ++l) {
+    for (int l = 0; l < weight_layers; ++l) {
       if (!first && cache.prepared_layer_revision(l) <= published_revision) continue;
       if (encoded) {
         std::array<expert::PacketSource, experts> sources;
@@ -518,7 +518,7 @@ Csa2PoolShape Dsv41Model::pool_shape(const Dsv41TextConfig& cfg, int max_request
   Csa2PoolShape s;
   if (cfg.runtime_eager_verify_rows <= 0 || cfg.runtime_eager_verify_rows > kMaxEagerVerifyRows)
     throw std::invalid_argument("DSpark verification row limit outside the supported range");
-  s.layers = cfg.max_layer();
+  s.layers = cfg.max_layer() + cfg.loop_visits();
   int tails = 0;
   for (const int l : cfg.kv_source_layer_ids) {
     s.cache_ratio.push_back(cfg.compress_ratio(l));
@@ -594,7 +594,8 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     const auto image = paging_image_path(*expert_paging, tp_rank, tp_world, page_drafts);
     const auto id = paging_identity(cfg_, tp_rank, tp_world, *expert_paging);
     expert_store = loader_.prepare_expert_image(image, expert_paging->chunk_intermediate, page_drafts,
-                                               expert_paging->io_mode, id.native_mx, id.mx_packet, id.mx_direct_tiles);
+                                               expert_paging->io_mode, id.native_mx, id.mx_packet, id.mx_direct_tiles,
+                                               expert_paging->source_sha256);
     if (id.mx_packet)
       DGPP_LOG_INFO("dsv41: using MX packet archive, {} compressed TP shards", expert_store->records().size());
     else if (id.native_mx)
@@ -879,6 +880,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     DGPP_CUDA_OK(cudaMemcpy(inv_freq_window_, win.data(), 32 * 4, cudaMemcpyHostToDevice));
     DGPP_CUDA_OK(cudaMemcpy(inv_freq_compressed_, comp.data(), 32 * 4, cudaMemcpyHostToDevice));
   }
+  if (!cfg_.loop_adapter.empty()) recurrent_ = std::make_unique<Dsv41Recurrent>(cfg_, tp_rank, tp_world, max_tokens_);
   const size_t M = static_cast<size_t>(max_tokens_);
   const size_t R = static_cast<size_t>(max_requests_);
   const size_t rows = static_cast<size_t>(std::max(max_decode_rows_, max_tokens_));
@@ -956,7 +958,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     DGPP_CUDA_OK(cudaMemsetAsync(conf_, 0, R * block * 4, stream_));
   }
   if (collect_prefill_routes) {
-    const size_t layers = static_cast<size_t>(cfg_.num_hidden_layers);
+    const size_t layers = static_cast<size_t>(cfg_.num_hidden_layers + cfg_.loop_visits());
     const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
     h_route_ids_ = pinned_alloc<int32_t>(layers * M * K);
     h_route_weights_ = pinned_alloc<float>(layers * M * K);
@@ -1213,6 +1215,8 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg
   const int64_t cache_tokens =
       ((std::max<int64_t>(max_cache_tokens, max_tokens) + kBlockTokens - 1) / kBlockTokens) * kBlockTokens;
   MemoryPlan plan;
+  if (!cfg.loop_adapter.empty())
+    plan.add("recurrent factors and workspace", Dsv41Recurrent::planned_bytes(cfg, tp_world, max_tokens));
   if (expert_paging) {
     plan.add("expert cache (bounded chunks, reconstruction slots, pinned I/O)",
              memory.allocated_bytes() - memory.staging_bytes, memory.staging_bytes);
@@ -1220,8 +1224,8 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg
     if (memory.packet_direct != expert::PacketDirect::kOff && gpu_paging && gpu_paging[0] == '1') {
       const size_t layers = cfg.num_hidden_layers;
       const size_t bindings = layers * PagedGraphs::words * sizeof(uint64_t);
-      plan.add("paged target graph (compressed bindings, pinned mirror and route mailboxes)",
-               bindings, bindings + layers * sizeof(ExpertDemand));
+      plan.add("paged target graph (compressed bindings, pinned mirror and route mailboxes)", bindings,
+               bindings + (layers + cfg.loop_visits()) * sizeof(ExpertDemand));
     }
   }
   plan.context_tokens = std::min<int64_t>(cache_tokens, cfg.max_position_embeddings);
@@ -1277,7 +1281,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& source_cfg
     act += (R + 1) * static_cast<size_t>(cfg.sliding_window) * 4 * H * 2 +
            (R + 1) * static_cast<size_t>(cfg.sliding_window) * 4 * 4;
     core_pin += static_cast<size_t>(rows) * dsv41_verify_tiles(static_cast<int>(V)) * sizeof(sample::Candidate);
-    if (collect_prefill_routes) core_pin += static_cast<size_t>(cfg.num_hidden_layers) * M * K * 8;
+    if (collect_prefill_routes) core_pin += static_cast<size_t>(cfg.num_hidden_layers + cfg.loop_visits()) * M * K * 8;
     plan.add("activations (session core, the four residual streams, block io, mHC coefficients, route staging)", act, core_pin);
   }
   {
@@ -1345,7 +1349,8 @@ size_t Dsv41Model::session_snapshot_bytes(const Dsv41TextConfig& cfg, int, bool 
   size_t tails = 0;
   for (const int l : cfg.kv_source_layer_ids)
     if (cfg.compress_ratio(l) == 2) ++tails;
-  size_t b = static_cast<size_t>(cfg.max_layer()) * ring + tails * 2 * kCsa2Latent * sizeof(float) + 16;
+  size_t b =
+      static_cast<size_t>(cfg.max_layer() + cfg.loop_visits()) * ring + tails * 2 * kCsa2Latent * sizeof(float) + 16;
   // Under MTP the snapshot carries the draft window's row too ([h_t1 | h_t2
   // | h_t3]: targets x H bf16 — SessionModel::session_snapshot_bytes adds
   // draft_width * 2), which the estimate left out: the arena came out one
@@ -1432,12 +1437,29 @@ Dsv41EngramLayerWeights Dsv41Model::engram_view(const Dsv41EngramResident& e) co
   return w;
 }
 
+Dsv41LoopVisit Dsv41Model::visit_for_step(int step) const {
+  return dsv41_loop_visit(step, cfg_.max_layer(), bool(recurrent_), cfg_.loop_control);
+}
+
+void Dsv41Model::begin_visit(int step, int rows) {
+  visit_step_ = step;
+  visit_ = visit_for_step(step);
+  if (!recurrent_ || cfg_.loop_control) return;
+  if (step == 24 || visit_.entry || step == 48) flush_overlap();
+  if (step == 24) recurrent_->save_anchor(cur_, pre_cur_, rows, stream_);
+  if (visit_.entry) recurrent_->enter(cur_, pre_cur_, rows, stream_);
+  if (step == 48) recurrent_->contrast(cur_, rows, stream_);
+}
+
 void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   if (!csa2_) {
     csa2_ = std::make_unique<Csa2Layer>(gemm_, csa2_cfg_, max_tokens_, max_context_, csa2_scratch_, csa2_scratch_bytes_,
                                         gemm_ws_, gemm_ws_bytes_, max_decode_rows_, kDecodeSplit, kDotBudget);
   }
-  csa2_->rebind(csa2_view(r, r.layer), r.layer);
+  const bool adapted = recurrent_ && visit_.adapted && visit_.layer == r.layer;
+  csa2_->rebind(csa2_view(r, r.layer), adapted ? visit_.ring : r.layer);
+  csa2_->set_recurrent(adapted ? &recurrent_->factors(r.layer) : nullptr, adapted ? recurrent_->work : LoopWorkspace{},
+                       adapted ? recurrent_->scale : 0);
   // The in-layer windows read the layer's resident image; a streamed
   // layer's staging is recycled under them.
   csa2_->set_prefetcher(loader_.residency() == Dsv41Residency::Resident ? &prefetch_ : nullptr);
@@ -2459,6 +2481,19 @@ int Dsv41Model::overlap_boundary(int T, const WalkRows& rows) const {
   return best;
 }
 
+MoeSharedOutput Dsv41Model::recurrent_shared(const Dsv41LayerResident& r, int rows, bool decode) {
+  if (!recurrent_ || !visit_.adapted || visit_.layer != r.layer) return {};
+  // Attention has rejoined the walk. Its side stream and projection scratch
+  // are free until the next layer, which depends on the combined MoE output.
+  DGPP_CUDA_OK(cudaEventRecord(attn_fork_, stream_));
+  DGPP_CUDA_OK(cudaStreamWaitEvent(attn_side_, attn_fork_));
+  recurrent_->shared(r.moe, recurrent_->factors(r.layer), x_, rows, decode, gemm_ws_, gemm_ws_bytes_, attn_side_);
+  if (expert_cache_)
+    cast_bf16_to_f32_rows(recurrent_->shared_out, recurrent_->routed, rows, cfg_.hidden_size, attn_side_);
+  DGPP_CUDA_OK(cudaEventRecord(attn_join_, attn_side_));
+  return {recurrent_->routed, attn_join_};
+}
+
 void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, int T, int TA, const WalkRows& rows,
                                        bool flush) {
   const int H = cfg_.hidden_size;
@@ -2593,17 +2628,18 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
   fw.scale = r.mhc.ffn_scale;
   update_rows(attn_out, 0, TA);
   mhc_site_rows(nxt_, fw, r.ffn_norm, 0, TA, decode_prefix);
-  if (!expert_cache_) moe_->route_prefill_rows(x_, 0, TA, stream_);
+  if (!expert_cache_ && !visit_.adapted) moe_->route_prefill_rows(x_, 0, TA, stream_);
   const bool fold_b = begin_fold_after(attn_out, TA, TB, ov_ev_[1]);  // under A's site and router
   end_fold(fold_b);
   update_rows(attn_out, TA, TB);
   std::swap(cur_, nxt_);
   mhc_site_rows(cur_, fw, r.ffn_norm, TA, TB, decode_prefix);
-  if (!expert_cache_) moe_->route_prefill_rows(x_, TA, TB, stream_);
+  if (!expert_cache_ && !visit_.adapted) moe_->route_prefill_rows(x_, TA, TB, stream_);
   swap_pre();
   // The expert chain over every row (its cost is the weights it decodes);
   // then the accumulation per block, so block B's runs under A's fold.
   uint16_t* ffn_out = y_;
+  const auto shared_output = recurrent_shared(r, T, false);
   if (expert_cache_) {
     // Preserve the proven paged chain and its ordered accumulation. Both
     // row blocks finish together; attention/Engram folds and the following
@@ -2611,13 +2647,23 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
     // separate accumulation events or retaining scratch through a collective.
     const auto& mapping = expert_cache_map_[static_cast<size_t>(layer)];
     if (decode_prefix)
-      moe_->enqueue_paged(x_, ffn_out, decode_prefix, *expert_cache_, mapping, stream_, MoeExpertKernel::kGemv);
+      moe_->enqueue_paged(x_, ffn_out, decode_prefix, *expert_cache_, mapping, stream_, MoeExpertKernel::kGemv, nullptr,
+                          nullptr, shared_output);
     if (decode_prefix < T) {
       const size_t offset = static_cast<size_t>(decode_prefix)*H;
-      moe_->enqueue_paged(x_+offset, ffn_out+offset, T-decode_prefix, *expert_cache_, mapping,
-                          stream_, MoeExpertKernel::kMma);
+      moe_->enqueue_paged(x_ + offset, ffn_out + offset, T - decode_prefix, *expert_cache_, mapping, stream_,
+                          MoeExpertKernel::kMma, nullptr, nullptr, shared_output.offset(offset));
     }
     DGPP_CUDA_OK(cudaEventRecord(ov_ev_[2], stream_));
+    DGPP_CUDA_OK(cudaEventRecord(ov_ev_[3], stream_));
+  } else if (shared_output) {
+    moe_->enqueue_prefill_f32(x_, recurrent_->routed, T, nullptr, stream_, MoeExpertKernel::kMma, decode_prefix);
+    DGPP_CUDA_OK(cudaStreamWaitEvent(stream_, shared_output.ready));
+    const size_t offset = size_t(TA) * H;
+    loop_combine(recurrent_->routed, recurrent_->shared_out, ffn_out, offset, stream_);
+    DGPP_CUDA_OK(cudaEventRecord(ov_ev_[2], stream_));
+    loop_combine(recurrent_->routed + offset, recurrent_->shared_out + offset, ffn_out + offset, size_t(TB) * H,
+                 stream_);
     DGPP_CUDA_OK(cudaEventRecord(ov_ev_[3], stream_));
   } else {
     moe_->enqueue_prefill_phased(x_, T, stream_, decode_prefix, ffn_out);
@@ -2674,7 +2720,7 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
                              static_cast<int64_t>(targets_) * H, stream_);
   }
   if (paged_graph_capture_ && paged_graphs_->capturing->projects_draft &&
-      layer == cfg_.dspark_target_layer_ids.back()) {
+      layer == cfg_.dspark_target_layer_ids.back() && !(recurrent_ && layer >= 24 && layer < 36 && !visit_.adapted)) {
     auto& p = *paged_graphs_;
     DGPP_CUDA_OK(cudaEventRecord(p.draft_start, stream_));
     DGPP_CUDA_OK(cudaStreamWaitEvent(p.draft_input, p.draft_start));
@@ -2741,10 +2787,11 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   mhc_site(cur_, fw, r.ffn_norm, T, rows.decode, decode_prefix);
   if (debug_capture_) cap.x_ffn = grab(x_, static_cast<size_t>(T) * H);
   uint16_t* ffn_out = stage(y_, T, H, rows.capture);
+  const auto shared_output = recurrent_shared(r, T, rows.decode);
   if (paged_graph_capture_ && !draft) {
     auto& p = *paged_graphs_;
-    p.capturing->inputs[layer] = x_;
-    p.capturing->outputs[layer] = ffn_out;
+    p.capturing->inputs[visit_step_] = x_;
+    p.capturing->outputs[visit_step_] = ffn_out;
     p.capturing->route_ids = moe_->decode_ids();
     p.capturing->route_weights = moe_->decode_weights();
     if (exl3_paged_decode_) {
@@ -2756,11 +2803,11 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
         DGPP_CUDA_OK(cudaEventRecord(early->next_attention_window, stream_));
     } else {
       bool flat_prebound = false;
-      const bool direct = moe_->enqueue_paged_device(x_, ffn_out, T, p.tables + layer * PagedGraphs::words,
-                                p.demands + layer, stream_,
-                                early && early->attention_lookahead == 1 ? early->next_attention_window : nullptr,
-                                early && early->attention_lookahead == 2 ? early->next_attention_window : nullptr,
-                                p.gpu_resident_wave, &flat_prebound);
+      const bool direct = moe_->enqueue_paged_device(
+          x_, ffn_out, T, p.tables + layer * PagedGraphs::words, p.demands + visit_step_, stream_,
+          early && early->attention_lookahead == 1 ? early->next_attention_window : nullptr,
+          early && early->attention_lookahead == 2 ? early->next_attention_window : nullptr, p.gpu_resident_wave,
+          &flat_prebound, shared_output);
       if (layer && (direct != p.capturing->direct_packets || flat_prebound != p.capturing->flat_prebound))
         throw std::logic_error("inconsistent target graph packet format");
       p.capturing->direct_packets = direct;
@@ -2771,12 +2818,14 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
     auto& moe = draft ? *draft_moe_ : *moe_;
     const auto& mapping = expert_cache_map_[static_cast<size_t>(layer)];
     if (rows.decode || draft) {
-      moe.enqueue_paged(x_, ffn_out, T, *expert_cache_, mapping, stream_, MoeExpertKernel::kGemv, rows.trace);
+      moe.enqueue_paged(x_, ffn_out, T, *expert_cache_, mapping, stream_, MoeExpertKernel::kGemv, rows.trace, nullptr,
+                        shared_output);
     } else {
       // Keep decoder-prefix rows on their GEMV recipe while readers use the
       // existing tensor-core prefill chain. Each row still executes once.
       if (decode_prefix)
-        moe.enqueue_paged(x_, ffn_out, decode_prefix, *expert_cache_, mapping, stream_, MoeExpertKernel::kGemv, rows.trace);
+        moe.enqueue_paged(x_, ffn_out, decode_prefix, *expert_cache_, mapping, stream_, MoeExpertKernel::kGemv,
+                          rows.trace, nullptr, shared_output);
       if (decode_prefix < T) {
         MoeTraceStaging reader_trace;
         if (rows.trace) {
@@ -2786,10 +2835,18 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
           reader_trace.biased = rows.trace->biased ? rows.trace->biased + static_cast<size_t>(decode_prefix) * moe.config().n_experts : nullptr;
         }
         const size_t hidden_offset = static_cast<size_t>(decode_prefix) * H;
-        moe.enqueue_paged(x_ + hidden_offset, ffn_out + hidden_offset, T - decode_prefix,
-            *expert_cache_, mapping, stream_, MoeExpertKernel::kMma, rows.trace ? &reader_trace : nullptr);
+        moe.enqueue_paged(x_ + hidden_offset, ffn_out + hidden_offset, T - decode_prefix, *expert_cache_, mapping,
+                          stream_, MoeExpertKernel::kMma, rows.trace ? &reader_trace : nullptr, nullptr,
+                          shared_output.offset(hidden_offset));
       }
     }
+  } else if (shared_output) {
+    if (rows.decode)
+      moe_->enqueue_decode_f32(x_, recurrent_->routed, T, rows.trace, stream_, rows.moe_table_slot);
+    else
+      moe_->enqueue_prefill_f32(x_, recurrent_->routed, T, rows.trace, stream_, MoeExpertKernel::kMma, decode_prefix);
+    DGPP_CUDA_OK(cudaStreamWaitEvent(stream_, shared_output.ready));
+    loop_combine(recurrent_->routed, recurrent_->shared_out, ffn_out, size_t(T) * H, stream_);
   } else if (draft)
     draft_moe_->enqueue_decode(x_, ffn_out, T, nullptr, stream_, rows.moe_table_slot);
   else if (rows.decode)
@@ -2801,7 +2858,9 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
     // stage's next stage, or the head behind the last of either.
     const int last = draft ? cfg_.max_layer() - 1 : cfg_.num_hidden_layers - 1;
     if (layer < last)
-      prefetch_attention_side(layer + 1, T, early ? early->next_attention_window : nullptr);
+      prefetch_attention_side(
+          recurrent_ && !draft ? visit_for_step(visit_step_ + 1).layer : layer + 1, T,
+          early ? early->next_attention_window : nullptr);
     else
       prefetch_head(draft ? r.draft.norm : globals_.final_norm, draft, T, early ? early->next_attention_window : nullptr);
   }
@@ -2828,7 +2887,8 @@ std::string Dsv41Model::exl3_graph_recipe() const {
 
 bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_tail) {
   if (!paged_graphs_) {
-    paged_graphs_ = std::make_unique<PagedGraphs>(cfg_.num_hidden_layers, rank_, exl3_paged_decode_);
+    paged_graphs_ = std::make_unique<PagedGraphs>(cfg_.num_hidden_layers + cfg_.loop_visits(), rank_,
+                                                  exl3_paged_decode_, cfg_.loop_visits());
     const char* flag = std::getenv("DGPP_EXPERT_GPU_RESIDENT_WAVE");
     paged_graphs_->gpu_resident_wave = expert_cache_ && flag && flag[0] == '1' &&
         expert_cache_->memory().mx_packed_scales() && !sm12x_projection_mode() &&
@@ -2886,7 +2946,7 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
   if (needs_capture) {
     // All plan creation and allocations precede capture. Decode uses device
     // request/position arrays, so advancing context does not bake a position.
-    for (int l = 0; l < p.layers; ++l) {
+    for (int l = 0; l < p.weight_layers; ++l) {
       build_layer_objects(loader_.load_layer(l));
       if (!csa2_->prepare(T)) throw std::runtime_error("GPU paging: CSA2 plans unavailable");
     }
@@ -2943,7 +3003,8 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
       }
       for (int l = 0; l < p.layers; ++l) {
         if (p.layer_stamps) launch_expert_layer_stamp(p.layer_stamps + l, stream_);
-        enqueue_layer(loader_.load_layer(l), l, T, rows);
+        begin_visit(l, T);
+        enqueue_layer(loader_.load_layer(visit_.layer), visit_.layer, T, rows);
         if (p.completed_layers && ((l + 1) % p.hit_group_layers == 0 || l + 1 == p.layers))
           launch_expert_hit_progress(p.device_completed_layers, l + 1, stream_);
       }
@@ -3028,7 +3089,8 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
         continue;
       }
       for (size_t j = 0; j < hit_experts.size(); ++j)
-        hit_experts[j] = expert_cache_map_[accounted].at(p.demands[accounted].ids[j]);
+        hit_experts[j] = expert_cache_map_[visit_for_step(accounted).layer].at(
+            p.demands[accounted].ids[j]);
       expert_cache_->record_native_hits(hit_experts, g.direct_packets, g.flat_prebound);
     }
     if (p.profile_publish) {
@@ -3125,6 +3187,7 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
           if (!p.release_mailboxes) DGPP_CUDA_OK(cudaStreamSynchronize(p.service));
           if (!exl3_global_) account(l);
         } else {
+          const int physical = visit_for_step(l).layer;
           const auto bytes_before = p.layer_stamps ? expert_cache_->stats().demand_bytes : 0;
           const auto reads_before = p.layer_stamps ? expert_cache_->read_stats().completed : 0;
           const auto selected = std::span<const int32_t>(demand.ids, T * cfg_.num_experts_per_tok);
@@ -3134,10 +3197,10 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
           // This does not change residency; mutation still happens at the gate.
           expert::ProjectionReads split;
           if (sm12x_projection_mode()) {
-            split = expert_cache_->prime_projections(selected, expert_cache_map_[l]);
+            split = expert_cache_->prime_projections(selected, expert_cache_map_[physical]);
             split.delay_gate = sm12x_projection_mode() == 2;
           }
-          if (early && split.tickets.empty()) (void)expert_cache_->prime_demand(selected, expert_cache_map_[l]);
+          if (early && split.tickets.empty()) (void)expert_cache_->prime_demand(selected, expert_cache_map_[physical]);
           account(l);
           // Reads into staging can overlap the graph wave. Wait for its last
           // weight and slot access before service reuses the packet or admits
@@ -3154,12 +3217,12 @@ bool Dsv41Model::enqueue_paged_graph(int T, const WalkRows& rows, bool capture_t
           }
           // The graph started the shared expert before routing. Fill only its
           // routed slots here, then release the gate for the ordered sum.
-          moe_->rebind(moe_view(loader_.load_layer(l).moe));
-          const GlmMoeLayer::ReadyRoutes ready{selected, g.route_ids, g.route_weights,
-              split.tickets.empty() ? nullptr : &split,
-              p.gpu_resident_wave ? p.host_tables + l * PagedGraphs::words : nullptr};
-          moe_->enqueue_paged(g.inputs[l], g.outputs[l], T, *expert_cache_, expert_cache_map_[l],
-                              p.service, MoeExpertKernel::kGemv, nullptr, &ready);
+          moe_->rebind(moe_view(loader_.load_layer(physical).moe));
+          const GlmMoeLayer::ReadyRoutes ready{
+              selected, g.route_ids, g.route_weights, split.tickets.empty() ? nullptr : &split,
+              p.gpu_resident_wave ? p.host_tables + physical * PagedGraphs::words : nullptr};
+          moe_->enqueue_paged(g.inputs[l], g.outputs[l], T, *expert_cache_, expert_cache_map_[physical], p.service,
+                              MoeExpertKernel::kGemv, nullptr, &ready);
           if (ready.projections) { ++p.projection_waves; p.projection_pending += split.down_pending_at_gate; }
           // Submit dirty bindings behind the expert kernels. The release must
           // become visible after both the bindings and the expert outputs.
@@ -3673,9 +3736,12 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
   const bool tail_ready = paged_graph && capture_tail;
   if (tail_ready && mtp_) draft_row_ = 0;
   if (!paged_graph && prefetching(run.decode)) prefetch_attention_side(0, T);
-  for (int layer = 0; !paged_graph && layer < last_layer; ++layer) {
+  const int visits = last_layer + (last_layer > 35 ? cfg_.loop_visits() : 0);
+  for (int step = 0; !paged_graph && step < visits; ++step) {
+    if (debug_teacher_ && step > 0) teach(step - 1);
+    begin_visit(step, walk_rows);
+    const int layer = visit_.layer;
     const Dsv41LayerResident& r = loader_.load_layer(layer);
-    if (debug_teacher_ && layer > 0) teach(layer - 1);
     if (bounded && layer == dec0) {
       flush_overlap();  // the prologue reads every row's streams
       // The decoder's global KV: this layer's attention-site input over the
@@ -3821,7 +3887,7 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
     rows.trace = nullptr;
     rows.moe_table_slot = run.capture ? layer : -1;
     if (collect_routes) {
-      const size_t slot = static_cast<size_t>(layer) * static_cast<size_t>(max_tokens_) * K;
+      const size_t slot = static_cast<size_t>(step) * static_cast<size_t>(max_tokens_) * K;
       trace.ids = h_route_ids_ + slot;
       trace.weights = h_route_weights_ + slot;
       trace.biased = nullptr;
@@ -3891,8 +3957,7 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
     // The head: the weighted collapse with the last site's pre, the final
     // norm, the lm head on every walked row (bounded: the segment's rows,
     // at the chunk's last rows; the rows before them read as NaN).
-    if (debug_teacher_ && debug_teacher_->size() >= static_cast<size_t>(cfg_.num_hidden_layers))
-      teach(cfg_.num_hidden_layers - 1);
+    if (debug_teacher_ && debug_teacher_->size() >= static_cast<size_t>(visits)) teach(visits - 1);
     if (row_off > 0 && run.all_rows) {
       DGPP_CUDA_OK(cudaMemsetAsync(logits_, 0xFF, static_cast<size_t>(row_off) * lm_vocab_count_ * sizeof(float), stream_));
       DGPP_CUDA_OK(cudaMemsetAsync(h_, 0xFF, static_cast<size_t>(row_off) * H * 2, stream_));
@@ -4005,7 +4070,7 @@ Dsv41Model::Outputs Dsv41Model::forward(const std::vector<int64_t>& token_ids, b
   const int T = static_cast<int>(token_ids.size());
   if (T <= 0) throw std::invalid_argument("forward: empty token batch");
   if (teacher && !capture_layers) throw std::invalid_argument("forward: a teacher-forced walk captures its layers");
-  if (teacher && teacher->size() + 1 < static_cast<size_t>(cfg_.num_hidden_layers))
+  if (teacher && teacher->size() + 1 < static_cast<size_t>(cfg_.num_hidden_layers + cfg_.loop_visits()))
     throw std::invalid_argument("forward: the teacher covers fewer layers than the model");
   if (teacher_pre && (!teacher || teacher_pre->size() < teacher->size()))
     throw std::invalid_argument("forward: the teacher's pre coefficients must match its streams");

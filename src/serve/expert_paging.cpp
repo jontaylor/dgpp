@@ -50,7 +50,11 @@ expert::PagingOptions parse_expert_paging(const minijson::Value& v, const std::s
       policy = true;
     } else if (key == "budget_bytes") { p.budget_bytes = integer(x, what, key, 1); budget = true; }
     else if (key == "image_directory") { result.image_directory = string(x, what, key); directory = true; }
-    else if (key == "mapped_native_decode") {
+    else if (key == "source_sha256") {
+      result.source_sha256 = string(x, what, key);
+      if (result.source_sha256.size() != 64 || result.source_sha256.find_first_not_of("0123456789abcdef") != std::string::npos)
+        bad(what, key, "expected 64 lowercase SHA-256 hex digits");
+    } else if (key == "mapped_native_decode") {
       if (!x.is_bool()) bad(what, key, "expected true or false");
       result.cache.mapped_native_decode = x.as_bool();
     }
@@ -125,6 +129,7 @@ std::string expert_paging_json(const expert::PagingOptions& o) {
       << ",\"layer_local_history\":" << (p.layer_local_history ? "true" : "false")
       << ",\"learn_load_cost\":" << (p.learn_load_cost ? "true" : "false")
       << ",\"cooldown_routes\":" << p.cooldown_routes;
+  if (!o.source_sha256.empty()) out << ",\"source_sha256\":" << json_string(o.source_sha256);
   if (o.cache.mapped_native_decode) out << ",\"mapped_native_decode\":true";
   if (o.native_mx_image) out << ",\"native_mx_image\":true";
   if (p.initial_fraction) out << ",\"initial_fraction\":" << *p.initial_fraction;

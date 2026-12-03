@@ -212,8 +212,14 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           if (value != 0 && (value & (value - 1)) != 0)
             fail(what, "'" + ek + "' must be 0 (the checkpoint's) or a power of two <= 2048");
           (p.key == "index_topk" ? e.index_topk : e.candidate_topk_blocks) = value;
-        }
-        else if (p.key == "candidate_block_size") e.candidate_block_size = static_cast<int>(integer(x, ek, what, 0, 1024));
+        } else if (p.key == "recurrent_adapter")
+          e.recurrent_adapter = text(x, ek, what);
+        else if (p.key == "recurrent_contrast") {
+          const auto omega = number(x, ek, what);
+          if (omega < 0 || omega > 1) fail(what, "engine.recurrent_contrast must lie in [0,1]");
+          e.recurrent_contrast = static_cast<float>(omega);
+        } else if (p.key == "candidate_block_size")
+          e.candidate_block_size = static_cast<int>(integer(x, ek, what, 0, 1024));
         else if (p.key == "attention_weights") {
           e.attention_weights = text(x, ek, what);
           if (e.attention_weights != "checkpoint" && e.attention_weights != "int4")
@@ -616,6 +622,10 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
        !c.engine.expert_tile_list || c.engine.expert_gemm_pair ||
        c.engine.collective_transport != "write"))
     fail(what, "engine.runtime_adapters requires the default expert/prefill/transport recipe");
+  if (c.engine.recurrent_contrast && c.engine.recurrent_adapter.empty())
+    fail(what, "engine.recurrent_contrast requires engine.recurrent_adapter");
+  if (!c.engine.recurrent_adapter.empty() && !c.nvme_cache.reuse_binding.empty())
+    fail(what, "a recurrent adapter requires a content-bound prefix cache");
   if (c.engine.expert_streaming &&
       (c.engine.decode_graph || c.engine.prefill_fold_overlap ||
        c.engine.runtime_adapters || !c.engine.dflash_model.empty()))

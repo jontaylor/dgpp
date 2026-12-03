@@ -75,8 +75,10 @@ struct Fixture {
     }
   }
   ~Fixture() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
-  std::shared_ptr<ExpertStore> prepare(bool draft = true, int rank = 1, std::string_view config = "fixture config bytes v1") {
-    return dsv41_prepare_expert_image(path, cfg, config, tensors, rank, 2, 32, draft, IoMode::kBuffered);
+  std::shared_ptr<ExpertStore> prepare(bool draft = true, int rank = 1, std::string_view config = "fixture config bytes v1",
+                                       std::string_view pin = {}) {
+    return dsv41_prepare_expert_image(path, cfg, config, tensors, rank, 2, 32, draft, IoMode::kBuffered,
+                                      false, false, false, pin);
   }
 };
 }
@@ -159,6 +161,16 @@ DGPP_TEST(dsv41_expert_image_reuses_mapped_sources_without_reading_payload_and_i
     try {
       auto again = f.prepare(false);
       require(again->identity() == store->identity(), "cached source digest reused");
+      std::ifstream stamp(f.path + ".source-stamp");
+      std::string pin;
+      for (int line = 0; line < 4; ++line) std::getline(stamp, pin);
+      require(pin.size() == 64, "verified source digest recorded");
+      std::filesystem::remove(f.path + ".source-stamp");
+      require(f.prepare(false, 1, "fixture config bytes v1", pin)->identity() == store->identity(),
+              "a transferred image opens without touching protected source pages");
+      refuses([&] { (void)f.prepare(false, 1, "fixture config bytes v1", std::string(64, '0')); });
+      refuses([&] { (void)f.prepare(false, 0, "fixture config bytes v1", pin); });
+      require(!std::filesystem::exists(f.path + ".source-stamp"), "the pin does not certify source mappings");
     } catch (...) {
       ::mprotect(mapping, shard->map_size(), PROT_READ);
       throw;
@@ -177,6 +189,21 @@ DGPP_TEST(dsv41_expert_image_reuses_mapped_sources_without_reading_payload_and_i
     refuses([&] { (void)f.prepare(false); });
     refuses([&] { (void)f.prepare(false, 1, "changed config"); });
   }
+}
+DGPP_TEST(dsv41_expert_image_checks_pin_before_building_missing_rank) {
+  Fixture f;
+  refuses([&] { (void)f.prepare(false, 0, "fixture config bytes v1", std::string(64, '0')); });
+  require(!std::filesystem::exists(f.path), "a different checkpoint cannot publish an image under the pin");
+  const auto first = f.prepare(false, 0);
+  std::string pin;
+  for (auto b : first->identity().checkpoint_sha256) {
+    pin += "0123456789abcdef"[b >> 4];
+    pin += "0123456789abcdef"[b & 15];
+  }
+  f.path = (f.dir / "rank1.experts").string();
+  const auto second = f.prepare(false, 1, "fixture config bytes v1", pin);
+  require(first->identity().checkpoint_sha256 == second->identity().checkpoint_sha256,
+          "both rank images bind the same verified digest");
 }
 DGPP_TEST(dsv41_expert_image_validates_full_source_before_publication) {
   Fixture f;

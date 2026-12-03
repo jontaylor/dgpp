@@ -28,6 +28,36 @@ image keeps a weight-identity note beside it and an image whose note
 disagrees with the checkpoint is discarded and rebuilt; the old V4.1-Flash
 images on this cluster were deleted when the checkpoint was replaced.
 
+## Two-pass recurrent inference
+
+The MXFP4 target can use the released R5-A loop adapter. Set
+`engine.recurrent_adapter` to the directory containing `loop.json`,
+`entry.safetensors`, `core/adapter.safetensors` and `coda/adapter.safetensors`.
+The cluster launcher accepts a path relative to the deployment file or an
+absolute path. It stages the four files before boot. Each rank checks the
+weight hashes when it loads them. The model holds its rank's factors on
+the GPU for prefill and decode. [Published adapter](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
+
+Layers 0–35 run once with the base weights. At the end of layer 35 the
+learned entry combines the four residual streams with the saved output of
+layer 23 and restores its mixing coefficients. Layers 24–35 then run a
+second time with fresh routing and attention selections. That pass and
+layers 36–39 apply low-rank updates to the query, window KV, attention
+output and shared-expert projections. `engine.recurrent_contrast` optionally
+extrapolates from the first core output to the second and restores the
+second output's RMS. The published native MXFP4 recipe uses zero contrast.
+
+An exported one-pass control (`control: true` in `loop.json`) applies the
+trained projections on its sole visit to layers 24–39. It uses the stock
+sliding-window rings and requires zero contrast.
+
+The target shares the encoder's compressed KV and candidate pool across
+visits. Each repeated layer has its own additional per-request sliding-window
+ring, including the speculative rollback margin. DGPP includes those rings
+in snapshots and binds persistent prefixes to the adapter and contrast
+setting. The bounded prefill executes the recurrent core over the rows the
+decoder retains. Exact prefill executes it over every prompt row.
+
 ## The indexer budget
 
 Every compressing layer attends only the compressed-KV entries the indexer

@@ -1265,9 +1265,9 @@ void GlmMoeLayer::enqueue_f32(const uint16_t* hidden, float* out, int tokens,
   enqueue_host(hidden, nullptr, out, tokens, stream, kernel);
 }
 
-void GlmMoeLayer::enqueue_paged(const uint16_t* hidden, uint16_t* out, int tokens,
-    expert::ExpertCache& cache, std::span<const size_t> cache_experts,
-    cudaStream_t stream, MoeExpertKernel kernel, MoeTraceStaging* trace, const ReadyRoutes* ready) {
+void GlmMoeLayer::enqueue_paged(const uint16_t* hidden, uint16_t* out, int tokens, expert::ExpertCache& cache,
+                                std::span<const size_t> cache_experts, cudaStream_t stream, MoeExpertKernel kernel,
+                                MoeTraceStaging* trace, const ReadyRoutes* ready, MoeSharedOutput shared_output) {
   cudaStreamCaptureStatus capture;
   DGPP_CUDA_OK(cudaStreamIsCapturing(stream, &capture));
   if (capture != cudaStreamCaptureStatusNone)
@@ -1289,14 +1289,14 @@ void GlmMoeLayer::enqueue_paged(const uint16_t* hidden, uint16_t* out, int token
     if (key.expert != e || key.layer != first.layer || key.draft != first.draft)
       throw std::invalid_argument("GlmMoeLayer: cache mapping mixes layers or expert IDs");
   }
-  enqueue_host(hidden, out, nullptr, tokens, stream, kernel, &cache, cache_experts, ready);
+  enqueue_host(hidden, out, nullptr, tokens, stream, kernel, &cache, cache_experts, ready, shared_output);
   copy_route_trace(trace, tokens, stream);
 }
 
-void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
-                               float* out_f32, int tokens, cudaStream_t stream,
-                               MoeExpertKernel kernel, expert::ExpertCache* cache,
-                               std::span<const size_t> cache_experts, const ReadyRoutes* ready) {
+void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16, float* out_f32, int tokens,
+                               cudaStream_t stream, MoeExpertKernel kernel, expert::ExpertCache* cache,
+                               std::span<const size_t> cache_experts, const ReadyRoutes* ready,
+                               MoeSharedOutput shared_output) {
   step_timing::Scope tick(step_timing::kMoe);
   native_hidden_ready_ = false;
   if (tokens <= 0) return;
@@ -1305,7 +1305,7 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
   if (!hidden || (!out_bf16 && !out_f32))
     throw std::invalid_argument("GlmMoeLayer: null pointer");
   const int E = cfg_.n_experts, K = cfg_.top_k;
-  const bool shared = has_shared();
+  const bool shared = has_shared() && !shared_output;
   if (!cache) check_expert_geometry();
 
   // The shared expert needs only the FFN input, not the router's result.
@@ -1400,7 +1400,16 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
     }
   }
 
-  const int shared_row0 = shared ? static_cast<int>(tk) : -1;
+  const int shared_row0 = shared || shared_output ? static_cast<int>(tk) : -1;
+  const auto accumulate = [&] {
+    if (shared_output) {
+      if (down_bf16_) throw std::logic_error("adapted shared output requires FP32 routed slots");
+      DGPP_CUDA_OK(cudaStreamWaitEvent(stream, shared_output.ready));
+      DGPP_CUDA_OK(cudaMemcpyAsync(d_down_ + tk * cfg_.hidden, shared_output.rows,
+                                   size_t(tokens) * cfg_.hidden * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    }
+    accumulate_grouped(out_bf16, out_f32, shared_row0, tokens, stream);
+  };
   const size_t rows_total = tk + (shared ? static_cast<size_t>(tokens) : 0);
   int n_segs = 0, max_rows = 1;
   std::vector<int> active_experts;
@@ -1474,7 +1483,7 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
     if (cache->packed_fp4() && sm12x_moe_ && tokens <= Sm12xMoe::kCapacity &&
         (tokens <= decode_slots_ || !down_bf16_) && out_bf16) {
       enqueue_paged_sm12x(hidden, out_bf16, tokens, stream, *cache, cache_experts, active_experts, ready,
-                        kernel == MoeExpertKernel::kMma);
+                          kernel == MoeExpertKernel::kMma, shared_output);
       return;
     }
     // Metadata-only tables are rebound to a live reconstruction before a
@@ -1535,7 +1544,9 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
       w_.experts_fp4 = views.data();
       if (changed) {
         check_expert_geometry();
-        upload_expert_views(d_views_prefill_, shared, stream);
+        // Both core visits reuse this table. The stock visit can need the
+        // shared entries even when the adapted visit populated it first.
+        upload_expert_views(d_views_prefill_, has_shared(), stream);
         binding.valid = true;
       }
       if (kernel == MoeExpertKernel::kGemv && tokens <= decode_slots_ &&
@@ -1625,7 +1636,7 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
       grouped_expert_chain(kernel, hidden, d_segs_, E, max_rows,
           shared ? d_segs_ + E : nullptr, tokens, rows_total,
           stream, tile_cap ? d_tiles_ : nullptr, d_tile_count_, tile_cap);
-      accumulate_grouped(out_bf16, out_f32, shared_row0, tokens, stream);
+      accumulate();
       cache->release_native_leases(leases);
       return;
     }
@@ -1639,9 +1650,9 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
       DGPP_CUDA_OK(cudaMemsetAsync(d_gate_, 0, rows_total * i_max * sizeof(uint16_t), stream));
       DGPP_CUDA_OK(cudaMemsetAsync(d_up_, 0, rows_total * i_max * sizeof(uint16_t), stream));
     }
-    const bool grouped_decode = fp4_grouped_decode_enabled() && kernel == MoeExpertKernel::kGemv &&
-        out_bf16 && tokens > 1 && tokens <= 16 && tokens <= decode_slots_ &&
-        shared_lane_takes(true, tokens) && !shared_aside_takes(true, tokens);
+    const bool grouped_decode = !shared_output && fp4_grouped_decode_enabled() && kernel == MoeExpertKernel::kGemv &&
+                                out_bf16 && tokens > 1 && tokens <= 16 && tokens <= decode_slots_ &&
+                                shared_lane_takes(true, tokens) && !shared_aside_takes(true, tokens);
     if (grouped_decode) {
       // Keep the same arithmetic on a miss as on a native hit. The shared
       // lane writes after all routed rows; each miss wave uses W4A16 too.
@@ -2018,7 +2029,7 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
       leases.clear();
     }
     if (grouped_decode || early_shared) DGPP_CUDA_OK(cudaStreamWaitEvent(stream, sh_lane_join_));
-    accumulate_grouped(out_bf16, out_f32, shared_row0, tokens, stream);
+    accumulate();
     return;
   }
   if (w_.exl3_stage_offsets)
@@ -2039,16 +2050,17 @@ void GlmMoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
   //    id, then the shared row (weight 1), the fmaf chain from zero, one
   //    rounding onto the wire buffer — or the chain unrounded, for a
   //    caller that continues it.
-  accumulate_grouped(out_bf16, out_f32, shared_row0, tokens, stream);
+  accumulate();
 }
 
 bool GlmMoeLayer::packet_decode(int rows) const {
   return cfg_.packet_direct != expert::PacketDirect::kOff && cfg_.swiglu_limit == 10.f &&
       sm12x_moe_ && sm12x_moe_->supports_packet(rows);
 }
-bool GlmMoeLayer::enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens,
-    const uint64_t* table, ExpertDemand* demand, cudaStream_t stream,
-    cudaEvent_t before_demand, cudaEvent_t after_routed, bool resident_wave, bool* captured_flat_prebound) {
+bool GlmMoeLayer::enqueue_paged_device(const uint16_t* hidden, uint16_t* out, int tokens, const uint64_t* table,
+                                       ExpertDemand* demand, cudaStream_t stream, cudaEvent_t before_demand,
+                                       cudaEvent_t after_routed, bool resident_wave, bool* captured_flat_prebound,
+                                       MoeSharedOutput shared_output) {
   if (!sm12x_moe_ || tokens > decode_slots_ || !shared_lane_takes(true, tokens) ||
       shared_aside_takes(true, tokens) || !has_shared() || w_.shared_nvfp4())
     throw std::logic_error("GPU paging requires prepared b12x and the FP8 shared lane");
@@ -2078,12 +2090,19 @@ bool GlmMoeLayer::enqueue_paged_device(const uint16_t* hidden, uint16_t* out, in
   DGPP_CUDA_OK(cudaEventRecord(sh_lane_fork_, stream));
   DGPP_CUDA_OK(cudaStreamWaitEvent(sh_lane_, sh_lane_fork_));
   auto* act = d_slot_act_ + K*I;
-  launch_moe_shared_run_gate_up_swiglu(hidden, H, g.payload, g.scales, u.payload, u.scales,
-      act, static_cast<size_t>(K+1)*I, tokens, static_cast<int>(g.rows), H, cfg_.swiglu_limit,
-      run, blocks, sh_lane_, shift(g.scale_block_rows), shift(g.scale_block_cols));
-  launch_moe_shared_run_down(act, static_cast<size_t>(K+1)*I, d.payload, d.scales,
-      d_slot_down_ + K*H, static_cast<size_t>(K+1)*H, tokens, H, static_cast<int>(g.rows),
-      run, blocks, sh_lane_, shift(d.scale_block_rows), shift(d.scale_block_cols));
+  if (shared_output) {
+    DGPP_CUDA_OK(cudaStreamWaitEvent(sh_lane_, shared_output.ready));
+    DGPP_CUDA_OK(cudaMemcpy2DAsync(d_slot_down_ + K * H, size_t(K + 1) * H * sizeof(float), shared_output.rows,
+                                   H * sizeof(float), H * sizeof(float), tokens, cudaMemcpyDeviceToDevice, sh_lane_));
+  } else {
+    launch_moe_shared_run_gate_up_swiglu(hidden, H, g.payload, g.scales, u.payload, u.scales, act,
+                                         static_cast<size_t>(K + 1) * I, tokens, static_cast<int>(g.rows), H,
+                                         cfg_.swiglu_limit, run, blocks, sh_lane_, shift(g.scale_block_rows),
+                                         shift(g.scale_block_cols));
+    launch_moe_shared_run_down(act, static_cast<size_t>(K + 1) * I, d.payload, d.scales, d_slot_down_ + K * H,
+                               static_cast<size_t>(K + 1) * H, tokens, H, static_cast<int>(g.rows), run, blocks,
+                               sh_lane_, shift(d.scale_block_rows), shift(d.scale_block_cols));
+  }
   DGPP_CUDA_OK(cudaEventRecord(sh_lane_join_, sh_lane_));
   // The shared slots are disjoint from routed slots on both execution paths.
   if (!route_first) route(hidden, tokens, stream, d_router_counters_);
@@ -2103,9 +2122,10 @@ bool GlmMoeLayer::enqueue_paged_device(const uint16_t* hidden, uint16_t* out, in
   return encoded;
 }
 
-void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int tokens,
-    cudaStream_t stream, expert::ExpertCache& cache, std::span<const size_t> cache_experts,
-    std::span<const int> active_experts, const ReadyRoutes* ready, bool prefill) {
+void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int tokens, cudaStream_t stream,
+                                      expert::ExpertCache& cache, std::span<const size_t> cache_experts,
+                                      std::span<const int> active_experts, const ReadyRoutes* ready, bool prefill,
+                                      MoeSharedOutput shared_output) {
   const bool graph_finishes = ready != nullptr;
   auto* projections = ready ? ready->projections : nullptr;
   if (!sm12x_moe_ || !stream || stream == cudaStreamLegacy || !shared_lane_takes(true, tokens) ||
@@ -2139,8 +2159,10 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
   };
   std::vector<const uint8_t*> addresses(static_cast<size_t>(E), nullptr);
   auto shared = [&] {
-    if (graph_finishes) return;
-    const auto& g = w_.shared[0]; const auto& u = w_.shared[1]; const auto& d = w_.shared[2];
+    if (graph_finishes || shared_output) return;
+    const auto& g = w_.shared[0];
+    const auto& u = w_.shared[1];
+    const auto& d = w_.shared[2];
     const auto shift = [](int block) { int n = 0; while ((1 << n) < block) ++n; return n; };
     const int run = paged_shared_rows(tokens, H, static_cast<int>(g.rows));
     DGPP_CUDA_OK(cudaEventRecord(sh_lane_fork_, stream));
@@ -2156,7 +2178,13 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
   };
   auto finish = [&] {
     if (graph_finishes) return;
-    DGPP_CUDA_OK(cudaStreamWaitEvent(stream, sh_lane_join_));
+    if (shared_output) {
+      DGPP_CUDA_OK(cudaStreamWaitEvent(stream, shared_output.ready));
+      DGPP_CUDA_OK(cudaMemcpy2DAsync(slots + K * H, size_t(K + 1) * H * sizeof(float), shared_output.rows,
+                                     H * sizeof(float), H * sizeof(float), tokens, cudaMemcpyDeviceToDevice, stream));
+    } else {
+      DGPP_CUDA_OK(cudaStreamWaitEvent(stream, sh_lane_join_));
+    }
     launch_moe_slot_accum(out, slots, d_weights_, tokens, H, K, stream);
   };
   using Group = expert::EagerPacketGroup;
@@ -2175,6 +2203,13 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
   // prepare() uploads the current route and bindings before every launch. The
   // graph captures their stable device address, the chosen reader and the fold.
   auto launch_eager_graph = [&](bool encoded) {
+    if (shared_output) {
+      shared();
+      const bool bound = run_wave(expert::ExpertProjection::kAll, encoded);
+      finish();
+      if (encoded) account_encoded(routed.size(), h_ids_.size(), bound, Group::kResident);
+      return;
+    }
     auto& binding = paged_bindings_[cache_experts.front()];
     if (binding.cache_identity != cache.binding_identity()) {
       for (auto& [rows, graph] : binding.decode_graphs) DGPP_CUDA_OK(cudaGraphExecDestroy(graph.exec));
@@ -2186,13 +2221,16 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
       const auto& q = w_.shared[m];
       signature[m*6] = reinterpret_cast<uintptr_t>(q.payload);
       signature[m*6+1] = reinterpret_cast<uintptr_t>(q.scales);
-      signature[m*6+2] = q.rows; signature[m*6+3] = q.cols;
-      signature[m*6+4] = q.scale_block_rows; signature[m*6+5] = q.scale_block_cols;
+      signature[m*6+2] = q.rows;
+      signature[m * 6 + 3] = q.cols;
+      signature[m*6+4] = q.scale_block_rows;
+      signature[m * 6 + 5] = q.scale_block_cols;
     }
     auto& graph = binding.decode_graphs[tokens];
     if (graph.exec && (graph.hidden != hidden || graph.out != out ||
                        graph.shared_signature != signature || graph.encoded != encoded)) {
-      DGPP_CUDA_OK(cudaGraphExecDestroy(graph.exec)); graph.exec = nullptr;
+      DGPP_CUDA_OK(cudaGraphExecDestroy(graph.exec));
+      graph.exec = nullptr;
     }
     const bool captured = !graph.exec;
     if (captured) {
@@ -2209,8 +2247,12 @@ void GlmMoeLayer::enqueue_paged_sm12x(const uint16_t* hidden, uint16_t* out, int
       }
       DGPP_CUDA_OK(cudaStreamEndCapture(stream, &captured_graph));
       const auto status = cudaGraphInstantiate(&graph.exec, captured_graph, nullptr, nullptr, 0);
-      DGPP_CUDA_OK(cudaGraphDestroy(captured_graph)); DGPP_CUDA_OK(status);
-      graph.hidden = hidden; graph.out = out; graph.shared_signature = signature; graph.encoded = encoded;
+      DGPP_CUDA_OK(cudaGraphDestroy(captured_graph));
+      DGPP_CUDA_OK(status);
+      graph.hidden = hidden;
+      graph.out = out;
+      graph.shared_signature = signature;
+      graph.encoded = encoded;
     }
     DGPP_CUDA_OK(cudaGraphLaunch(graph.exec, stream));
     if (encoded)

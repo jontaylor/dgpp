@@ -469,6 +469,10 @@ checkpoint overlay may reuse the NVFP4 checkpoint's packed Engram shards and
 explicitly declare their four `engram_embed_*` metadata fields; see the
 [comparison preparation](../docs/expert-streaming-review-response.md#preparing-a-matched-mxfp4-deployment).
 Serving reads should use local SSD files for both the expert image and Engram.
+For restored MXFP4 or NVFP4 images, `engine.expert_streaming.source_sha256`
+can pin the verified expert-source digest for the deployed checkpoint on all
+ranks. The default is unset. The [configuration reference](../docs/configuration.md#expert-weight-streaming)
+describes how to obtain the value.
 Draft experts are resident and charged to the expert budget in both formats.
 Both formats support the prepared b12x W4A16 backend, GPU paging with graph
 replay, prepared resident prefill and chunk-direct miss execution. MXFP4 retains
@@ -477,3 +481,13 @@ into NVFP4 scales. Build both AOT specializations as described in the
 [backend build instructions](../docs/adaptive-expert-residency.md). Native
 weight values, scale arithmetic, routing and speculative acceptance can still
 differ between checkpoints; matched settings do not imply matching outputs.
+
+
+### Two-pass DeepSeek-V4.1 MXFP4
+
+The DeepSeek-V4.1 MXFP4 templates accept `engine.recurrent_adapter` (unset
+by default) and `engine.recurrent_contrast` (default 0). Set the adapter
+directory on the launch host. The launcher stages the same bundle on both
+ranks and DGPP verifies it before serving. Use a separate persistent cache
+directory for a recurrent deployment and omit `nvme_cache.reuse_binding`.
+[Model behaviour and adapter format](../docs/model_cards/DeepSeek-V4.1-Flash-1017.md#two-pass-recurrent-inference)

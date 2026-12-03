@@ -616,6 +616,7 @@ void test_journal_codec() {
     // exactly; a record with an impossible world is refused.
     dgpp::serve::WorldSettings ws;
     ws.version = "0.1.0+gabc";
+    ws.recurrent_id = std::string(64, 'a');
     ws.model = "org/model";
     ws.checkpoint = "/ckpt/dir";
     ws.world = 4;
@@ -2682,7 +2683,8 @@ DGPP_TEST(fabric_expert_streaming_settings_roundtrip_and_legacy_default) {
   require(!dgpp::serve::decode_journal_line(off).world_settings.expert_streaming, "legacy record has no expert pager");
   const std::string json = R"({"policy":"adaptive_fractional_cache","budget_bytes":1073741824,
     "image_directory":"/ssd/experts","io_buffers":3,"queue_depth":4,"prefetch_bytes":4096,
-    "minimum_fraction":0.125,"cooldown_routes":23,"adaptation_bytes":65536})";
+    "minimum_fraction":0.125,"cooldown_routes":23,"adaptation_bytes":65536,
+    "source_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"})";
   const auto parsed = dgpp::minijson::parse(json);
   settings.expert_streaming = dgpp::serve::parse_expert_paging(parsed.root, "test");
   const auto encoded = dgpp::serve::encode_journal_settings(settings);
