@@ -207,7 +207,9 @@ def serve(a):
     index=q._SafetensorIndex(a.model)
     cfg=json.loads((a.model/"config.json").read_text());cfg=cfg.get("text_config",cfg)
     identity=binding(index)
-    layers=list(range(a.first,a.last+1))
+    layers=sorted(a.layers if a.layers is not None else range(a.first,a.last+1))
+    if not layers or len(set(layers)) != len(layers) or any(l < 0 or l >= cfg["num_hidden_layers"] for l in layers):
+        raise ValueError("Expert layers must be unique, nonempty and within the model")
     mx.set_cache_limit(1<<30)
     banks={}
     def load():
@@ -276,5 +278,6 @@ if __name__=="__main__":
     for k in ("upstream","model","ready"):p.add_argument(k,type=Path)
     for k in ("first","last","port"):p.add_argument(k,type=int)
     p.add_argument("bind");p.add_argument("peer")
+    p.add_argument("--layers",type=int,nargs="+",help="Explicit owned layers, overriding the first/last range")
     p.add_argument("--original-resident",type=int,nargs="*",default=[24,25,26,27])
     serve(p.parse_args())

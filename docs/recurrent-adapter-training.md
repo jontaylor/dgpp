@@ -45,3 +45,18 @@ Pass the original runner and all its arguments after `--run`, including the runn
 `trace_training.py` wraps a real trainer invocation and records a bounded number of optimizer steps. It timestamps the existing block phases, expert calls, host conversion, sends and receives. Expert-call records include the service's compute and queue counters. After `--steps` updates, the wrappers stop collecting events. The trace does not change admission or operation order.
 
 Correlate these timestamps with GPU counters from both hosts. A gap between kernels in a trainer-only CUDA profile can contain expert-service work. The pipeline's `roundtrip_s` excludes host encoding, executor queueing and consumer-side decoding, so it cannot alone account for the full critical path. GPU activity, SM activity and completed optimizer throughput describe different quantities.
+
+## Expert-service placement
+
+The expert-service trainer routes each layer through the `owners` map in its
+`--expert-peers` file. An expert service accepts `--layers` followed by explicit
+layer numbers; this overrides its positional first/last range. Without this
+option, ownership remains the inclusive contiguous range. Use measured service
+compute and queue times when balancing ownership, while accounting for the
+trainer work on each GPU. Exchanging equal-sized banks preserves weight memory
+usage. The layer's original resident/selected-expert policy remains unchanged.
+
+Change both ownership maps and service layer lists together at a checkpoint
+boundary. Ensure the destination has the full expert tensors, not just a
+dense-only checkpoint shard. Compare complete matched optimizer updates before
+retaining a placement; service compute totals alone do not establish a gain.
