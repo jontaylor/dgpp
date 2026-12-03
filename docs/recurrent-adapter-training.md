@@ -66,3 +66,32 @@ Change both ownership maps and service layer lists together at a checkpoint
 boundary. Ensure the destination has the full expert tensors, not just a
 dense-only checkpoint shard. Compare complete matched optimizer updates before
 retaining a placement; service compute totals alone do not establish a gain.
+
+## Splitting a routed expert layer across both GPUs
+
+`expert_parallel_service.py` serves whole MXFP4 experts from both ranks for the
+same layer. Each rank loads experts assigned by the parity of the expert ID.
+The two ranks gather the per-slot results and restore the stock reduction order
+for forward outputs, input gradients and route-weight gradients.
+
+Launch the service on both ranks in one MLX NCCL world. Pass the same
+`--layers`, `--addresses`, `--port` and `--worker-port` on both, with each
+rank's local verified checkpoint and a local `--ready` path. Rank zero accepts
+trainer requests at `--port`. Rank one accepts the rank-zero connection at
+`--worker-port`. Point `owners` to the rank-zero address for split layers and
+use the optional `ports` map in the expert peers file to override the default
+port for those layers. The trainer uses the same forward and backward protocol
+for split and unsplit services.
+
+When launching each process directly, set `MLX_WORLD_SIZE=2` and assign
+`MLX_RANK=0` or `MLX_RANK=1`. Set `NCCL_HOST_IP` to rank zero's fabric address
+and choose a common `NCCL_PORT` distinct from the two service ports. With a
+containerized RoCE run, expose the RDMA device and verify the selected NCCL
+transport before comparing timings.
+
+`probe_expert_parallel.py` compares a frozen `moe_backward` input capture from
+`probe_layer_backward.py` against the split and stock paths. Launch it on
+both ranks with the same `--layer`, `--capture` and repetition count.
+The probe reports timings per rank, stock repeat variation and output
+comparisons. Include any stock expert-service hop in the comparison by passing
+`--peer` and `--peer-port`.

@@ -40,6 +40,9 @@ def send(sock,meta,tensors):
         name=MX_NAMES[x.dtype]
         host=np.ascontiguousarray(np.asarray(x.view(mx.uint16) if name=="bf16" else x))
         arrays.append((name,host))
+    send_arrays(sock, meta, arrays)
+
+def send_arrays(sock, meta, arrays):
     header=json.dumps([meta,[(k,v.shape) for k,v in arrays]],separators=(",",":")).encode()
     sock.sendall(struct.pack("!I",len(header))+header)
     for _,a in arrays:sock.sendall(memoryview(a).cast("B"))
@@ -110,9 +113,13 @@ class Peer:
 def install(q,options):
     peers={}
     def load(cls,index,layer,count,*,pin_gpu=True,token_chunk=1024):
-        address=options["owners"][str(layer)]
-        if address not in peers:peers[address]=Peer(address,options["port"],binding(index))
-        peer=peers[address]
+        key = str(layer)
+        address = options["owners"][key]
+        port = options.get("ports", {}).get(key, options["port"])
+        endpoint = address, port
+        if endpoint not in peers:
+            peers[endpoint] = Peer(address, port, binding(index))
+        peer = peers[endpoint]
         class Proxy:
             def nbytes(self):return 0
             def forward(self,xs,ids,ws,limit):return peer.call(layer,"forward",xs,ids,ws,limit)
