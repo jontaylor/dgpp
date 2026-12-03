@@ -31,3 +31,17 @@ python tools/recurrent_training/layer_pipeline.py coordinator \
 `--expert-tape-tokens` retains the routed gate and up projection outputs for backward through the specified row length. `--expert-tile-rows` permits multiple token slots for the same expert in one quantized matrix tile. It accepts 1, 2, 4, 8 or 16. The trainer reduces the tile width on sparse routes until at least half the slots contain real work. It restores the original slot order before combining expert outputs. The defaults are zero retained rows and one slot per tile.
 
 Each arm writes upstream-compatible checkpoints under its own output directory. The trainer validates every 32 updates and exports adapters at steps 32, 128, 300 and 617. Sending `SIGUSR1` to the coordinator requests a checkpoint after the current optimizer update. The `pipeline_step` record reports the elapsed optimizer time for the active arms together, the number of unique input tokens and the upper-stage call timings. For aggregate throughput, multiply the unique token count by the number of active arms and divide by the paired optimizer time.
+
+## Diagnosing numerical differences
+
+`tools/recurrent_training/probe_layer_backward.py` wraps a private trainer invocation. It captures one selected layer's backward inputs, preserves BF16 bit patterns, reloads and verifies those tensors for each replay, and compares repeated recomputation with retained FFN, attention and combined intermediates. `--skip` selects a later backward visit to that layer. The probe exits before applying the optimizer update. Its output includes full tensors, primitive inputs and outputs, the invocation, upstream source hashes, MLX package and binary identities, GPU identity and checkpoint metadata hashes. An upstream checkout revision is recorded when available.
+
+Pass the original runner and all its arguments after `--run`, including the runner's own `--` separator. Run against a separate output directory and a completed checkpoint. `--capture <directory> --pack <checkpoint>` replays the saved backward inputs using a local resident expert bank.
+
+`compare_gradient_receipts.py` compares complete per-row gradient receipts and replays the external trainer's pure NumPy clipping and Adam functions. Supply every receipt in optimizer accumulation order. `--verify-updated` checks that the reference replay exactly reproduces the saved post-update parameter file. Report absolute error, reference norm and relative L2 separately for gradients, parameter updates and resulting parameters. A difference beyond reference-repeat variation requires classification before attributing it to incorrect arithmetic.
+
+## Attributing idle intervals
+
+`trace_training.py` wraps a real trainer invocation and records a bounded number of optimizer steps. It timestamps the existing block phases, expert calls, host conversion, sends and receives. Expert-call records include the service's compute and queue counters. After `--steps` updates, the wrappers stop collecting events. The trace does not change admission or operation order.
+
+Correlate these timestamps with GPU counters from both hosts. A gap between kernels in a trainer-only CUDA profile can contain expert-service work. The pipeline's `roundtrip_s` excludes host encoding, executor queueing and consumer-side decoding, so it cannot alone account for the full critical path. GPU activity, SM activity and completed optimizer throughput describe different quantities.
