@@ -55,7 +55,7 @@ def load_bank(qmm, index, layer, expert_count, rank=None):
 
 
 class ExpertParallelBank:
-    def __init__(self, bank, group, *, canonical_gradient=False):
+    def __init__(self, bank, group, *, canonical_gradient=False, ordered_gradient=False):
         if group.size() != 2:
             raise ValueError("Whole-expert execution requires exactly two ranks")
         self.rank = group.rank()
@@ -63,6 +63,7 @@ class ExpertParallelBank:
         self.bank = bank
         self.token_chunk = bank.token_chunk
         self.canonical_gradient = canonical_gradient
+        self.ordered_gradient = ordered_gradient
 
     def nbytes(self):
         return self.bank.nbytes()
@@ -125,11 +126,19 @@ class ExpertParallelBank:
         if self.canonical_gradient:
             mx.eval(full_dw)
         # Reproduce the single input scatter used by the stock gather VJP.
-        if not self.canonical_gradient or self.rank == 0:
+        if self.ordered_gradient:
+            # The packet is in stock expert-sort order. For each token,
+            # add its slots in that order and round each add in the input
+            # dtype, independently of CUDA's atomic scatter schedule.
+            expert_order = mx.sort(plan.inverse_order.reshape(indices.shape), axis=1)
+            dx = full_dx[expert_order[:, 0]]
+            for slot in range(1, indices.shape[1]):
+                dx = dx + full_dx[expert_order[:, slot]]
+        elif not self.canonical_gradient or self.rank == 0:
             _, (dx,) = mx.vjp(lambda z: z[plan.tokens], [x], [full_dx])
         else:
             dx = mx.zeros_like(x)
-        if self.canonical_gradient:
+        if self.canonical_gradient and not self.ordered_gradient:
             # The stock CUDA scatter can vary by instruction interleaving.
             # Use one scatter's result for the replicated residual gradient.
             dx = self.share_gradient(dx)

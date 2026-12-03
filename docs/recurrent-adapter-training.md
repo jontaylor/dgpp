@@ -119,6 +119,15 @@ stock attention backward when it needs a compressed-KV gradient or the
 nondeterministic reduction. Whole shared-expert backward chunks alternate
 between ranks. The trainer retains the existing residual, routing, LoRA and
 Adam representations.
+`DGPP_TP2_REUSE_BACKWARD_ATTENTION=1` enables an experimental low-memory
+backward path that keeps the first recomputed attention output for the
+current layer. Both ranks compare the query and window before reusing that
+output at the second call. A mismatch causes both ranks to recompute it.
+`DGPP_TP2_ORDERED_EXPERT_GRADIENT=1` enables experimental expert input
+gradient accumulation in ascending expert order. Both ranks reconstruct
+the same slot contributions and round each addition in the activation
+dtype. This makes the addition order independent of CUDA's scheduling of
+atomic updates.
 Each rank verifies the replicated adapter state and rejects a divergent update.
 Check that the two saved checkpoints agree before choosing a resume checkpoint.
 The trainer consumes the same frozen prefix entries at the training boundary.

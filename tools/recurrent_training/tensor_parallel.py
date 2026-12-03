@@ -401,6 +401,41 @@ def install_attention(tp, block, prefix_layers, sparse):
     block.core_backward = backward
 
 
+def install_backward_attention_reuse(tp, block):
+    original_backward = block.Layer.backward
+    original_core = block.Layer._attention_core
+
+    def layer_backward(layer, hs, pres, lora, state, store, *args, **kwargs):
+        # Only the low-memory backward reconstructs both sides. Each row
+        # visits the same attention core twice with its taped selection.
+        if "ffn_side" in store or "attn_side" in store:
+            return original_backward(layer, hs, pres, lora, state, store, *args, **kwargs)
+        layer.tp_backward_attention = {}
+        try:
+            return original_backward(layer, hs, pres, lora, state, store, *args, **kwargs)
+        finally:
+            del layer.tp_backward_attention
+
+    def attention_core(layer, q, window, state, row, selected=None):
+        tape = getattr(layer, "tp_backward_attention", None)
+        if tape is None or selected is None:
+            return original_core(layer, q, window, state, row, selected)
+        saved = tape.pop(row, None)
+        if saved is not None:
+            first_q, first_window, result = saved
+            same = mx.array_equal(q, first_q) & mx.array_equal(window, first_window)
+            if int(tp.sum(same.astype(mx.int32))) == tp.group.size():
+                tp.tick("attention_backward_reuse")
+                return result
+            return original_core(layer, q, window, state, row, selected)
+        result = original_core(layer, q, window, state, row, selected)
+        tape[row] = q, window, result
+        return result
+
+    block.Layer.backward = layer_backward
+    block.Layer._attention_core = attention_core
+
+
 def install_head(tp, qmm, loop, suffix):
     def load_head(index):
         raw, dtype = index.read_raw("head.weight")
@@ -448,6 +483,8 @@ def install(qmm, expert_pack):
     banks = {}
     install_linears(tp, qmm, block)
     install_attention(tp, block, prefix_layers, sparse)
+    if os.environ.get("DGPP_TP2_REUSE_BACKWARD_ATTENTION") == "1":
+        install_backward_attention_reuse(tp, block)
     install_head(tp, qmm, loop, suffix)
 
     class RoutedBank(ExpertParallelBank):
@@ -475,7 +512,8 @@ def install(qmm, expert_pack):
             bank = load_bank(qmm, expert_index, layer, count, tp.rank)
             expert_index._dgpp_maps.clear()
             bank.token_chunk = token_chunk
-            banks[key] = RoutedBank(bank, tp.group, canonical_gradient=True)
+            banks[key] = RoutedBank(bank, tp.group, canonical_gradient=True,
+                                    ordered_gradient=os.environ.get("DGPP_TP2_ORDERED_EXPERT_GRADIENT") == "1")
         return banks[key]
 
     qmm._SafetensorIndex.read_raw = mapped_tensor
