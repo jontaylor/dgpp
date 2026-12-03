@@ -87,6 +87,8 @@ def main():
     p.add_argument("upstream",type=Path);p.add_argument("program");p.add_argument("--resident-layers",default="")
     p.add_argument("--stream-rows",type=Path)
     p.add_argument("--expert-peers",type=Path)
+    p.add_argument("--reuse-frozen-validation", action="store_true",
+                   help="Reuse the frozen stem depth-one validation score within this trainer process")
     before,after=sys.argv[1:],[]
     if "--" in before:
         i=before.index("--");before,after=before[:i],before[i+1:]
@@ -100,6 +102,9 @@ def main():
     if a.stream_rows:
         from stream_entries import install as stream_entries
         stream_entries(a.stream_rows, a.stream_rows.parent/"entries",prefetch=bool(a.expert_peers))
+    if a.reuse_frozen_validation:
+        from frozen_validation import install as install_frozen_validation
+        install_frozen_validation()
     program=root/a.program
     print(f"Serving expert banks from local mapped shards. Resident layers {sorted(resident)}",flush=True)
     sys.path.insert(0,str(program.parent))

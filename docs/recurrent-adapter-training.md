@@ -46,6 +46,12 @@ Pass the original runner and all its arguments after `--run`, including the runn
 
 Correlate these timestamps with GPU counters from both hosts. A gap between kernels in a trainer-only CUDA profile can contain expert-service work. The pipeline's `roundtrip_s` excludes host encoding, executor queueing and consumer-side decoding, so it cannot alone account for the full critical path. GPU activity, SM activity and completed optimizer throughput describe different quantities.
 
+## Reusing frozen validation
+
+`spark_trainer.py --reuse-frozen-validation` caches the one-pass frozen stem
+score within the process for identical validation rows, prefix entries and
+batching. The trainer still evaluates all depths that use the current adapter.
+
 ## Expert-service placement
 
 The expert-service trainer routes each layer through the `owners` map in its
