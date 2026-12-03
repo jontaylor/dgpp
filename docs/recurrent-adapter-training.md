@@ -95,3 +95,29 @@ both ranks with the same `--layer`, `--capture` and repetition count.
 The probe reports timings per rank, stock repeat variation and output
 comparisons. Include any stock expert-service hop in the comparison by passing
 `--peer` and `--peer-port`.
+
+## Running the whole training step with TP2
+
+The end-to-end TP2 trainer is experimental. Launch
+`spark_trainer.py --tp2-expert-pack` on both ranks in the same MLX NCCL
+world. Give both ranks the same arm, data, seed, optimizer settings and resume
+checkpoint, and give each rank its own output directory. The expert pack must
+use the same checkpoint index as the trunk. Each rank reads its owned expert
+weights from that pack.
+
+Both ranks run the same optimizer step. They split the dense projections by
+output channels, sparse attention by heads, the routed banks by whole experts,
+and the output head by vocabulary. They exchange results at the boundaries
+and retain the existing residual, routing, LoRA and Adam representations.
+Each rank verifies the replicated adapter state and rejects a divergent update.
+Check that the two saved checkpoints agree before choosing a resume checkpoint.
+The trainer consumes the same frozen prefix entries at the training boundary.
+Matching TP ranks can still differ from stock. Changing the projection GEMM
+shape can affect rounding before FP8 activation quantization and change route
+selection. Compare routes and gradients with the stock path.
+
+Run `probe_tensor_parallel.py --upstream <trainer>` on both ranks to check the
+dense, attention and vocabulary forward and backward primitives. Compare a
+complete optimizer update against the stock trainer before using TP2 to resume
+a campaign. Include both arms in throughput comparisons because TP2 uses both
+GPUs for each arm.

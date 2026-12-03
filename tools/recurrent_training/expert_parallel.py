@@ -55,13 +55,17 @@ def load_bank(qmm, index, layer, expert_count, rank=None):
 
 
 class ExpertParallelBank:
-    def __init__(self, bank, group):
+    def __init__(self, bank, group, *, canonical_gradient=False):
         if group.size() != 2:
             raise ValueError("Whole-expert execution requires exactly two ranks")
         self.rank = group.rank()
         self.group = group
         self.bank = bank
         self.token_chunk = bank.token_chunk
+        self.canonical_gradient = canonical_gradient
+
+    def nbytes(self):
+        return self.bank.nbytes()
 
     def _project(self, x, w, experts, limit):
         def matmul(activations, projection):
@@ -84,8 +88,14 @@ class ExpertParallelBank:
         missing = plan.packet_rows - local.shape[0]
         if missing:
             local = mx.concatenate([local, mx.zeros((missing, *local.shape[1:]), dtype=local.dtype)])
-        packets = mx.distributed.all_gather(local, group=self.group)
+        packets = self.gather_slots(local)
         return packets[plan.restore]
+
+    def gather_slots(self, packet):
+        return mx.distributed.all_gather(packet, group=self.group)
+
+    def share_gradient(self, dx):
+        return mx.distributed.all_sum(dx, group=self.group)
 
     def _chunk(self, x, indices, w, limit, cot=None):
         plan = slot_plan(self.bank, indices, self.rank)
@@ -112,8 +122,17 @@ class ExpertParallelBank:
         # Submit collectives in the same order even if one rank has no local slots.
         mx.eval(full_dx)
         full_dw = self._exchange(dw_slots, plan)
+        if self.canonical_gradient:
+            mx.eval(full_dw)
         # Reproduce the single input scatter used by the stock gather VJP.
-        _, (dx,) = mx.vjp(lambda z: z[plan.tokens], [x], [full_dx])
+        if not self.canonical_gradient or self.rank == 0:
+            _, (dx,) = mx.vjp(lambda z: z[plan.tokens], [x], [full_dx])
+        else:
+            dx = mx.zeros_like(x)
+        if self.canonical_gradient:
+            # The stock CUDA scatter can vary by instruction interleaving.
+            # Use one scatter's result for the replicated residual gradient.
+            dx = self.share_gradient(dx)
         dw = mx.where(plan.valid, full_dw[plan.inverse_order].reshape(w.shape), 0.0)
         dx, dw = dx.astype(mx.float32), dw.astype(mx.float32)
         mx.eval(dx, dw)

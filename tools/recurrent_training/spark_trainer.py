@@ -86,7 +86,10 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("upstream",type=Path);p.add_argument("program");p.add_argument("--resident-layers",default="")
     p.add_argument("--stream-rows",type=Path)
-    p.add_argument("--expert-peers",type=Path)
+    parallel = p.add_mutually_exclusive_group()
+    parallel.add_argument("--expert-peers",type=Path)
+    parallel.add_argument("--tp2-expert-pack", type=Path,
+                          help="Run the entire MXFP4 training step in a two-rank NCCL world")
     p.add_argument("--reuse-frozen-validation", action="store_true",
                    help="Reuse the frozen stem depth-one validation score within this trainer process")
     before,after=sys.argv[1:],[]
@@ -99,6 +102,9 @@ def main():
     if a.expert_peers:
         from expert_peer import install as install_peers
         install_peers(q,json.loads(a.expert_peers.read_text()))
+    if a.tp2_expert_pack:
+        from tensor_parallel import install as install_tp2
+        install_tp2(q, a.tp2_expert_pack)
     if a.stream_rows:
         from stream_entries import install as stream_entries
         stream_entries(a.stream_rows, a.stream_rows.parent/"entries",prefetch=bool(a.expert_peers))
@@ -106,7 +112,10 @@ def main():
         from frozen_validation import install as install_frozen_validation
         install_frozen_validation()
     program=root/a.program
-    print(f"Serving expert banks from local mapped shards. Resident layers {sorted(resident)}",flush=True)
+    if a.tp2_expert_pack:
+        print("Running lockstep TP2 training with NCCL", flush=True)
+    else:
+        print(f"Serving expert banks from local mapped shards. Resident layers {sorted(resident)}",flush=True)
     sys.path.insert(0,str(program.parent))
     sys.argv=[str(program),*after]
     runpy.run_path(str(program),run_name="__main__")
