@@ -105,10 +105,20 @@ checkpoint, and give each rank its own output directory. The expert pack must
 use the same checkpoint index as the trunk. Each rank reads its owned expert
 weights from that pack.
 
-Both ranks run the same optimizer step. They split the dense projections by
-output channels, sparse attention by heads, the routed banks by whole experts,
-and the output head by vocabulary. They exchange results at the boundaries
-and retain the existing residual, routing, LoRA and Adam representations.
+Both ranks run the same optimizer step. They split sparse attention by heads,
+the first output projection by whole attention groups, and the routed banks by
+whole experts. The two ranks compute the shared expert's gate and up
+projections in parallel using whole matrices. The vocabulary head is split by
+vocabulary in forward. Its backward assigns whole token chunks alternately
+to the two ranks to preserve the stock BF16 transpose GEMM. The query latent
+and shared KV projections keep the stock matrix shapes on both ranks. The
+final attention output and shared-expert down projections retain their stock
+shapes. Attention backward assigns whole query tiles to alternating ranks and
+combines their window gradients in the stock overlap-add order. Rank 0 runs the
+stock attention backward when it needs a compressed-KV gradient or the
+nondeterministic reduction. Whole shared-expert backward chunks alternate
+between ranks. The trainer retains the existing residual, routing, LoRA and
+Adam representations.
 Each rank verifies the replicated adapter state and rejects a divergent update.
 Check that the two saved checkpoints agree before choosing a resume checkpoint.
 The trainer consumes the same frozen prefix entries at the training boundary.

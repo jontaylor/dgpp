@@ -1,15 +1,17 @@
 """Lockstep TP2 for the pinned MLX DeepSeek-V4.1 MXFP4 adapter trainer.
 
-Both ranks run the same trainer, including the manual layer backward and the
-CPU optimizer. Dense projections use output shards, sparse attention uses
-head shards, and routed experts use whole-expert shards. Residual streams and
-small adapter parameters are replicated at the boundaries.
+Both ranks run the same manual layer backward and CPU optimizer. They split
+independent projection outputs, attention work and whole routed experts while
+preserving the stock geometry of dot products that cross those boundaries.
+Residual streams and adapter parameters are replicated.
 """
 
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 import os
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -29,6 +31,7 @@ class TP2:
         self.rank = self.group.rank()
         self.operations = {}
         self.sequence = 0
+        self.stock_backward_chunks = 0
         self.trace = os.environ.get("DGPP_TP2_TRACE") == "1"
 
     def owned(self, size):
@@ -74,7 +77,7 @@ class TP2:
 class ColumnLinear:
     """Frozen output shard with a replicated input and replicated result."""
 
-    def __init__(self, tp, weights, shape, shape_proxy, *, head=False):
+    def __init__(self, tp, weights, shape, shape_proxy, *, head=False, stock_backward=None):
         self.w = weights
         self.m = shape_proxy((shape[1], shape[0]))
         owned = tp.owned(shape[0])
@@ -95,6 +98,15 @@ class ColumnLinear:
 
             @project.vjp
             def backward(x, cotangent, _output):
+                if stock_backward is not None:
+                    # Split work by whole chunks where splitting the dot
+                    # product would change the stock backward rounding.
+                    owner = tp.stock_backward_chunks % 2
+                    tp.stock_backward_chunks += 1
+                    dtype = mx.bfloat16 if head else mx.float32
+                    dx = (cotangent.astype(dtype) @ stock_backward.astype(dtype)
+                          if tp.rank == owner else mx.zeros(x.shape, dtype=dtype))
+                    return tp.sum(dx).astype(x.dtype)
                 # Both ranks receive the same cotangent of the gathered output.
                 # Each rank contributes only its own transpose matmul to dX.
                 local = cotangent[..., owned]
@@ -114,15 +126,55 @@ class ColumnLinear:
         return self.rounded(x)
 
 
+class WholeLinear:
+    """An intact projection matrix, resident on its owner only."""
+
+    def __init__(self, tp, original, owner, qmm):
+        self.m = original.m
+        self.local = None
+        if tp.rank == owner:
+            # Copy the group out of the stacked allocation.
+            raw = np.array(original.w.view(mx.uint16))
+            self.local = qmm.DenseLinear(mx.array(raw).view(mx.bfloat16))
+            mx.eval(self.local.w)
+
+        @mx.custom_function
+        def project(x):
+            part = (self.local.f32(x) if self.local is not None else
+                    mx.zeros((*x.shape[:-1], self.m.shape[1]), dtype=mx.float32))
+            return tp.sum(part)
+
+        @project.vjp
+        def backward(x, cotangent, _output):
+            if self.local is None:
+                part = mx.zeros_like(x)
+            else:
+                _, (part,) = mx.vjp(self.local.f32, [x], [cotangent])
+            return tp.sum(part)
+
+        self.f32 = project
+
+    def __call__(self, x):
+        return self.f32(x).astype(x.dtype)
+
+
 def install_linears(tp, qmm, block):
     original_read = qmm._SafetensorIndex.read_linear
     shape_proxy = qmm._ShapeProxy
 
     def read(index, name, block=(32, 32)):
-        # The upstream constructor first splits its stacked wo_a rows into
-        # output groups. Shard each of those groups below.
-        if name.endswith(".attn.wo_a"):
+        # The query latent and shared KV feed all heads. Keep their stock
+        # GEMM geometry before normalization, RoPE and quantization.
+        # wo_b supplies a stock-geometry control for the output boundary.
+        if name.endswith((".attn.wo_a", ".attn.wq_a", ".attn.wkv", ".attn.wo_b",
+                          ".attn.compressor.wkv", ".attn.indexer.wk",
+                          ".ffn.shared_experts.w1", ".ffn.shared_experts.w3",
+                          ".ffn.shared_experts.w2")):
             return original_read(index, name, block)
+        if name.endswith(".attn.wq_b"):
+            full = original_read(index, name, block).w
+            return ColumnLinear(tp, full[tp.owned(full.shape[0])], full.shape, shape_proxy,
+                                stock_backward=full)
         w_key, s_key = f"{name}.weight", f"{name}.scale"
         raw, dtype = index.read_raw(w_key)
         owned = tp.owned(raw.shape[0])
@@ -143,15 +195,34 @@ def install_linears(tp, qmm, block):
 
     def initialize(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        groups = []
-        for original in self.wo_a:
-            weight = original.w
-            owned = tp.owned(weight.shape[0])
-            # Materialize ownership, rather than holding a view of the full matrix.
-            local = mx.array(np.array(weight.view(mx.uint16)[owned])).view(mx.bfloat16)
-            groups.append(ColumnLinear(tp, local, weight.shape, shape_proxy))
-        self.wo_a = groups
-        mx.eval(*(part.w for part in groups))
+        owned = tp.owned(len(self.wo_a))
+        self.wo_a = [WholeLinear(tp, group, int(i >= len(self.wo_a) // 2), qmm)
+                     for i, group in enumerate(self.wo_a)]
+        local_groups = [group.local for group in self.wo_a[owned]]
+
+        def local_base(o):
+            return mx.stack([group.f32(o[:, i]) for i, group in
+                             zip(range(owned.start, owned.stop), local_groups, strict=True)], axis=1)
+
+        @mx.custom_function
+        def grouped(o):
+            return tp.gather(local_base(o), 1)
+
+        @grouped.vjp
+        def backward(o, cotangent, _output):
+            _, (partial,) = mx.vjp(local_base, [o], [cotangent[:, owned]])
+            return tp.sum(partial)
+
+        self.tp_wo_a = grouped
+        self.tp_shared_stock = SimpleNamespace(w1=self.w1, w3=self.w3, w2=self.w2, limit=self.limit)
+        self.w1 = WholeLinear(tp, self.w1, 0, qmm)
+        self.w3 = WholeLinear(tp, self.w3, 1, qmm)
+        local_shared = (self.w1, self.w3)[tp.rank].local
+
+        def shared_gate_up(x):
+            return tp.gather(local_shared.f32(x)[:, None, :], 1)
+
+        self.tp_shared_gate_up = shared_gate_up
 
     qmm.MXFP4LayerWeights.__init__ = initialize
     original_lora = block.lora_apply
@@ -163,6 +234,99 @@ def install_linears(tp, qmm, block):
         return original_lora(base, x, a, b, scale)
 
     block.lora_apply = lora_apply
+    original_a2 = block.A2
+
+    def a2(w, core_out, h, post, comb, lora, scale, start=0):
+        if not hasattr(w, "tp_wo_a"):
+            return original_a2(w, core_out, h, post, comb, lora, scale, start=start)
+        cfg = w.config
+        o = block.quantize_activation(
+            block.rope(core_out, cfg, start=start, compressed=True, inverse=True)
+            .reshape(len(core_out), cfg["o_groups"], -1), "fp8",
+        )
+        if "wo_a" not in lora:
+            projected = w.tp_wo_a(o).astype(o.dtype)
+        else:
+            a, b = lora["wo_a"]
+            owned = tp.owned(len(w.wo_a))
+
+            def local(o, a, b):
+                return mx.stack([original_lora(w.wo_a[i].local, o[:, i], a[i], b[i], scale)
+                                 for i in range(owned.start, owned.stop)], axis=1)
+
+            @mx.custom_function
+            def adapted(o, a, b):
+                return tp.gather(local(o, a, b), 1)
+
+            @adapted.vjp
+            def adapted_backward(primals, cotangent, _output):
+                # Take each group's complete VJP, including its LoRA, before
+                # assembling the disjoint input/adapter gradients.
+                _, partials = mx.vjp(local, list(primals), [cotangent[:, owned]])
+                return tuple(tp.sum(partial) for partial in partials)
+
+            projected = adapted(o, a, b)
+        result = block.site(w.wo_b, projected.reshape(len(o), -1), lora, "wo_b", scale)
+        return block.hc_post(result, h, post, comb)
+
+    block.A2 = a2
+    from exl3_mlx.prefix import layers as prefix_layers
+    original_shared = block.shared_expert
+
+    def shared_forward(w, x, lora, scale):
+        bases = w.tp_shared_gate_up(x)
+        lora = lora or {}
+
+        def projection(i, name):
+            base = bases[:, i]
+            if name not in lora:
+                return base.astype(x.dtype).astype(mx.float32)
+            a, b = lora[name]
+            delta = scale * ((x.astype(mx.float32) @ a) @ b)
+            if block.LORA_ROUND[0] == "sushi":
+                rounded = base.astype(x.dtype) + delta.astype(x.dtype)
+            else:
+                rounded = (base + delta).astype(x.dtype)
+            return rounded.astype(mx.float32)
+
+        gate, up = projection(0, "w1"), projection(1, "w3")
+        if block.FAST["compile"]:
+            hidden = block._act_compiled(float(w.limit), False)(gate, up)
+        else:
+            if w.limit > 0:
+                gate = mx.where(gate < w.limit, gate, w.limit)
+                up = mx.clip(up, -w.limit, w.limit)
+            hidden = (gate * mx.sigmoid(gate)) * up
+        return block.site(w.w2, hidden.astype(x.dtype), lora, "w2", scale)
+
+    def shared(w, x, lora=None, scale=0.0):
+        if not hasattr(w, "tp_shared_gate_up"):
+            return original_shared(w, x, lora, scale)
+        lora = lora or {}
+        params = block.flat(lora, block.SH_SITES)
+
+        @mx.custom_function
+        def project(x, *args):
+            return shared_forward(w, x, block.unflat(args, lora, block.SH_SITES), scale)
+
+        @project.vjp
+        def backward(primals, cotangent, _output):
+            args = list(primals) if params else [primals]
+            owner = tp.stock_backward_chunks % 2
+            tp.stock_backward_chunks += 1
+            if tp.rank == owner:
+                def reference(value, *adapter):
+                    sites = block.unflat(adapter, lora, block.SH_SITES)
+                    return original_shared(w.tp_shared_stock, value, sites, scale)
+                _, partials = mx.vjp(reference, args, [cotangent])
+            else:
+                partials = [mx.zeros_like(arg) for arg in args]
+            result = tuple(tp.sum(partial) for partial in partials)
+            return result if params else result[0]
+
+        return project(x, *params)
+
+    block.shared_expert = prefix_layers.shared_expert = shared
 
 
 def install_attention(tp, block, prefix_layers, sparse):
@@ -176,16 +340,62 @@ def install_attention(tp, block, prefix_layers, sparse):
     def backward(cot, q, window, compressed, selected, sink, window_size, query_chunk=16,
                  need_window=True, deterministic=True, need_compressed=False):
         tp.tick("attention_backward")
-        local = tp.owned(q.shape[1])
-        # The stock routine computes window derivatives in FP32, then casts
-        # to window.dtype. Keep that cast after the two-rank head reduction.
-        parts = sparse.core_backward(
-            cot[:, local], q[:, local], window.astype(mx.float32), compressed, selected,
-            sink[local], window_size, query_chunk, need_window, deterministic, need_compressed,
-        )
-        dq = tp.gather(parts[0], 1)
-        dwindow = tp.sum(parts[1]).astype(window.dtype) if need_window else None
-        return (dq, dwindow, tp.sum(parts[2])) if need_compressed else (dq, dwindow)
+        if not deterministic or need_compressed:
+            # Compressed KV gradients carry a running sum across tiles.
+            # Keep stock's order without materializing every tile's sum.
+            if tp.rank == 0:
+                parts = sparse.core_backward(
+                    cot, q, window, compressed, selected, sink, window_size, query_chunk,
+                    need_window, deterministic, need_compressed,
+                )
+            else:
+                parts = (mx.zeros_like(q), mx.zeros_like(window) if need_window else None)
+                if need_compressed:
+                    parts += (mx.zeros(compressed.shape, dtype=mx.float32),)
+            return tuple(tp.sum(value) if value is not None else None for value in parts)
+
+        # Partition whole query tiles, retaining the full head reduction in
+        # each tile. Reassemble the bands before stock's ordered overlap-add.
+        count = math.ceil(len(q) / query_chunk)
+        width = min(window_size, len(window))
+        span = math.ceil((query_chunk + width - 1) / query_chunk) * query_chunk
+        scale = 1.0 / math.sqrt(q.shape[-1])
+        queries, bands = [], []
+        for i in range(tp.rank, count, 2):
+            start = i * query_chunk
+            end = min(start + query_chunk, len(q))
+            qt = q[start:end].astype(mx.float32)
+            dy = cot[start:end].astype(mx.float32)
+            _, p, _, keys, _, _ = sparse._tile(
+                qt, window, compressed, selected[start:end], sink, start, window_size,
+            )
+            dp = dy @ keys.transpose(0, 2, 1)
+            ds = p * (dp - (p * dp).sum(axis=-1, keepdims=True))
+            dq = ((ds @ keys) * scale).astype(q.dtype)
+            queries.append(mx.pad(dq, [(0, query_chunk - len(dq)), (0, 0), (0, 0)]))
+            if need_window:
+                dk = (ds.transpose(0, 2, 1) @ qt) * scale + p.transpose(0, 2, 1) @ dy
+                bands.append(sparse._window_local(dk[:, :width], start, width, span))
+                mx.eval(queries[-1], bands[-1])
+            else:
+                mx.eval(queries[-1])
+
+        def reassemble(values, shape, dtype):
+            batch = math.ceil(count / 2)
+            if len(values) < batch:
+                values.append(mx.zeros(shape, dtype=dtype))
+            packet = tp.gather(mx.stack(values), 0)
+            return packet.reshape(2, batch, *shape).swapaxes(0, 1).reshape(-1, *shape)[:count]
+
+        dq = reassemble(queries, (query_chunk, *q.shape[1:]), q.dtype)
+        dq = dq.reshape(-1, *q.shape[1:])[:len(q)]
+        dwindow = None
+        if need_window:
+            values = reassemble(bands, (span, window.shape[-1]), mx.float32)
+            dwindow = sparse._overlap_add(
+                [values[i] for i in range(count)], query_chunk, width, len(window),
+            ).astype(window.dtype)
+        return dq, dwindow
 
     block.core_forward = prefix_layers.core_forward = forward
     block.core_backward = backward
@@ -196,10 +406,12 @@ def install_head(tp, qmm, loop, suffix):
         raw, dtype = index.read_raw("head.weight")
         if dtype != "BF16":
             raise ValueError("TP2 requires the BF16 MXFP4 checkpoint head")
-        local = mx.array(raw[tp.owned(raw.shape[0])]).view(mx.bfloat16)
+        full = mx.array(raw).view(mx.bfloat16)
+        local = full[tp.owned(raw.shape[0])]
         norm = index.read_f32("norm.weight")
-        mx.eval(local, norm)
-        return ColumnLinear(tp, local, raw.shape, qmm._ShapeProxy, head=True), norm
+        mx.eval(local, full, norm)
+        return ColumnLinear(tp, local, raw.shape, qmm._ShapeProxy, head=True,
+                            stock_backward=full), norm
 
     def logits(x, head):
         return head.f32(x)
