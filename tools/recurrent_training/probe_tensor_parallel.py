@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
-from tensor_parallel import ColumnLinear, TP2, install_attention
+from tensor_parallel import ColumnLinear, TP2, grouped_attention_forward, install_attention
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--upstream", type=Path, required=True)
@@ -43,6 +43,12 @@ sink = mx.zeros((4,))
 args = q, window, keys, selected, sink, 8
 a, b = sparse.core_forward(*args), proxy.core_forward(*args)
 assert np.array_equal(np.asarray(a.astype(mx.float32)), np.asarray(b.astype(mx.float32)))
+for indices in (selected, selected[:, :0]):
+    local_args = q[:, tp.owned(4)], window, keys, indices, sink[tp.owned(4)], 8, 16
+    expected = sparse.core_forward(*local_args).view(mx.uint16)
+    for group_size in (2, 4):
+        actual = grouped_attention_forward(sparse, *local_args, group_size)
+        assert bool(mx.array_equal(expected, actual.view(mx.uint16)))
 for need_compressed in (False, True):
     da = sparse.core_backward(a, *args, need_compressed=need_compressed)
     db = proxy.core_backward(a, *args, need_compressed=need_compressed)

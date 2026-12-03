@@ -329,12 +329,34 @@ def install_linears(tp, qmm, block):
     block.shared_expert = prefix_layers.shared_expert = shared
 
 
+def grouped_attention_forward(sparse, q, window, compressed, selected, sink,
+                              window_size, query_chunk, group_size):
+    outputs = []
+    for first in range(0, len(q), query_chunk * group_size):
+        pending = []
+        for start in range(first, min(first + query_chunk * group_size, len(q)), query_chunk):
+            end = min(start + query_chunk, len(q))
+            out = sparse._tile(q[start:end], window, compressed, selected[start:end],
+                               sink, start, window_size)[0]
+            pending.append(out.astype(q.dtype))
+        mx.eval(*pending)
+        outputs.extend(pending)
+    return mx.concatenate(outputs, axis=0)
+
+
 def install_attention(tp, block, prefix_layers, sparse):
+    group_size = int(os.environ.get("DGPP_TP2_ATTENTION_TILE_GROUP", "1"))
+    if group_size < 1:
+        raise ValueError("DGPP_TP2_ATTENTION_TILE_GROUP must be positive")
+
     def forward(q, window, compressed, selected, sink, window_size, query_chunk=16):
         tp.tick("attention_forward")
         local = tp.owned(q.shape[1])
-        out = sparse.core_forward(q[:, local], window, compressed, selected, sink[local],
-                                  window_size, query_chunk)
+        args = q[:, local], window, compressed, selected, sink[local], window_size, query_chunk
+        if group_size == 1:
+            out = sparse.core_forward(*args)
+        else:
+            out = grouped_attention_forward(sparse, *args, group_size)
         return tp.gather(out, 1)
 
     def backward(cot, q, window, compressed, selected, sink, window_size, query_chunk=16,

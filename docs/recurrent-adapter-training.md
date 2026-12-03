@@ -119,6 +119,10 @@ stock attention backward when it needs a compressed-KV gradient or the
 nondeterministic reduction. Whole shared-expert backward chunks alternate
 between ranks. The trainer retains the existing residual, routing, LoRA and
 Adam representations.
+`DGPP_TP2_ATTENTION_TILE_GROUP` sets the number of independent sparse
+attention forward tiles evaluated together per rank. The default is 1.
+Larger groups reduce host synchronization and increase temporary memory use.
+Each tile retains its original query rows, causal offsets and arithmetic.
 `DGPP_TP2_REUSE_BACKWARD_ATTENTION=1` enables an experimental low-memory
 backward path that keeps the first recomputed attention output for the
 current layer. Both ranks compare the query and window before reusing that
