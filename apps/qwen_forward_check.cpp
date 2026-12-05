@@ -96,8 +96,8 @@ int main(int argc, char** argv) {
       while (std::getline(ss, item, ',')) if (!item.empty()) ids.push_back(std::stoll(item));
     }
     const std::string cfg_path = (std::filesystem::path(ckpt) / "config.json").string();
-    if (dgpp::detect_architecture_file(cfg_path) != dgpp::ModelArchitecture::Qwen4Exp)
-      throw std::runtime_error("not a Qwen4Exp checkpoint: " + ckpt);
+    if (!dgpp::uses_qwen4_engine(dgpp::detect_architecture_file(cfg_path)))
+      throw std::runtime_error("not a Qwen4Exp or Qwen4Moe checkpoint: " + ckpt);
     dgpp::QwenTextConfig cfg = dgpp::QwenTextConfig::from_json_file(cfg_path);
     if (layers > 0 && layers < cfg.num_hidden_layers) {
       cfg.num_hidden_layers = layers;

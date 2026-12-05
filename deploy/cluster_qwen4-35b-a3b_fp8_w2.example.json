@@ -1,0 +1,27 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B-FP8",
+  "world_size": 2,
+  "release": "",
+  "engine": {
+    "max_concurrency": 16,
+    "kv_capacity": 8388544,
+    "kv_dtype": "fp8",
+    "bf16_weights": "bf12+bf16",
+    "prefill_attention": "fp8",
+    "decode_graph": true,
+    "l2_prefetch": true,
+    "mtp": true,
+    "mtp_depth": 1,
+    "draft_head": "screen",
+    "default_max_tokens": 32768,
+    "queue_limit": 32,
+    "max_connections": 64,
+    "prefix_cache_gib": 4,
+    "admission": "full",
+    "sampling_candidates": 128,
+    "stats_interval_s": 10
+  },
+  "paths": {
+    "resident_cache": ""
+  }
+}

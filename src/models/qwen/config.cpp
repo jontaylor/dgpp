@@ -116,8 +116,9 @@ QwenTextConfig QwenTextConfig::parse(const minijson::Value& tc,
   if (!tc.is_object()) reject("text_config", "not an object");
   QwenTextConfig c;
   const std::string model_type = optional_string(tc, "model_type", "qwen4_exp_text");
-  if (model_type != "qwen4_exp_text")
-    reject("model_type", "expected qwen4_exp_text, got " + model_type);
+  const bool qwen4_moe = model_type == "qwen4_moe_text";
+  if (model_type != "qwen4_exp_text" && !qwen4_moe)
+    reject("model_type", "expected qwen4_exp_text or qwen4_moe_text, got " + model_type);
 
   c.hidden_size = require_int(tc, "hidden_size");
   c.vocab_size = require_int(tc, "vocab_size");
@@ -340,6 +341,8 @@ QwenTextConfig QwenTextConfig::parse(const minijson::Value& tc,
   {
     const minijson::Value& q = *quantization_config;
     const std::string method = optional_string(q, "quant_method", "");
+    if (qwen4_moe && method != "fp8")
+      throw std::runtime_error("Qwen4 MoE: expected the official block-FP8 checkpoint");
     // The NVIDIA NVFP4 release carries a modelopt/compressed-tensors block
     // instead of quant_method: config_groups.group_0.weights = 4-bit float
     // per 16, targets = the backbone's expert modules.
@@ -560,6 +563,7 @@ QwenTextConfig QwenTextConfig::parse(const minijson::Value& tc,
     if (const std::string scheme = optional_string(q, "activation_scheme", "dynamic"); scheme != "dynamic")
       throw std::runtime_error("Qwen quantization_config.activation_scheme: only dynamic is implemented");
     c.experts_fp8 = true;
+    c.experts_fp8_scales_f32 = qwen4_moe;
     c.ngram_table_fp8 = false;
     if (const minijson::Value* mc = q.find("modules_to_convert"); mc && mc->is_array())
       for (const auto& item : mc->items())

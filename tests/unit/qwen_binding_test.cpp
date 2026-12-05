@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "common/test.hpp"
+#include "loaders/architecture.hpp"
 #include "loaders/safetensors.hpp"
 #include "models/qwen/binding.hpp"
 #include "../cuda/qwen_fixture.hpp"
@@ -90,6 +91,39 @@ std::unordered_map<std::string, dgpp::QwenTensorDesc> snapshot_tensors(const std
 }
 
 }  // namespace
+
+DGPP_TEST(qwen4_moe_binds_f32_fp8_scales_for_backbone_and_mtp) {
+  const auto arch = dgpp::minijson::parse(
+      R"({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"})");
+  require(dgpp::detect_architecture(arch.root) == dgpp::ModelArchitecture::Qwen4Moe,
+          "Qwen4 MoE architecture");
+  require(dgpp::uses_qwen4_engine(dgpp::ModelArchitecture::Qwen4Moe), "shared Qwen engine");
+
+  std::string text = qwenfx::tiny_text_json();
+  const std::string previous_type = "qwen4_exp_text";
+  text.replace(text.find(previous_type), previous_type.size(), "qwen4_moe_text");
+  const auto qwen4 = dgpp::minijson::parse(text);
+  const auto preview = dgpp::minijson::parse(qwenfx::tiny_text_json());
+  const auto quant = dgpp::minijson::parse(qwenfx::tiny_quant_json());
+  const auto cfg = dgpp::QwenTextConfig::parse(qwen4.root, &quant.root);
+  const auto preview_cfg = dgpp::QwenTextConfig::parse(preview.root, &quant.root);
+  const auto tensors = [](const dgpp::QwenTextConfig& c) {
+    std::unordered_map<std::string, dgpp::QwenTensorDesc> result;
+    for (const auto& t : dgpp::qwen_expected_text_tensors(c))
+      result.emplace(t.name, dgpp::QwenTensorDesc{t.dtype, t.shape});
+    return result;
+  };
+  const auto exported = tensors(cfg);
+  const auto flash_next = tensors(preview_cfg);
+  for (const char* name : {"model.language_model.layers.0.mlp.experts.0.down_proj.weight_scale_inv",
+                           "mtp.layers.0.mlp.experts.0.up_proj.weight_scale_inv"}) {
+    require(exported.at(name).dtype == dgpp::DType::F32, "Qwen4 MoE ships FP32 scales");
+    require(flash_next.at(name).dtype == dgpp::DType::BF16, "Flash-Next ships BF16 scales");
+    require(exported.at(name).shape == flash_next.at(name).shape, "same FP8 block grid");
+  }
+  dgpp::qwen_tp_validate_geometry(cfg, 0, 2);
+  dgpp::qwen_tp_validate_geometry(cfg, 1, 2);
+}
 
 // The QAD export (local-inference-lab/Qwen3.8-Flash-Next-NVFP4 @ 6909a5be,
 // issue #113) when it is in the hub cache: the modelopt block parses into

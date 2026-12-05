@@ -34,8 +34,9 @@ class TextFrontend : public ModelFrontend {
   // generation prompt opens no reasoning block and the model opens its
   // own <think> (ChatMarkers::model_opens_thinking; ServeFamily states it).
   TextFrontend(const dgpp::text::Tokenizer* tok,
-              const dgpp::text::ChatTemplate* tpl, bool model_opens_thinking = false)
-      : tok_(tok), tpl_(tpl) {
+              const dgpp::text::ChatTemplate* tpl, bool model_opens_thinking = false,
+              bool qwen4_reasoning = false)
+      : tok_(tok), tpl_(tpl), qwen4_reasoning_(qwen4_reasoning) {
     if (tok_ == nullptr || tpl_ == nullptr)
       throw std::invalid_argument(
           "TextFrontend: tokenizer and chat template must both be loaded");
@@ -71,6 +72,10 @@ class TextFrontend : public ModelFrontend {
     // unrecognised value through GLM's silent fallback to max.
     if (markers_.minimax_namespace.available()) {
       out.effort = effort == "minimal" ? "low" : effort == "xhigh" ? "max" : std::string(effort);
+    } else if (qwen4_reasoning_) {
+      // Qwen4's template accepts low/high/xhigh effort.
+      out.effort = effort == "minimal" ? "low" : effort == "medium" ? "high" :
+                   effort == "max" ? "xhigh" : std::string(effort);
     } else if (markers_.tool_format() == dgpp::text::ToolFormat::kQwenXml) {
       out.effort = effort == "minimal" ? "low" :
                    (effort == "high" || effort == "max") ? "xhigh" : std::string(effort);
@@ -106,6 +111,7 @@ class TextFrontend : public ModelFrontend {
  private:
   const dgpp::text::Tokenizer* tok_;
   const dgpp::text::ChatTemplate* tpl_;
+  bool qwen4_reasoning_;
   dgpp::text::ChatMarkers markers_;
 };
 

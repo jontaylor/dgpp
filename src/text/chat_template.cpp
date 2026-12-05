@@ -285,7 +285,9 @@ std::vector<Tok> lex(std::string_view src) {
 
     const size_t body_start = i + 2 + (ltrim ? 1 : 0);
     const char close1 = is_out ? '}' : (is_comment ? '#' : '%');
-    const size_t body_end = find_tag_end(src, body_start, close1, line);
+    const size_t body_end = is_comment ? src.find("#}", body_start)
+                                       : find_tag_end(src, body_start, close1, line);
+    if (body_end == std::string_view::npos) fail(line, "unterminated comment");
     // A trailing '-' right before the closing delimiter is the trim
     // marker, not part of the expression.
     const bool rtrim = body_end > body_start && src[body_end - 1] == '-';
@@ -639,7 +641,8 @@ class ExprParser {
       if (e->name != "capitalize" && e->name != "tojson" &&
           e->name != "replace" && e->name != "length" && e->name != "trim" &&
           e->name != "default" && e->name != "string" && e->name != "safe" &&
-          e->name != "items" && e->name != "float" && e->name != "dictsort")
+          e->name != "items" && e->name != "float" && e->name != "dictsort" &&
+          e->name != "sort")
         fail(line_, "unsupported filter '" + e->name + "'");
       a = std::move(e);
     }
@@ -1378,10 +1381,10 @@ Value Value::get_attr(std::string_view name) const {
   }
   switch (kind_) {
     case Kind::Map:
-      if (name == "items") {  // the dict method, never a key
+      if (name == "items" || name == "get") {
         Value v;
         v.kind_ = Kind::Method;
-        v.method_ = 1;
+        v.method_ = name == "items" ? 1 : 8;
         return v;
       }
       for (const auto& m : *object_)
@@ -1581,6 +1584,13 @@ struct Renderer {
 
   Value call_method(int method, const Value& recv,
                     const std::vector<Value>& args) {
+    if (method == 8) {  // get(key, default=None)
+      if (recv.kind() != Value::Kind::Map || args.empty() || args.size() > 2)
+        fail(ctx_.line, "get() takes a key and an optional default on a map");
+      const Value found = recv.get_item(args[0]);
+      if (found.is_defined()) return found;
+      return args.size() == 2 ? args[1] : Value::null_value();
+    }
     if (method == 1) {  // items()
       if (recv.kind() != Value::Kind::Map)
         fail(ctx_.line, "'items' called on a non-map");
@@ -1718,6 +1728,29 @@ struct Renderer {
         }
         default: return Value::number(0.0);
       }
+    }
+    if (name == "sort") {
+      // Qwen4 orders tool results by the integer position of the call.
+      if (v.kind() != Value::Kind::List || !args.empty() || e.kwargs.size() != 1 ||
+          e.kwargs.front().first != "attribute")
+        fail(ctx_.line, "sort: expected a list and one attribute argument");
+      const Value attribute = eval(*e.kwargs.front().second);
+      if (attribute.kind() != Value::Kind::String)
+        fail(ctx_.line, "sort: attribute must be a string");
+      std::vector<std::pair<int64_t, Value>> order;
+      order.reserve(v.as_list().size());
+      for (const auto& item : v.as_list()) {
+        const Value key = item.get_item(attribute);
+        if (key.kind() != Value::Kind::Int)
+          fail(ctx_.line, "sort: attribute values must be integers");
+        order.emplace_back(key.as_int(), item);
+      }
+      std::stable_sort(order.begin(), order.end(),
+                       [](const auto& a, const auto& b) { return a.first < b.first; });
+      std::vector<Value> result;
+      result.reserve(order.size());
+      for (auto& entry : order) result.push_back(std::move(entry.second));
+      return Value::list_value(std::move(result));
     }
     if (name == "dictsort") {
       // The map's items as [key, value] pairs sorted by key. Jinja folds

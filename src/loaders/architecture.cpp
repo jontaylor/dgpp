@@ -30,6 +30,11 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
     return ModelArchitecture::Glm5;
   if (arch.rfind("Qwen4Exp", 0) == 0 || (arch.empty() && type == "qwen4_exp"))
     return ModelArchitecture::Qwen4Exp;
+  // Qwen4 MoE uses the Flash-Next engine. Its official FP8 export keeps
+  // the same block geometry and stores the routed-expert scales as F32.
+  if (arch == "Qwen4MoeForConditionalGeneration" || arch == "Qwen4MoeForCausalLM" ||
+      (arch.empty() && type == "qwen4_moe"))
+    return ModelArchitecture::Qwen4Moe;
   if (arch.rfind("Glm4Moe", 0) == 0 || (arch.empty() && type == "glm4_moe"))
     return ModelArchitecture::Glm4Moe;
   // DeepSeek-V4.1-Flash (2026-09-13, docs/deepseek_v41_flash_plan.md):
@@ -69,7 +74,7 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
     return ModelArchitecture::Ergo;
   throw std::runtime_error(
       "config.json: unsupported architecture '" + arch + "' (model_type '" + type +
-      "'); the engine implements Glm5*, Qwen4Exp*, Glm4Moe*, GlmMoeDsa*, DeepseekV41*, "
+      "'); the engine implements Glm5*, Qwen4Exp*, Qwen4Moe, Glm4Moe*, GlmMoeDsa*, DeepseekV41*, "
       "DeepseekV4*, MiMoV2*, Qwen3_5*, Flint*, MiniMaxM3Sparse*, Inkling2Loop*, ErgoFor* and Dory*");
 }
 

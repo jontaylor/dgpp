@@ -20,7 +20,7 @@ VisionSpec qwen_vision_spec(dgpp::ImageTokens ids, const dgpp::text::Tokenizer& 
 class QwenVisionFrontend : public VisionFrontend {
  public:
   QwenVisionFrontend(const dgpp::text::Tokenizer* tok, const dgpp::text::ChatTemplate* tpl,
-                     ImageTokens ids)
-      : VisionFrontend(tok, tpl, qwen_vision_spec(ids, *tok)) {}
+                     ImageTokens ids, bool qwen4_reasoning = false)
+      : VisionFrontend(tok, tpl, qwen_vision_spec(ids, *tok), false, qwen4_reasoning) {}
 };
 }  // namespace dgpp::serve

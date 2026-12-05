@@ -345,6 +345,15 @@ DGPP_TEST(chat_template_list_concatenation_builds_a_new_list) {
         "[1, 2, 3]|1|13");
 }
 
+DGPP_TEST(chat_template_orders_qwen4_tool_results) {
+  equal(render("{#- The processor's input order -#}"
+               "{% set items = [{'position': 2, 'id': 'b'}, {'position': 1, 'id': 'a'}, "
+               "{'position': 2, 'id': 'c', 'label': none}] %}"
+               "{% for item in items | sort(attribute='position') %}"
+               "{{ item.get('id') }}{{ item.get('label', '-') is none }}{% endfor %}"),
+        "aFalsebFalsecTrue");
+}
+
 DGPP_TEST(chat_template_dictsort_orders_by_key) {
   const auto map = [](std::vector<std::pair<std::string, int64_t>> items) {
     Value::Members members;

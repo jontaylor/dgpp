@@ -12,7 +12,8 @@
 // final mixer `model.language_model.hyper_connection_mixer.*`.
 //
 // Scale contract (the FP8 release): every routed-expert e4m3 matrix
-// X.weight carries a BF16 partner X.weight_scale_inv of shape
+// X.weight carries a partner X.weight_scale_inv (BF16 for Flash-Next,
+// F32 for Qwen4 MoE) of shape
 // [ceil(N/128), ceil(K/128)] — 128x128 dequant blocks, MULTIPLY on dequant
 // (the loader widens the scales to F32 at load). The n-gram table is e4m3
 // in `split_ngram_parts` row shards with one BF16 per-tensor

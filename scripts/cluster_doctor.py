@@ -55,20 +55,35 @@ def cached_snapshot(model, root):
     return snapshot
 
 
+def checkpoint_tokenizer_dir(snapshot):
+    snapshot = Path(snapshot)
+    config = json.loads((snapshot / "config.json").read_text())
+    if not isinstance(config, dict):
+        raise ValueError("config.json must contain a JSON object")
+    architectures = config.get("architectures") or []
+    if architectures and architectures[0] in (
+        "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"
+    ):
+        return snapshot / "tokenizer-compat"
+    if not architectures and config.get("model_type") == "qwen4_moe":
+        return snapshot / "tokenizer-compat"
+    return snapshot
+
+
 def checkpoint_size(snapshot):
     """Validate required metadata and safetensors lengths without reading weights."""
     snapshot = Path(snapshot)
-    for name in ("config.json", "tokenizer.json"):
-        if not isinstance(json.loads((snapshot / name).read_text()), dict):
-            raise ValueError(f"{name} must contain a JSON object")
+    tokenizer_dir = checkpoint_tokenizer_dir(snapshot)
+    if not isinstance(json.loads((tokenizer_dir / "tokenizer.json").read_text()), dict):
+        raise ValueError("tokenizer.json must contain a JSON object")
     # The prompt format: a Jinja template, or a DeepSeek release's own encoder
     # (V4.1's `encoding/encoding.py`, V4's `encoding/encoding_dsv4.py`; those
     # checkpoints ship no template).
     encoders = ("encoding.py", "encoding_dsv4.py")
-    if not (snapshot / "chat_template.jinja").is_file() and not any(
+    if not (tokenizer_dir / "chat_template.jinja").is_file() and not any(
         (snapshot / "encoding" / name).is_file() for name in encoders
     ):
-        raise ValueError(f"missing chat_template.jinja (or encoding/encoding.py, encoding/encoding_dsv4.py) in {snapshot}")
+        raise ValueError(f"missing chat_template.jinja in {tokenizer_dir} or a DeepSeek encoder in {snapshot}")
     return shard_bytes(snapshot)
 
 

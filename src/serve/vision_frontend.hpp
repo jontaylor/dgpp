@@ -23,7 +23,8 @@ struct VisionSpec {
 class VisionFrontend : public TextFrontend {
  public:
   VisionFrontend(const dgpp::text::Tokenizer* tok, const dgpp::text::ChatTemplate* tpl,
-                 VisionSpec spec, bool model_opens_thinking = false);
+                 VisionSpec spec, bool model_opens_thinking = false,
+                 bool qwen4_reasoning = false);
   bool supports_images() const override { return true; }
   bool supports_video() const override;
   ChatInput prepare_chat(const minijson::Value& globals) const override;

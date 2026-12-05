@@ -191,6 +191,7 @@ struct ServeKnobs {
   dgpp::sample::Params sampling_defaults = dgpp::sample::greedy_params();
   std::optional<uint64_t> fixed_seed;
   bool reasoning_in_content = false;
+  bool qwen4_reasoning = false;
   // Native template defaults; request kwargs override the same keys.
   std::string default_chat_template_kwargs = "{}";
   dgpp::sched::AdmissionPolicy admission;  // M6 6d: full (default) or grow
@@ -1621,14 +1622,13 @@ struct Qwen35Family final : ServeFamily {
   }
 };
 
-std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
+std::unique_ptr<ServeFamily> make_family(dgpp::ModelArchitecture arch, const std::string& ckpt,
+                                         int world,
                                          dgpp::LatentFormat kv_format,
                                          const std::optional<dgpp::RopeScaling>& rope_scaling,
                                          bool fp8_head_mma, int index_topk, int candidate_topk_blocks,
                                          int candidate_block_size, const std::string& activations,
                                          const dgpp::Inkling2LoopOptions& loop) {
-  const dgpp::ModelArchitecture arch =
-      dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string());
   if (activations != "bf16" && activations != "native")
     throw std::invalid_argument("engine.activations must be bf16 or native");
   // Loop guidance is a looped family's: no other family runs its layers more
@@ -1654,7 +1654,7 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
     return std::make_unique<MinimaxFamily>(ckpt, kv_format, activations == "native");
   if (arch == dgpp::ModelArchitecture::Inkling2Loop)
     return std::make_unique<Inkling2Family>(ckpt, kv_format, activations == "native", loop);
-  if (arch == dgpp::ModelArchitecture::Qwen4Exp)
+  if (dgpp::uses_qwen4_engine(arch))
     return std::make_unique<QwenFamily>(ckpt, rope_scaling, fp8_head_mma, kv_format);
   if (arch == dgpp::ModelArchitecture::Qwen3_5)
     return std::make_unique<Qwen35Family>(ckpt, rope_scaling, kv_format);
@@ -1759,6 +1759,7 @@ int prefix_arena_slots(size_t bytes, double gib) {
 
 int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
                  const std::vector<int64_t>& eos_ids, const std::string& ckpt,
+                 const fs::path& tokenizer_dir,
                  const std::string& model_display, const ServeKnobs& k,
                  bool no_eos, double boot_s,
                  dgpp::serve::JournalWriter* journal,
@@ -1766,7 +1767,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
                  bool model_opens_thinking,
                  const std::atomic<uint64_t>* collective_progress = nullptr) {
   const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
-      (fs::path(ckpt) / "tokenizer.json").string(), k.tokenizer_word_cache_entries);
+      (tokenizer_dir / "tokenizer.json").string(), k.tokenizer_word_cache_entries);
   DGPP_LOG_INFO(
       "serve: tokenizer word cache {} entries (0 disables it; at most 256 mapped bytes per word)",
       k.tokenizer_word_cache_entries);
@@ -1804,7 +1805,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
     template_hash = dgpp::text::ErgoPrompt::template_hash();
     DGPP_LOG_INFO("serve: tokenizer {:#x}, the Ergo prompt builder for template {:#x}", tok.revision_hash(), template_hash);
   } else {
-    tpl.emplace(dgpp::text::ChatTemplate::load((fs::path(ckpt) / "chat_template.jinja").string()));
+    tpl.emplace(dgpp::text::ChatTemplate::load((tokenizer_dir / "chat_template.jinja").string()));
     template_hash = tpl->source_hash();
     DGPP_LOG_INFO("serve: tokenizer {:#x}, template {:#x} loaded", tok.revision_hash(), template_hash);
     // A family whose engine carries a vision tower serves images with it: the
@@ -1818,14 +1819,16 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
       if (family_name == "glm5")
         vision_frontend = std::make_unique<dgpp::serve::GlmVisionFrontend>(&tok, &*tpl, ids);
       else if (family_name == "qwen4_exp" || family_name == "qwen3_5")
-        vision_frontend = std::make_unique<dgpp::serve::QwenVisionFrontend>(&tok, &*tpl, ids);
+        vision_frontend = std::make_unique<dgpp::serve::QwenVisionFrontend>(
+            &tok, &*tpl, ids, k.qwen4_reasoning);
       else if (family_name == "minimax_m3")
         vision_frontend = std::make_unique<dgpp::serve::MinimaxVisionFrontend>(&tok, &*tpl, ids);
       else if (family_name == "inkling2_loop")
         vision_frontend = std::make_unique<dgpp::serve::InklingVisionFrontend>(&tok, &*tpl, ids);
     }
     frontend = vision_frontend ? std::move(vision_frontend)
-                               : std::make_unique<dgpp::serve::TextFrontend>(&tok, &*tpl, model_opens_thinking);
+                               : std::make_unique<dgpp::serve::TextFrontend>(
+                                     &tok, &*tpl, model_opens_thinking, k.qwen4_reasoning);
     if (model_opens_thinking)
       DGPP_LOG_INFO("serve: the {} template leaves the reasoning block to the model (the family's declaration)",
                     family_name);
@@ -3748,8 +3751,12 @@ int main(int argc, char** argv) {
     dgpp::Inkling2LoopOptions loop_options;
     loop_options.guidance = loop_guidance;
     loop_options.strength = loop_guidance_strength;
+    const dgpp::ModelArchitecture arch = dgpp::detect_architecture_file(ckpt);
+    // Qwen4 publishes its BPE JSON and Jinja template in tokenizer-compat.
+    const fs::path tokenizer_dir = arch == dgpp::ModelArchitecture::Qwen4Moe
+        ? fs::path(ckpt) / "tokenizer-compat" : fs::path(ckpt);
     std::unique_ptr<ServeFamily> family =
-        make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
+        make_family(arch, ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
                     candidate_block_size, activations, loop_options);
     if (prefill_chunk_tokens > 0) {
       family->set_prefill_chunk_tokens(prefill_chunk_tokens);
@@ -4291,7 +4298,7 @@ int main(int argc, char** argv) {
     // they need.
     const dgpp::text::GrammarVocab grammar_vocab = [&] {
       const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
-          (fs::path(ckpt) / "tokenizer.json").string());
+          (tokenizer_dir / "tokenizer.json").string());
       // The DSML tag spelling is the family's (the two DeepSeek families
       // share the tag token; the tokenizer cannot tell them apart).
       // Ergo's markers are control tokens its format names, not markers a
@@ -4324,6 +4331,7 @@ int main(int argc, char** argv) {
     };
 
     ServeKnobs knobs;
+    knobs.qwen4_reasoning = arch == dgpp::ModelArchitecture::Qwen4Moe;
     knobs.http_port = port;
     knobs.tokenizer_word_cache_entries = tokenizer_word_cache_entries;
     knobs.http_bind = http_bind;
@@ -4724,7 +4732,7 @@ int main(int argc, char** argv) {
         }
         dgpp::serve::OpStreamObserver oplog;  // rank 0's audit leg
         open_ops_file(&oplog, "serve_rank0.ops");
-        const int rc = serve_openai(engine_ptr(), family->vocab_size(), generation_eos, ckpt,
+        const int rc = serve_openai(engine_ptr(), family->vocab_size(), generation_eos, ckpt, tokenizer_dir,
                                     model_display, knobs, no_eos, boot_s(), journal ? &*journal : nullptr, &oplog,
                                     family->name(), family->model_opens_thinking(), &bus->completion_epoch());
         engine_release();
@@ -4771,7 +4779,7 @@ int main(int argc, char** argv) {
     knobs.admission = dgpp::serve::resolve_prefill_policy(
         knobs.admission, *engine, prefill_early_admission_override);
     enable_nvme_cache(engine.get());
-    const int rc = serve_openai(engine.get(), family->vocab_size(), generation_eos, ckpt,
+    const int rc = serve_openai(engine.get(), family->vocab_size(), generation_eos, ckpt, tokenizer_dir,
                                 model_display, knobs, no_eos, boot_s(), /*journal=*/nullptr,
                                 /*oplog=*/nullptr, family->name(), family->model_opens_thinking());
     engine.reset();

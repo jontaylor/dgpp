@@ -209,11 +209,11 @@ void expect_moe(TensorList& out, const std::string& p, const QwenTextConfig& cfg
     // expanded once at load.
     const bool csf = nvfp4 && cfg.experts_nvfp4_csf;
     add_quantized(out, ep + "gate_proj.weight", I, H, QwenWeightClass::RoutedExpert, layer, e, nvfp4,
-                  false, true, csf);
+                  cfg.experts_fp8_scales_f32, true, csf);
     add_quantized(out, ep + "up_proj.weight", I, H, QwenWeightClass::RoutedExpert, layer, e, nvfp4,
-                  false, true, csf);
+                  cfg.experts_fp8_scales_f32, true, csf);
     add_quantized(out, ep + "down_proj.weight", H, I, QwenWeightClass::RoutedExpert, layer, e, nvfp4,
-                  false, true, csf);
+                  cfg.experts_fp8_scales_f32, true, csf);
   }
 }
 

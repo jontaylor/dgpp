@@ -25,11 +25,17 @@ enum class ModelArchitecture : int {
   MinimaxM3,  // MiniMaxM3SparseForConditionalGeneration / minimax_m3_vl
   Inkling2Loop,  // Inkling2LoopForConditionalGeneration / inkling2_loop (Inkling 2 Mini, docs/inkling2_mini_plan.md)
   Ergo,  // ErgoForCausalLM / ergo (Amazon Ergo, the EXL3 trellis packs, docs/ergo_plan.md)
+  Qwen4Moe,  // Qwen4MoeForConditionalGeneration / qwen4_moe (Qwen4-35B-A3B)
 };
+
+constexpr bool uses_qwen4_engine(ModelArchitecture a) {
+  return a == ModelArchitecture::Qwen4Exp || a == ModelArchitecture::Qwen4Moe;
+}
 
 constexpr const char* model_architecture_name(ModelArchitecture a) {
   switch (a) {
     case ModelArchitecture::Qwen4Exp: return "qwen4_exp";
+    case ModelArchitecture::Qwen4Moe: return "qwen4_moe";
     case ModelArchitecture::Glm4Moe: return "glm4_moe";
     case ModelArchitecture::GlmMoeDsa: return "glm_moe_dsa";
     case ModelArchitecture::Glm5: return "glm5";
