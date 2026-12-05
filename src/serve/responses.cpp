@@ -295,9 +295,16 @@ ResponsesRequest translate_responses(const Value& in) {
       throw std::invalid_argument(std::string(key) + " must be false");
   if (const auto* reasoning = in.find("reasoning"); reasoning && !reasoning->is_null()) {
     if (!reasoning->is_object()) throw std::invalid_argument("reasoning must be an object");
-    for (auto key : {"summary", "generate_summary"})
-      if (const auto* s = reasoning->find(key); s && !s->is_null())
-        throw std::invalid_argument("reasoning summaries are not supported by this engine");
+    // A summary preference is advisory. The stream emits the usual
+    // reasoning item with an empty summary when no summarizer exists.
+    for (auto key : {"summary", "generate_summary"}) {
+      const auto* summary = reasoning->find(key);
+      if (!summary || summary->is_null()) continue;
+      const auto preference = summary->is_string() ? summary->as_string() : std::string_view{};
+      if (preference != "auto" && preference != "concise" && preference != "detailed")
+        throw std::invalid_argument(std::string("reasoning.") + key +
+                                    " must be auto, concise, detailed or null");
+    }
     if (const auto* effort = reasoning->find("effort"))
       chat.push_back({"reasoning_effort", *effort});
   }

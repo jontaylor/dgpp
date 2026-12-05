@@ -63,10 +63,10 @@ any instructions and tools needed for the turn. DGPP checkpoints are
 self-contained and survive a server restart. The `encrypted_content` field
 contains a versioned, base64-encoded summary in DGPP’s format. Anyone with the
 item can read it. To receive the readable reasoning replay envelope, request
-`"include": ["reasoning.encrypted_content"]`. The public `summary` array is
-empty. Requests for output logprobs receive HTTP 400. An explicit request for
-`reasoning.summary` returns HTTP 400 because these engines provide raw reasoning
-and have no separate summarizer.
+`"include": ["reasoning.encrypted_content"]`. DGPP accepts `auto`, `concise`
+and `detailed` in `reasoning.summary` (or the legacy `reasoning.generate_summary`)
+as preferences. The public `summary` array is empty on engines without a
+summarizer. Requests for output logprobs receive HTTP 400.
 
 `usage.input_tokens_details.cached_tokens` counts tokens reused from the
 rendered prefix. `cache_write_tokens` counts newly cached input tokens covered

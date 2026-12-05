@@ -5605,17 +5605,22 @@ DGPP_TEST(serve_responses_reasoning_replay_and_cache_policy) {
           "the next turn recovers the hidden reasoning");
   require(response.at("usage").at("input_tokens_details").at("cache_write_tokens").as_int() > 0,
           "cold cache reports published input tokens");
-  for (const char* selection : {"", R"(,"include":[])"}) {
+  for (const char* selection :
+       {"", R"(,"include":[])", R"(,"reasoning":{"summary":"auto"})",
+        R"(,"reasoning":{"summary":"concise"})", R"(,"reasoning":{"summary":"detailed"})",
+        R"(,"reasoning":{"generate_summary":"detailed"})"}) {
     const auto plain = post_responses(rig, prefix + selection + options);
     const auto plain_events = response_events(plain);
     const auto& outputs = plain_events.back().at("response").at("output").items();
     require(outputs.at(0).at("type").as_string() == "reasoning" &&
+                outputs.at(0).at("summary").items().empty() &&
                 plain.find("encrypted_content") == std::string::npos &&
                 plain.find("private") == std::string::npos,
-            "reasoning replay is opt-in");
+            "summary preferences leave the summary empty, and replay is opt-in");
   }
   for (const char* field :
-       {R"(,"prompt_cache_options":{"mode":"explicit"})", R"(,"reasoning":{"summary":"auto"})",
+       {R"(,"prompt_cache_options":{"mode":"explicit"})", R"(,"reasoning":{"summary":"verbose"})",
+        R"(,"reasoning":{"summary":true})",
         R"(,"include":["message.output_text.logprobs"])", R"(,"top_logprobs":3)",
         R"(,"include":"reasoning.encrypted_content")"}) {
     const auto rejected = post_responses(rig, prefix + field + options);
