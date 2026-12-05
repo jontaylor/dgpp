@@ -39,6 +39,8 @@ struct QwenVisionConfig {
   // The attention's query tile: it bounds the fp32 score scratch, so the
   // workspace formulas and the encoder must agree on it.
   static constexpr int kQueryTile = 128;
+  // Reused for checkpoint uploads and released when the encoder is built.
+  static constexpr size_t kWeightStagingBytes = size_t{4} << 20;
   // transformers' Qwen3VLVisionConfig defaults, absent from this checkpoint.
   static constexpr float kLayerNormEps = 1e-6f;
   static constexpr double kRopeTheta = 10000.0;

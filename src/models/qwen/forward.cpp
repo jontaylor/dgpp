@@ -571,6 +571,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   }
   if (cfg.vision) {
     plan.add("vision tower weights (bf16, replicated)", cfg.vision->weight_bytes());
+    plan.add("vision weight upload staging", 0, QwenVisionConfig::kWeightStagingBytes);
     plan.add("vision workspace (patches, attention tiles, staged image rows)",
              cfg.vision->workspace_bytes());
   }

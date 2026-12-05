@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -210,13 +211,24 @@ struct QwenVisionEncoder::Impl {
       if (!file) file = SafetensorsFile::open((dir / it->second).string());
       return file->at("model.visual." + name);
     };
+    // Stage pageable safetensors mappings before the CUDA copy. With the
+    // long-context pool resident, the pageable upload path can stall in the
+    // driver while preparing the transfer on GB10.
+    void* host = nullptr;
+    DGPP_CUDA_OK(cudaMallocHost(&host, QwenVisionConfig::kWeightStagingBytes));
+    const std::unique_ptr<void, decltype(&cudaFreeHost)> staging(host, cudaFreeHost);
     const auto store = [&](const std::string& name, const void* data, size_t nbytes) {
       auto buffer = std::make_unique<Buffer>();
       buffer->resize(nbytes);
-      DGPP_CUDA_OK(
-          cudaMemcpyAsync(buffer->p, data, nbytes, cudaMemcpyHostToDevice, stream));
-      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
       const auto* bytes = static_cast<const uint8_t*>(data);
+      auto* dst = static_cast<uint8_t*>(buffer->p);
+      for (size_t offset = 0; offset < nbytes;) {
+        const size_t chunk = std::min(nbytes - offset, QwenVisionConfig::kWeightStagingBytes);
+        std::memcpy(staging.get(), bytes + offset, chunk);
+        DGPP_CUDA_OK(cudaMemcpyAsync(dst + offset, staging.get(), chunk, cudaMemcpyHostToDevice, stream));
+        DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+        offset += chunk;
+      }
       for (size_t i = 0; i < nbytes; ++i) {
         hash ^= bytes[i];
         hash *= 1099511628211ull;
