@@ -5579,6 +5579,65 @@ DGPP_TEST(serve_responses_partial_output_and_wire_schema) {
   }
 }
 
+DGPP_TEST(serve_responses_incomplete_reasoning_is_not_replayed) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+  rig.engine.script(6, script_of(rig, "unfinished reasoning"));
+  const auto raw = post_responses(
+      rig,
+      R"({"stream":true,"model":"glm-5.3-flash-fp8","input":"Hello","max_output_tokens":4,"include":["reasoning.encrypted_content"]})");
+  const auto events = response_events(raw);
+  const auto& terminal = events.back().at("response");
+  const auto& usage = terminal.at("usage");
+  const auto& item = terminal.at("output").items().at(0);
+  require(terminal.at("status").as_string() == "incomplete" &&
+              terminal.at("incomplete_details").at("reason").as_string() == "max_output_tokens" &&
+              usage.at("output_tokens").as_int() == 4 &&
+              usage.at("output_tokens_details").at("reasoning_tokens").as_int() == 4,
+          "token-limited reasoning retains its status and usage");
+  require(item.at("type").as_string() == "reasoning" &&
+              item.at("status").as_string() == "incomplete" &&
+              !item.find("encrypted_content") &&
+              json_of(events[events.size() - 2].at("item")) == json_of(item),
+          "unfinished reasoning carries no replay envelope in either event");
+
+  const std::string prefix =
+      R"({"stream":true,"model":"glm-5.3-flash-fp8","input":[{"role":"user","content":"Hello"},)";
+  const std::string suffix = R"({"role":"user","content":"Try again."}]})";
+  const auto render = [](const std::string& body) {
+    const auto request = dgpp::minijson::parse_document(body);
+    return json_of(dgpp::serve::translate_responses(request.root).chat.at("messages"));
+  };
+  const auto clean = render(prefix + suffix);
+  require(render(prefix + json_of(item) + "," + suffix) == clean &&
+              render(prefix + R"({"type":"reasoning","summary":[]},)" + suffix) == clean &&
+              render(prefix + R"({"type":"reasoning","status":"incomplete","encrypted_content":"dgpp-r1:YWJj"},)" +
+                     suffix) == clean,
+          "retries skip empty, incomplete and older explicitly incomplete reasoning items");
+}
+
+DGPP_TEST(serve_responses_replays_history_from_another_provider) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+  const std::string prefix =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[{"role":"user","content":"Hello"},)";
+  const std::string suffix =
+      R"({"role":"assistant","content":"Hello there."},{"role":"user","content":"Continue."}],"max_output_tokens":4})";
+  const auto clean = post_responses(rig, prefix + suffix);
+  require(clean.starts_with("HTTP/1.1 200"), "baseline history streams");
+  const auto clean_globals = rig.frontend.last_globals();
+  const auto opaque = post_responses(
+      rig, prefix + R"({"type":"reasoning","encrypted_content":"gAAAAopaque","summary":[]},)" + suffix);
+  require(opaque.starts_with("HTTP/1.1 200") && rig.frontend.last_globals() == clean_globals,
+          "an opaque reasoning item leaves visible conversation history intact");
+  const auto summarized = post_responses(
+      rig,
+      prefix +
+          R"({"type":"reasoning","encrypted_content":"gAAAAopaque","summary":[{"type":"summary_text","text":"The user greeted us."}]},)" +
+          suffix);
+  require(summarized.starts_with("HTTP/1.1 200") &&
+              rig.frontend.last_globals().find(R"("reasoning_content":"The user greeted us.")") != std::string::npos,
+          "readable summaries accompany the assistant turn");
+}
+
 DGPP_TEST(serve_responses_reasoning_replay_and_cache_policy) {
   ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 4);
   const std::string prefix = R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"ab|cd|ef")";
@@ -5834,7 +5893,9 @@ DGPP_TEST(serve_responses_native_checkpoint_and_tool_roundtrip) {
           "token cap must never mint a checkpoint");
   const auto bad =
       post(common + R"({"type":"compaction","encrypted_content":"foreign:YWJj"}]})");
-  require(bad.find("400 Bad Request") != std::string::npos, "unknown envelopes fail clearly");
+  require(bad.find("400 Bad Request") != std::string::npos &&
+              bad.find("unrecognized DGPP compaction checkpoint") != std::string::npos,
+          "an unreadable checkpoint fails before generation");
 
   const auto hosted = post(
       R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"hello","tools":[{"type":"web_search"}]})");

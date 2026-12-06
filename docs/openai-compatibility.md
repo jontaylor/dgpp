@@ -62,11 +62,15 @@ On the next turn, send that item followed by the new user message, and supply
 any instructions and tools needed for the turn. DGPP checkpoints are
 self-contained and survive a server restart. The `encrypted_content` field
 contains a versioned, base64-encoded summary in DGPP’s format. Anyone with the
-item can read it. To receive the readable reasoning replay envelope, request
-`"include": ["reasoning.encrypted_content"]`. DGPP accepts `auto`, `concise`
-and `detailed` in `reasoning.summary` (or the legacy `reasoning.generate_summary`)
-as preferences. The public `summary` array is empty on engines without a
-summarizer. Requests for output logprobs receive HTTP 400.
+item can read it. DGPP requires a DGPP-format compaction checkpoint. To
+receive a readable replay envelope for completed reasoning, request
+`"include": ["reasoning.encrypted_content"]`. DGPP skips reasoning items
+marked `incomplete`. When replaying opaque reasoning from another provider,
+DGPP uses the supplied reasoning text or summary if available. DGPP accepts
+`auto`, `concise` and `detailed` in `reasoning.summary` (or the legacy
+`reasoning.generate_summary`) as preferences. The public `summary` array is
+empty on engines without a summarizer. Requests for output logprobs receive
+HTTP 400.
 
 `usage.input_tokens_details.cached_tokens` counts tokens reused from the
 rendered prefix. `cache_write_tokens` counts newly cached input tokens covered

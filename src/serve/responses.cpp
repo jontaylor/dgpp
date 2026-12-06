@@ -144,10 +144,8 @@ std::string call_name(const Value& item) {
 }
 constexpr std::string_view checkpoint_prefix = "dgpp-c1:";
 constexpr std::string_view reasoning_prefix = "dgpp-r1:";
-std::string unpack(std::string_view blob, std::string_view prefix) {
-  if (!blob.starts_with(prefix))
-    throw std::invalid_argument("unrecognized checkpoint or reasoning envelope");
-  auto text = decode_base64(blob.substr(prefix.size()), 16 * 1024 * 1024);
+std::string decode_replay(std::string_view payload) {
+  auto text = decode_base64(payload, 16 * 1024 * 1024);
   if (!valid_utf8(text)) throw std::invalid_argument("invalid UTF-8 in replay envelope");
   return text;
 }
@@ -356,14 +354,25 @@ ResponsesRequest translate_responses(const Value& in) {
              {"content", Value::make_owned_string(read_text(content, "input_text"))}}));
       }
     } else if (type == "reasoning") {
-      flush();
-      assistant = true;
-      if (const auto* b = item.find("encrypted_content"); b && !b->is_null())
-        reasoning = unpack(str(item, "encrypted_content"), reasoning_prefix);
+      if (const auto* status = item.find("status"); status && status->as_string() == "incomplete")
+        continue;
+      const auto* encrypted = item.find("encrypted_content");
+      const auto envelope = encrypted && !encrypted->is_null()
+                                ? str(item, "encrypted_content")
+                                : std::string{};
+      // Opaque reasoning from another provider cannot be replayed. A readable
+      // summary or text, when supplied, can still accompany the assistant turn.
+      std::string replay;
+      if (envelope.starts_with(reasoning_prefix))
+        replay = decode_replay(std::string_view(envelope).substr(reasoning_prefix.size()));
       else if (const auto* c = item.find("content"); c && !c->is_null() && !c->items().empty())
-        reasoning = read_text(*c, "reasoning_text");
-      else if (const auto* s = item.find("summary"))
-        reasoning = read_text(*s, "summary_text");
+        replay = read_text(*c, "reasoning_text");
+      else if (const auto* s = item.find("summary"); s && !s->is_null())
+        replay = read_text(*s, "summary_text");
+      if (replay.empty()) continue;
+      flush();
+      reasoning = std::move(replay);
+      assistant = true;
     } else if (type == "function_call" || type == "custom_tool_call") {
       assistant = true;
       const bool custom = type == "custom_tool_call";
@@ -384,7 +393,10 @@ ResponsesRequest translate_responses(const Value& in) {
            {"content", Value::make_owned_string(read_text(field(item, "output"), "input_text"))}}));
     } else if (type == "compaction") {
       flush();
-      auto summary = unpack(str(item, "encrypted_content"), checkpoint_prefix);
+      const auto envelope = str(item, "encrypted_content");
+      if (!envelope.starts_with(checkpoint_prefix))
+        throw std::invalid_argument("unrecognized DGPP compaction checkpoint");
+      auto summary = decode_replay(std::string_view(envelope).substr(checkpoint_prefix.size()));
       messages.push_back(
           message("user", "Conversation handoff from the preceding context window:\n" + summary));
     } else if (type == "compaction_trigger" && &item == &input.items().back()) {
@@ -545,7 +557,7 @@ void ResponsesOutput::close_text(HttpResponseWriter& w, bool incomplete) {
               ",\"status\":" + json_string(incomplete ? "incomplete" : "completed");
   if (reasoning) {
     item += ",\"type\":\"reasoning\",\"summary\":[]";
-    if (include_reasoning_)
+    if (include_reasoning_ && !incomplete)
       item += ",\"encrypted_content\":" + json_string(std::string(reasoning_prefix) + encode_base64(text_));
   } else {
     const auto fields = "\"item_id\":" + json_string(item_id_) +
