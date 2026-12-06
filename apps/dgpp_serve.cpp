@@ -2175,7 +2175,7 @@ int main(int argc, char** argv) {
       "    snapshot arena per rank (slots = X GiB / one session's state);\n"
       "    [--no-prefix-cache] turns it off; every rank takes rank 0's slot\n"
       "    count from the warm record\n"
-      "  admission (M6 6d): [--admission full|grow (default full)]\n"
+      "  admission (M6 6d): [--admission full|grow|park (default full)]\n"
       "    [--admission-window N (default 256)]: grow reserves prompt + N\n"
       "    tokens, grows at tick top, and sheds the youngest request\n"
       "    (finish_reason length) when the pool runs out; every rank takes\n"
@@ -3583,8 +3583,13 @@ int main(int argc, char** argv) {
                    dgpp::kSampleMaxCandidates, sampling_candidates);
     return 2;
   }
-  if (admission_mode != "full" && admission_mode != "grow") {
-    DGPP_LOG_ERROR("--admission must be full or grow, got '{}'", admission_mode);
+  if (admission_mode != "full" && admission_mode != "grow" && admission_mode != "park") {
+    DGPP_LOG_ERROR("--admission must be full, grow or park, got '{}'", admission_mode);
+    return 2;
+  }
+  if (admission_mode == "park" && (!nvme_cache || !decode_graph || world < 2 ||
+                                   (max_concurrency > 1 && (!compact_batches || mtp_schedule || !dflash_dir.empty())))) {
+    DGPP_LOG_ERROR("park admission requires the NVMe cache and compact fabric graph decoding");
     return 2;
   }
   try {
@@ -3752,6 +3757,8 @@ int main(int argc, char** argv) {
     loop_options.guidance = loop_guidance;
     loop_options.strength = loop_guidance_strength;
     const dgpp::ModelArchitecture arch = dgpp::detect_architecture_file(ckpt);
+    if (admission_mode == "park" && !dgpp::uses_qwen4_engine(arch))
+      throw std::invalid_argument("park admission on fabric graphs requires the Qwen4 engine");
     // Qwen4 publishes its BPE JSON and Jinja template in tokenizer-compat.
     const fs::path tokenizer_dir = arch == dgpp::ModelArchitecture::Qwen4Moe
         ? fs::path(ckpt) / "tokenizer-compat" : fs::path(ckpt);
@@ -4341,9 +4348,11 @@ int main(int argc, char** argv) {
     knobs.max_connections = max_connections;
     knobs.queue_limit = queue_limit;
     knobs.admission_gather_ms = admission_gather_ms;
-    knobs.admission.mode = admission_mode == "grow"
-                               ? dgpp::sched::AdmissionPolicy::Mode::kGrowOnDemand
-                               : dgpp::sched::AdmissionPolicy::Mode::kFullReserve;
+    if (admission_mode == "park") {
+      knobs.admission.mode = dgpp::sched::AdmissionPolicy::Mode::kParkOnPressure;
+    } else if (admission_mode == "grow") {
+      knobs.admission.mode = dgpp::sched::AdmissionPolicy::Mode::kGrowOnDemand;
+    }
     knobs.admission.window_tokens = admission_window;
     knobs.admission.prefill_budget_tokens = prefill_budget_tokens;
     knobs.admission.prefill_idle_budget_tokens = prefill_idle_budget_tokens;

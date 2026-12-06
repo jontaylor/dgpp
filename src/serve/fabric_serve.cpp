@@ -1050,7 +1050,7 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (!(s.lookup_nmin >= 1 && s.lookup_nstrong >= s.lookup_nmin && s.lookup_agree >= 0))
       throw std::runtime_error("worker settings: lookup thresholds must satisfy 1 <= lkn <= lks");
     if (s.world < 2 || s.max_concurrency < 1 || s.kv_capacity < 1 ||
-        (s.admission != "full" && s.admission != "grow") ||
+        (s.admission != "full" && s.admission != "grow" && s.admission != "park") ||
         !latent_format_from_string(s.kv_dtype) ||
         (s.ngram_table != "resident" && s.ngram_table != "mmap") ||
         (s.dense_weights != "checkpoint" && s.dense_weights != "fp8") ||
@@ -1074,7 +1074,7 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (const dgpp::minijson::Value* adm = v.find("adm")) {
       const dgpp::minijson::Value& win = field(v, "win", "warm");
       if (!adm->is_number() || !win.is_number() || adm->as_int() < 0 ||
-          adm->as_int() > 1 || win.as_int() < 1)
+          adm->as_int() > static_cast<int>(sched::AdmissionPolicy::Mode::kParkOnPressure) || win.as_int() < 1)
         throw std::runtime_error("journal: warm record with a bad admission policy");
       rec.has_admission = true;
       rec.admission.mode =

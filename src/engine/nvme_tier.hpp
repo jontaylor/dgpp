@@ -320,6 +320,18 @@ class NvmeTier {
     return out;
   }
 
+  void transfer_live_blocks(uint64_t op, const int32_t* blocks, const std::vector<int64_t>& pages, bool restore) {
+    Job job;
+    job.op = op;
+    job.restore = restore;
+    for (size_t i = 0; i < pages.size(); ++i) {
+      if (blocks[i] < 0 || pages[i] < 0 || pages[i] >= pages_)
+        throw std::logic_error("live transfer outside the pool or slab");
+      job.blocks.emplace_back(blocks[i], pages[i]);
+    }
+    jobs_.push_front(std::move(job));
+  }
+
   void spill_begin(const sched::SchedulerEngine::DiskSpill& spill) {
     if (!arena_->filled(spill.slot)) throw std::logic_error("NvmeTier: spilling an empty arena slot");
     const auto& meta = arena_->meta(spill.slot);
@@ -910,7 +922,7 @@ class NvmeTier {
     jobs_.pop_front();
     job.seq = ++job_seq_;
     job.block_slices = (static_cast<int64_t>(job.blocks.size()) + per_chunk_ - 1) / per_chunk_;
-    job.blob_slices = (blob_pages_ + per_chunk_ - 1) / per_chunk_;
+    job.blob_slices = job.blob_page < 0 ? 0 : (blob_pages_ + per_chunk_ - 1) / per_chunk_;
     const int64_t ids_slices = job.restore ? 0 : (job.ids_pages + per_chunk_ - 1) / per_chunk_;
     job.slices = job.block_slices + job.blob_slices + ids_slices;
     job.next_slice = 0;
@@ -943,7 +955,8 @@ class NvmeTier {
     else
       DGPP_LOG_INFO("rank {}: NVMe cache {} op {} done in {:.1f} ms ({} blocks, {:.1f} MiB)", cfg_.rank,
                     job.restore ? "restore" : "spill", job.op, ms, job.blocks.size(),
-                    static_cast<double>((job.blocks.size() + static_cast<size_t>(blob_pages_)) * page_bytes_) /
+                    static_cast<double>((job.blocks.size() + static_cast<size_t>(job.blob_page < 0 ? 0 : blob_pages_) +
+                                         static_cast<size_t>(job.ids_pages)) * page_bytes_) /
                         (1024.0 * 1024.0));
     {
       std::lock_guard<std::mutex> lock(mutex_);

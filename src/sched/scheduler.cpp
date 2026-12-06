@@ -70,6 +70,7 @@ const char* reason_name(Scheduler::Result::Reason r) {
     case Scheduler::Result::Reason::kEos: return "eos";
     case Scheduler::Result::Reason::kSteps: return "steps";
     case Scheduler::Result::Reason::kCancelled: return "cancelled";
+    case Scheduler::Result::Reason::kStorageError: return "live KV storage failure";
     case Scheduler::Result::Reason::kPoolExhausted: return "pool exhausted";
     default: return "none";
   }
@@ -152,6 +153,9 @@ Scheduler::Scheduler(SchedulerEngine* engine,
     DGPP_LOG_WARN("sched: the NVMe cache is configured but the prefix cache is off — the cold tier stays off");
     disk_info_ = SchedulerEngine::DiskInfo{};
   }
+  if (policy_.mode == AdmissionPolicy::Mode::kParkOnPressure &&
+      (!disk_info_.enabled || !engine_->supports_parking() || prefix_info_.block_tokens <= 0))
+    throw std::invalid_argument("park admission requires a live KV parking engine and a configured disk tier");
   if (disk_info_.enabled) {
     if (disk_info_.pages <= 0 || disk_info_.page_bytes == 0 || disk_info_.blob_pages <= 0)
       throw std::invalid_argument("Scheduler: the engine's cold tier reports an empty slab");
@@ -193,7 +197,7 @@ bool Scheduler::is_eos(int32_t token) const {
 
 int64_t Scheduler::initial_reserve_tokens(const SchedulerRequest& spec) const {
   const int64_t full = reserve_tokens(spec);
-  if (policy_.mode != AdmissionPolicy::Mode::kGrowOnDemand) return full;
+  if (policy_.mode == AdmissionPolicy::Mode::kFullReserve) return full;
   // The window, never less than one step's width plus the pending token
   // (a step writes at most max_tokens_per_step rows past the KV's end).
   const int64_t headroom =
@@ -213,11 +217,11 @@ int Scheduler::youngest_active_after(int arrival) const {
 }
 
 void Scheduler::grow_reservations() {
-  if (policy_.mode != AdmissionPolicy::Mode::kGrowOnDemand) return;
+  if (policy_.mode == AdmissionPolicy::Mode::kFullReserve) return;
   const int64_t width = engine_->max_tokens_per_step();
   for (size_t i = 0; i < requests_.size(); ++i) {  // arrival order = priority
     Request& r = requests_[i];
-    if (r.state != State::kActive) continue;
+    if (r.state != State::kActive && r.state != State::kWaitingGrowth) continue;
     const int64_t prompt = static_cast<int64_t>(r.spec.prompt.size());
     const int64_t full = prompt + r.spec.max_steps;
     // The KV holds prompt + steps_done - 1 tokens (the last pick is pending);
@@ -237,7 +241,28 @@ void Scheduler::grow_reservations() {
       const int64_t free_blocks =
           engine_->pool_blocks_total() - engine_->pool_blocks_in_use();
       if (fits) {
+        if (r.state == State::kWaitingGrowth) engine_->pause_decode(r.slot, false);
+        r.park_write_failed = false;
+        r.state = State::kActive;
         if (engine_->reservation_blocks(target) - held > free_blocks) target = need;
+        break;
+      }
+      if (policy_.mode == AdmissionPolicy::Mode::kParkOnPressure) {
+        // A suspended decoder retains its slot. Drop optional snapshot refs
+        // so they cannot pin an entire history after the live table is freed.
+        if (r.attach_entry >= 0) {
+          cache_.detach(r.attach_entry);
+          r.attach_entry = -1;
+          continue;
+        }
+        if (r.rolling_slot >= 0) {
+          free_arena_slot(r.rolling_slot);
+          r.rolling_slot = -1;
+          r.rolling_position = -1;
+          continue;
+        }
+        if (r.state == State::kActive) engine_->pause_decode(r.slot, true);
+        r.state = State::kWaitingGrowth;
         break;
       }
       // No evictable cache remains and even the minimum does not fit: the
@@ -265,6 +290,95 @@ void Scheduler::grow_reservations() {
         "{}/{} blocks in use)",
         r.spec.id, target, engine_->reservation_blocks(target),
         engine_->pool_blocks_in_use(), engine_->pool_blocks_total());
+  }
+}
+
+bool Scheduler::parking_pending() const {
+  if (policy_.mode != AdmissionPolicy::Mode::kParkOnPressure) return false;
+  return std::any_of(requests_.begin(), requests_.end(), [](const Request& r) {
+    return r.state == State::kWaitingGrowth || r.state == State::kParking ||
+           r.state == State::kParked || r.state == State::kRestoring;
+  });
+}
+
+void Scheduler::begin_live_transfer(Request& r, bool restore) {
+  DiskOp op;
+  op.op = next_disk_op_++;
+  op.restore = restore;
+  op.live_transfer = true;
+  op.slot = r.slot;
+  op.id = r.spec.id;
+  op.position = static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
+  engine_->transfer_live_blocks(op.op, r.slot, r.park_pages, restore);
+  r.state = restore ? State::kRestoring : State::kParking;
+  cache_.note(restore ? 14 : 13, op.op, static_cast<uint64_t>(op.position));
+  emit_prefix(r.spec.id, restore ? "resume_begin" : "park_begin", op.position, r.slot);
+  disk_ops_.push_back(std::move(op));
+}
+
+void Scheduler::schedule_parking() {
+  if (!parking_pending() || !disk_ops_.empty()) return;
+  // Let existing readers and decoders drain. Resume the oldest suspended
+  // request when its working set plus another growth window actually fits.
+  Request* oldest = nullptr;
+  for (Request& r : requests_)
+    if (r.state == State::kParked && (!oldest || r.park_order < oldest->park_order)) oldest = &r;
+  if (oldest) {
+    Request& r = *oldest;
+    const int64_t used = static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done;
+    const int64_t target = std::min(reserve_tokens(r.spec),
+        used + std::max<int64_t>(policy_.window_tokens, engine_->max_tokens_per_step()));
+    if (ensure_free_blocks(engine_->reservation_blocks(target), r.spec.id)) {
+      engine_->reserve(r.slot, target);
+      r.reserved_tokens = target;
+      begin_live_transfer(r, true);
+      return;
+    }
+  }
+
+  // When several decoders reach their windows together, keep the oldest
+  // resident. The replicated request order determines the victim on both ranks.
+  for (auto it = requests_.rbegin(); it != requests_.rend(); ++it) {
+    Request& r = *it;
+    if (r.state != State::kWaitingGrowth || r.park_write_failed) continue;
+    const int64_t position = static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
+    const int64_t pages = (position + prefix_info_.block_tokens - 1) / prefix_info_.block_tokens;
+    bool evicted = false;
+    while (disk_.pages_total() - disk_.pages_used() < pages) {
+      int memory = -1;
+      const int victim = disk_.evict_lru(&memory);
+      if (victim < 0) break;
+      drop_disk_link(memory, victim);
+      evicted = true;
+    }
+    if (evicted) persist_disk_index();
+    r.park_pages = disk_.take_private_pages(pages);
+    if (r.park_pages.empty()) {
+      // A live peer can still release pages or KV. If all are blocked,
+      // report a storage failure on this request and let its peers continue.
+      const bool draining = std::any_of(requests_.begin(), requests_.end(), [](const Request& peer) {
+        return peer.state == State::kActive || peer.state == State::kPrefilling;
+      });
+      if (!draining) retire(static_cast<int>(&r - requests_.data()), Result::Status::kDone, Result::Reason::kStorageError);
+      return;
+    }
+    r.park_order = next_park_order_++;
+    begin_live_transfer(r, false);
+    return;
+  }
+  // A failed write leaves the original KV intact. Give every peer a chance
+  // to drain or park. If every remaining resident decoder is blocked after
+  // write failures, return one explicit error so the others can progress.
+  const bool draining = std::any_of(requests_.begin(), requests_.end(), [](const Request& r) {
+    return r.state == State::kActive || r.state == State::kPrefilling;
+  });
+  if (!draining) {
+    for (size_t i = requests_.size(); i-- > 0;) {
+      if (requests_[i].state == State::kWaitingGrowth && requests_[i].park_write_failed) {
+        retire(static_cast<int>(i), Result::Status::kDone, Result::Reason::kStorageError);
+        break;
+      }
+    }
   }
 }
 
@@ -429,6 +543,7 @@ bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
 }
 
 int Scheduler::next_admissible() {
+  if (parking_pending()) return -1;
   for (size_t i = 0; i < requests_.size(); ++i) {
     if (requests_[i].state != State::kQueued) continue;
     // A request waiting on the cold tier's restore of its deepest state
@@ -1319,6 +1434,7 @@ bool Scheduler::append_token(int arrival, int32_t token,
 void Scheduler::retire(int arrival, Result::Status status,
                        Result::Reason reason) {
   Request& r = requests_[static_cast<size_t>(arrival)];
+  disk_.free_private_pages(r.park_pages);
   if (r.slot >= 0) engine_->prefill_monitor()->finish(r.slot);
   if (r.state == State::kPrefilling)
     prefill_request_ms_ += std::chrono::duration<double, std::milli>(
@@ -1619,7 +1735,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   // that arrived during a 5-minute prefill rode out the whole tick.
   for (size_t i = 0; i < requests_.size(); ++i) {
     Request& r = requests_[i];
-    if (r.state == State::kTerminal) continue;
+    if (r.state == State::kTerminal || r.state == State::kParking || r.state == State::kRestoring) continue;
     if (r.cancel_requested)
       retire(static_cast<int>(i), Result::Status::kCancelled,
              Result::Reason::kCancelled);
@@ -1630,6 +1746,8 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   // admission or step — the step below never writes past a reservation,
   // and every rank grows or sheds the same requests at the same quantum.
   grow_reservations();
+  schedule_parking();
+  const bool admission_paused = parking_pending();
   mixed_stepped_.clear();
   // The cold tier (issue #26): the tier's next slice of device work on the
   // model stream, then the queued spills, up to the op bound, at this same
@@ -1700,7 +1818,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
     for (size_t i = 0; i < requests_.size(); ++i) {
       if (requests_[i].state == State::kPrefilling) {
         ++readers;
-      } else if (requests_[i].state == State::kQueued && open_slots > 0 && requests_[i].restore_op == 0 &&
+      } else if (!admission_paused && requests_[i].state == State::kQueued && open_slots > 0 && requests_[i].restore_op == 0 &&
                  !requests_[i].restore_blocked && needs_chunked_prefill(static_cast<int>(i), budget)) {
         ++readers;
         --open_slots;
@@ -1748,7 +1866,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
       int64_t free_blocks =
           engine_->pool_blocks_total() - engine_->pool_blocks_in_use();
       for (size_t i = 0; i < requests_.size(); ++i) {
-        if (open_slots <= 0 || inflight.size() + begins.size() >= max_advances) break;
+        if (admission_paused || open_slots <= 0 || inflight.size() + begins.size() >= max_advances) break;
         if (requests_[i].state != State::kQueued) continue;
         // A request waiting on the cold tier's restore (issue #26), or on the
         // ops that block it, does not begin cold: its deepest state is on
@@ -1964,7 +2082,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
     // The cold tier (issue #26): a queued request waiting on a restore, or
     // an op whose commit has not landed, is work the next record brings;
     // nothing to do THIS tick is not a deadlock.
-    if (!disk_ops_.empty()) return false;
+    if (admission_paused || !disk_ops_.empty() || !has_pending()) return false;
     // No admission, no step, work remaining. With any active request
     // the rotation always yields one, so this is the admission
     // deadlock: the queue cannot fit the pool ever (its head's
@@ -1991,10 +2109,14 @@ void Scheduler::run_to_completion() {
 
 Scheduler::Meters Scheduler::meters() const {
   Meters m;
+  m.parks_completed = parks_completed_;
+  m.resumes_completed = resumes_completed_;
   for (const Request& r : requests_) {
+    if (r.state == State::kParked || r.state == State::kRestoring) ++m.parked;
     if (r.state == State::kActive) ++m.active;
     else if (r.state == State::kPrefilling) { ++m.active; ++m.prefilling; }
     else if (r.state == State::kQueued) ++m.queued;
+    else if (r.state != State::kTerminal) ++m.active;
     m.record_tokens +=
         static_cast<int64_t>(r.spec.prompt.size() + r.generated.size());
   }
@@ -2249,7 +2371,7 @@ void Scheduler::want_spill(int entry, const std::string& id) {
 }
 
 void Scheduler::start_spills() {
-  if (!disk_.enabled()) return;
+  if (!disk_.enabled() || parking_pending()) return;
   while (!disk_wanted_.empty() && static_cast<int>(disk_ops_.size()) < disk_info_.max_ops) {
     const DiskWant want = disk_wanted_.front();
     disk_wanted_.erase(disk_wanted_.begin());
@@ -2262,7 +2384,7 @@ void Scheduler::start_spills() {
 }
 
 void Scheduler::start_restores() {
-  if (!disk_.enabled()) return;
+  if (!disk_.enabled() || parking_pending()) return;
   // Every admission path — the one-shot of next_admissible, the chunked
   // begin, the group — reads the queue after this, so a request whose
   // deepest usable state is on disk is already waiting on its restore (or
@@ -2428,6 +2550,34 @@ void Scheduler::apply_disk_commits(const std::vector<DiskCommit>& commits) {
                                ", which this rank never started — scheduler divergence");
     const DiskOp o = std::move(*it);
     disk_ops_.erase(it);
+    if (o.live_transfer) {
+      const int arrival = slots_.at(static_cast<size_t>(o.slot));
+      Request& r = requests_.at(static_cast<size_t>(arrival));
+      if (r.spec.id != o.id || r.state != (o.restore ? State::kRestoring : State::kParking))
+        throw std::logic_error("live KV commit does not match its owner");
+      if (!c.ok && !o.restore) {
+        disk_.free_private_pages(r.park_pages);
+        r.state = State::kWaitingGrowth;
+        r.park_write_failed = true;
+        DGPP_LOG_WARN("sched: parking write failed for '{}'; its KV remains resident", o.id);
+      } else if (!c.ok) {
+        DGPP_LOG_ERROR("sched: live KV {} failed for request '{}' on a rank", o.restore ? "read" : "write", o.id);
+        retire(arrival, Result::Status::kDone, Result::Reason::kStorageError);
+      } else if (o.restore) {
+        disk_.free_private_pages(r.park_pages);
+        engine_->pause_decode(r.slot, false);
+        r.state = State::kActive;
+        ++resumes_completed_;
+        emit_prefix(r.spec.id, "resumed", o.position, r.slot);
+      } else {
+        engine_->release_live_blocks(r.slot);
+        r.reserved_tokens = 0;
+        r.state = State::kParked;
+        ++parks_completed_;
+        emit_prefix(r.spec.id, "parked", o.position, r.slot);
+      }
+      continue;
+    }
     if (!o.restore) {
       // A busy entry is never evicted, so the memory record is still the one
       // the spill copied.

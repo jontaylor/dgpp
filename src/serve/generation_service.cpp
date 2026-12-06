@@ -2972,9 +2972,13 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
   out.counter("dgpp_requests_rejected_total", "400-class refusals.", st.rejects_bad);
   out.counter("dgpp_tool_calls_total", "Parsed tool calls returned.", st.tool_calls_out);
   out.counter("dgpp_reservations_grown_total", "Grow-on-demand reservation growth events.", m.reservations_grown);
+  out.gauge("dgpp_parked_requests", "Decoding requests parked on NVMe or being restored.",
+            static_cast<int64_t>(m.parked));
+  out.counter("dgpp_parks_completed_total", "Completed live KV parks.", m.parks_completed);
+  out.counter("dgpp_resumes_completed_total", "Completed live KV resumes.", m.resumes_completed);
   {
     static constexpr const char* kReason[Stats::kReasons] = {"none", "eos", "length", "cancelled", "pool_exhausted",
-                                                              "stop"};
+                                                              "stop", "kv_storage_error"};
     for (int i = 0; i < Stats::kReasons; ++i)
       out.counter("dgpp_request_finished_total", "Retired requests (choices) by scheduler reason.", st.finished[i],
                   std::string("reason=\"") + kReason[i] + "\"");
@@ -3123,6 +3127,12 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
   }
   std::string out = "{\"scheduler\":{\"active\":";
   append_json_int(&out, m.active);
+  out.append(",\"parked\":");
+  append_json_int(&out, m.parked);
+  out.append(",\"parks_completed\":");
+  append_json_int(&out, m.parks_completed);
+  out.append(",\"resumes_completed\":");
+  append_json_int(&out, m.resumes_completed);
   out.append(",\"queued\":");
   append_json_int(&out, m.queued);
   out.append(",\"terminal\":");
@@ -3963,6 +3973,8 @@ void GenerationService::on_retire(const std::string& id,
       }
       r->done = true;
       r->reason = result.reason;
+      if (result.reason == Scheduler::Result::Reason::kStorageError)
+        r->generation_error = "Live request KV storage failed on a serving rank";
       {
         const auto now = std::chrono::steady_clock::now();
         observe_token_pass(*r, now);
@@ -4265,7 +4277,8 @@ void GenerationService::pump_records() {
                 ? "the server is shutting down; retry on another instance"
                 : "the server is shutting down — this response is "
                   "incomplete; retry on another instance";
-        const char* code = !r->generation_error.empty() ? "invalid_tool_output" : failed ? "engine_failure"
+        const char* code = r->reason == Scheduler::Result::Reason::kStorageError ? "kv_storage_error"
+                           : !r->generation_error.empty() ? "invalid_tool_output" : failed ? "engine_failure"
                            : shutdown ? "server_shutdown"
                                       : "overloaded";
         if (g.ended) {

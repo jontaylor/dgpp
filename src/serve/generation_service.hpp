@@ -414,7 +414,7 @@ class GenerationService : public HttpHandler,
     prom::Histogram prompt_tokens{prom::token_buckets()};
     prom::Histogram generation_tokens{prom::token_buckets()};
     // Retired requests by scheduler reason (Scheduler::Result::Reason).
-    static constexpr int kReasons = 6;
+    static constexpr int kReasons = 7;
     uint64_t finished[kReasons] = {};
   };
   Stats stats() const;

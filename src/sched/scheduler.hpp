@@ -494,6 +494,15 @@ class SchedulerEngine {
     int64_t ids_page = -1;
     int ids_pages = 0;
   };
+  // A parked slot retains all non-paged state, including pending tokens, RNG,
+  // grammar and speculative state. Journaled completion owns the KV handoff.
+  virtual bool supports_parking() const { return false; }
+  virtual void pause_decode(int, bool) {}
+  virtual void transfer_live_blocks(uint64_t, int, const std::vector<int64_t>&, bool) {
+    throw std::logic_error("live KV parking unsupported");
+  }
+  virtual void release_live_blocks(int) { throw std::logic_error("live KV parking unsupported"); }
+
   virtual void disk_spill_begin(const DiskSpill& spill) {
     (void)spill;
     throw std::logic_error("SchedulerEngine: this engine has no cold tier");
@@ -645,7 +654,7 @@ class SchedulerObserver;
 // everyone runs long (preemption by recompute — vLLM's answer — waits on a
 // prefill fast enough to re-read a partial answer).
 struct AdmissionPolicy {
-  enum class Mode : int { kFullReserve = 0, kGrowOnDemand = 1 };
+  enum class Mode : int { kFullReserve = 0, kGrowOnDemand = 1, kParkOnPressure = 2 };
   Mode mode = Mode::kFullReserve;
   int window_tokens = 256;  // grow: the initial headroom and the growth step
   int prefill_budget_tokens = 0;  // 0: monolithic; otherwise total prefill tokens per tick
@@ -692,6 +701,7 @@ struct AdmissionPolicy {
   }
   bool operator!=(const AdmissionPolicy& o) const { return !(*this == o); }
   static const char* name(Mode m) {
+    if (m == Mode::kParkOnPressure) return "park";
     return m == Mode::kGrowOnDemand ? "grow" : "full";
   }
 };
@@ -702,7 +712,7 @@ class Scheduler {
     enum class Status : int { kQueued, kActive, kDone, kCancelled };
     // kStop: the service's stop string matched — a natural end
     // for the client (finish_reason "stop"), journaled like a cancel.
-    enum class Reason : int { kNone, kEos, kSteps, kCancelled, kPoolExhausted, kStop };
+    enum class Reason : int { kNone, kEos, kSteps, kCancelled, kPoolExhausted, kStop, kStorageError };
     Status status = Status::kQueued;
     Reason reason = Reason::kNone;
     int slot = -1;          // engine slot used; -1 while queued
@@ -712,6 +722,8 @@ class Scheduler {
 
   // The /v1/metrics snapshot.
   struct Meters {
+    int parked = 0;
+    int64_t parks_completed = 0, resumes_completed = 0;
     int active = 0;        // requests with an open engine slot
     int prefilling = 0;    // subset of active, not yet eligible for decode
     int queued = 0;        // admitted-not, waiting on slots/budget
@@ -926,7 +938,9 @@ class Scheduler {
   Meters meters() const;
 
  private:
-  enum class State : int { kQueued, kActive, kTerminal, kPrefilling };
+  enum class State : int {
+    kQueued, kActive, kTerminal, kPrefilling, kWaitingGrowth, kParking, kParked, kRestoring
+  };
 
   struct Request {
     SchedulerRequest spec;
@@ -935,6 +949,9 @@ class Scheduler {
     uint64_t prefill_tick = 0;  // readers begun together may finish as one group
     uint64_t decode_epoch = 0;
     int slot = -1;
+    std::vector<int64_t> park_pages;
+    uint64_t park_order = 0;
+    bool park_write_failed = false;
     int steps_done = 0;
     // Tokens of the current step's batch still unapplied when a token is
     // applied: a retire with step_tail > 0 dropped the rest of a multi-
@@ -1077,6 +1094,11 @@ class Scheduler {
   // past its reservation grows it, evicting LRU unattached cache entries
   // before shedding the youngest if the pool cannot cover even the minimum.
   void grow_reservations();
+  void schedule_parking();
+  void begin_live_transfer(Request& r, bool restore);
+  bool parking_pending() const;
+  uint64_t next_park_order_ = 1;
+  int64_t parks_completed_ = 0, resumes_completed_ = 0;
   int youngest_active_after(int arrival) const;
   int free_slot() const;
   // The LRU unattached cache entries give way to a request that needs their
@@ -1201,6 +1223,7 @@ class Scheduler {
   struct DiskOp {
     uint64_t op = 0;
     bool restore = false;
+    bool live_transfer = false;
     int disk_entry = -1;
     int memory_entry = -1;   // spill: the memory entry copied
     int slot = -1;           // the arena slot involved

@@ -353,6 +353,21 @@ class FakeEngine : public SchedulerEngine {
     b.mtp_position = position;
     return b;
   }
+  bool supports_parking() const override { return true; }
+  void transfer_live_blocks(uint64_t op, int req, const std::vector<int64_t>& pages, bool restore) override {
+    const auto& live = live_.at(req);
+    require(static_cast<int64_t>(pages.size()) == blocks_for_tokens(live.prompt_tokens + live.returned - 1),
+            "parking must cover the committed tokens, including the partial block");
+    require(static_cast<int64_t>(pages.size()) <= live.held_blocks, "source or destination lacks reservation");
+    ops_.push_back(std::string(restore ? "READ:" : "WRITE:") + std::to_string(req));
+    disk_pending_.push_back({op, disk_latency_, !disk_fail_next_});
+    disk_fail_next_ = false;
+  }
+  void release_live_blocks(int req) override {
+    live_.at(req).held_blocks = 0;
+    live_.at(req).parked = true;
+    ops_.push_back("PARK:" + std::to_string(req));
+  }
   void disk_spill_begin(const dgpp::sched::SchedulerEngine::DiskSpill& sp) override {
     require(pinned_.count(sp.slot) != 0, "fake: spill of an empty arena slot");
     ops_.push_back("DS:" + std::to_string(sp.op) + ":" + std::to_string(sp.slot));
@@ -465,6 +480,7 @@ class FakeEngine : public SchedulerEngine {
     require(blocks_for_tokens(tokens) >= live.held_blocks,
             "fake: a reservation shrank");
     live.held_blocks = blocks_for_tokens(tokens);
+    live.parked = false;
   }
 
   std::vector<int32_t> step(int req) override {
@@ -510,7 +526,7 @@ class FakeEngine : public SchedulerEngine {
   void close(int req) override {
     require(live_.count(req) != 0,
             "fake: close on unopened slot " + std::to_string(req));
-    require(live_[req].held_blocks > 0,
+    require(live_[req].held_blocks > 0 || live_[req].parked,
             "fake: close with no reservation on slot " +
                 std::to_string(req) + " (double close?)");
     live_.erase(req);
@@ -527,6 +543,7 @@ class FakeEngine : public SchedulerEngine {
   };
   struct Live {
     Episode episode;
+    bool parked = false;
     int64_t held_blocks = 0;
     int64_t prompt_tokens = 0;
     size_t next_step = 0;
@@ -1982,6 +1999,121 @@ std::vector<int32_t> long_script(int n) {
   std::vector<int32_t> t;
   for (int i = 0; i < n; ++i) t.push_back(3 + (i % 5));  // never kEos
   return t;
+}
+
+DGPP_TEST(scheduler_privateKvParkingWaitsForCommitAndRestoresAheadOfNewAdmissions) {
+  for (int fault = 0; fault < 4; ++fault) {
+    FakeEngine engine(3, 6, 4, 2);
+    engine.set_prefix_arena(4, 4);
+    engine.set_disk(64, 1, 0, 4);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.mode = dgpp::sched::AdmissionPolicy::Mode::kParkOnPressure;
+    policy.window_tokens = 4;
+    Scheduler sched(&engine, {kEos}, 0, policy);
+    for (int slot = 0; slot < 3; ++slot) {
+      engine.arm(slot, long_script(12), 12);
+      engine.arm(slot, long_script(12), 12);
+    }
+    const auto submit = [&](const char* id) {
+      auto r = make_request(id, 4, 12);
+      r.no_cache = true;
+      sched.submit(std::move(r));
+    };
+    submit("a");
+    submit("b");
+    bool submitted = false, committed = false;
+    std::string parked_id;
+    if (fault == 1) engine.fail_next_disk_op();
+    for (int tick = 0; sched.has_pending() && tick < 200; ++tick) {
+      for (const auto& c : sched.poll_disk_completions()) sched.apply_disk_commits({{c.op, c.ok}});
+      sched.tick();
+      const std::string ops = engine.op_stream();
+      if (!submitted && ops.find("WRITE:") != std::string::npos) {
+        const int slot = ops.at(ops.find("WRITE:") + 6) - '0';
+        parked_id = slot == 0 ? "a" : "b";
+        require(ops.find("PARK:") == std::string::npos, "KV released before the journal commit");
+        if (fault == 2) sched.cancel(parked_id);
+        if (fault == 3) engine.fail_next_disk_op();
+        submit("c");
+        submitted = true;
+      }
+      if (ops.find("READ:") != std::string::npos) committed = true;
+      if (submitted && !committed && (fault == 0 || fault == 3))
+        require(engine.op_stream().find("P:2:") == std::string::npos, "new request bypassed the suspended one");
+      require(engine.pool_blocks_in_use() <= engine.pool_blocks_total(), "parking exceeded physical capacity");
+    }
+    require(submitted && !sched.has_pending(), "the pressure workload must park and drain");
+    require((fault != 0 && fault != 3) || committed, "expected a read from the slab");
+    for (size_t i = 0; i < sched.results().size(); ++i) {
+      const auto& r = sched.results()[i];
+      if (fault >= 2 && ((parked_id == "a" && i == 0) || (parked_id == "b" && i == 1))) {
+        require(r.reason == (fault == 2 ? Scheduler::Result::Reason::kCancelled : Scheduler::Result::Reason::kStorageError),
+                "failed/cancelled transfer must terminate only its owner");
+      } else {
+        const auto expected = long_script(12);
+        require(std::equal(r.generated.begin(), r.generated.end(), expected.begin(), expected.end()),
+                "suspension lost or duplicated output tokens");
+      }
+    }
+    require(engine.pool_blocks_in_use() == 0 && sched.meters().disk_pages_used == 0, "live transfer leaked pages");
+  }
+}
+
+DGPP_TEST(scheduler_tpParkingAtC8AndC16UsesWorldCommitAndExactOutput) {
+  for (int concurrency : {8, 16}) {
+    FakeEngine rank0(concurrency, 5 * concurrency, 8, concurrency);
+    FakeEngine rank1(concurrency, 5 * concurrency, 8, concurrency);
+    for (auto* rank : {&rank0, &rank1}) {
+      rank->set_prefix_arena(4, 8);
+      rank->set_disk(2048, 1, 0, rank == &rank0 ? 1 : 5);
+      for (int slot = 0; slot < concurrency; ++slot) rank->arm(slot, long_script(80), 80);
+    }
+    dgpp::sched::AdmissionPolicy policy;
+    policy.mode = dgpp::sched::AdmissionPolicy::Mode::kParkOnPressure;
+    policy.window_tokens = 32;
+    Scheduler a(&rank0, {kEos}, 0, policy), b(&rank1, {kEos}, 0, policy);
+    for (int i = 0; i < concurrency; ++i) {
+      auto r = make_request(std::to_string(i), 8, 80);
+      r.no_cache = true;
+      a.submit(r);
+      b.submit(r);
+    }
+    int peak = 0;
+    bool injected = false;
+    std::map<uint64_t, bool> awaiting_peer;
+    for (int tick = 0; a.has_pending() && tick < 4000; ++tick) {
+      for (auto c : a.poll_disk_completions()) awaiting_peer.emplace(c.op, c.ok);
+      for (auto c : b.poll_disk_completions()) {
+        const bool ok = awaiting_peer.at(c.op) && c.ok;
+        awaiting_peer.erase(c.op);
+        a.apply_disk_commits({{c.op, ok}});
+        b.apply_disk_commits({{c.op, ok}});
+      }
+      a.tick();
+      b.tick();
+      peak = std::max(peak, a.meters().active);
+      require(rank0.pool_blocks_in_use() <= rank0.pool_blocks_total() &&
+              rank0.pool_blocks_in_use() == rank1.pool_blocks_in_use() &&
+              a.prefix_digest() == b.prefix_digest(), "TP parking diverged");
+      require(a.disk_cache().consistent(), "private pages overlap reusable prefix pages");
+      if (!injected && concurrency == 16 && a.meters().parks_completed > 0) {
+        rank1.fail_next_disk_op();
+        injected = true;
+      }
+    }
+    require(peak == concurrency && !a.has_pending() && !b.has_pending(), "C8/C16 did not drain");
+    require(a.meters().resumes_completed > 0 && a.meters().disk_pages_used == 0 &&
+            rank0.pool_blocks_in_use() == 0 && rank1.pool_blocks_in_use() == 0, "park/resume cleanup");
+    require(rank0.op_stream() == rank1.op_stream(), "TP ranks must publish the same operations");
+    int failed = 0;
+    for (const auto& r : a.results()) {
+      if (r.reason == Scheduler::Result::Reason::kStorageError) { ++failed; continue; }
+      const auto expected = long_script(80);
+      require(std::equal(r.generated.begin(), r.generated.end(), expected.begin(), expected.end()),
+              "concurrent park/resume lost or duplicated output");
+    }
+    require(failed <= (injected ? 1 : 0), "fault affected an unrelated request");
+  }
 }
 
 DGPP_TEST(scheduler_growOnDemand_admitsEarlyGrowsAtTickTopAndShedsTheYoungest) {

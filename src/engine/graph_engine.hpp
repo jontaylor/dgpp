@@ -530,6 +530,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     hop_results_.resize(static_cast<size_t>(slots_));
     live_.assign(static_cast<size_t>(slots_), false);
     reserved_.assign(static_cast<size_t>(slots_), false);
+    paused_.assign(static_cast<size_t>(slots_), false);
     scalar_execs_.assign(static_cast<size_t>(slots_), {{nullptr, nullptr}});
     scalar_parity_.assign(static_cast<size_t>(slots_), 0);
     end_events_.assign(static_cast<size_t>(slots_), {{nullptr, nullptr}});
@@ -1771,6 +1772,38 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   sched::SchedulerEngine::DiskInfo disk_info() const override {
     return tier_ ? tier_->info() : sched::SchedulerEngine::DiskInfo{};
   }
+  bool supports_parking() const override {
+    if constexpr (requires { Model::kLiveKvParking; })
+      return Model::kLiveKvParking && tier_ && (slots_ == 1 || compact_batches());
+    return false;
+  }
+  void pause_decode(int req, bool paused) override {
+    check_live(req, "pause_decode");
+    paused_[static_cast<size_t>(req)] = paused;
+  }
+  void transfer_live_blocks(uint64_t op, int req, const std::vector<int64_t>& pages,
+                            bool restore) override {
+    if constexpr (requires { Model::kLiveKvParking; }) {
+      check_live(req, "transfer_live_blocks");
+      auto& pool = model_->pool();
+      if (!tier_ || !paused_[static_cast<size_t>(req)] ||
+          pages.size() > static_cast<size_t>(pool.request_blocks(req)))
+        throw std::logic_error("graph engine: invalid live KV transfer");
+      tier_->transfer_live_blocks(op, pool.request_table_row(req), pages, restore);
+    } else {
+      sched::SchedulerEngine::transfer_live_blocks(op, req, pages, restore);
+    }
+  }
+  void release_live_blocks(int req) override {
+    if constexpr (requires { Model::kLiveKvParking; }) {
+      check_live(req, "release_live_blocks");
+      drain();
+      model_->pool().release_request_blocks(req, model_->stream());
+      reserved_[static_cast<size_t>(req)] = false;
+    } else {
+      sched::SchedulerEngine::release_live_blocks(req);
+    }
+  }
   sched::SchedulerEngine::DiskBlocks disk_entry_blocks(int slot) const override {
     if (!tier_) throw std::logic_error("graph engine: no cold tier");
     return tier_->entry_blocks(slot);
@@ -2399,6 +2432,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     // attention's guarded gather and the select's short fills).
     model_->session_close(req);
     live_[static_cast<size_t>(req)] = false;
+    paused_[static_cast<size_t>(req)] = false;
     reserved_[static_cast<size_t>(req)] = false;
     pending_[static_cast<size_t>(req)] = -1;
     drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
@@ -2628,9 +2662,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       seen[static_cast<size_t>(req)] = true;
     }
     for (int req = 0; req < slots_; ++req) {
-      if (live_[static_cast<size_t>(req)] != seen[static_cast<size_t>(req)])
+      const auto slot = static_cast<size_t>(req);
+      if ((live_[slot] && !paused_[slot]) != seen[slot])
         throw std::logic_error(
-            "graph engine: a physical replay must include every live slot");
+            "graph engine: a physical replay must include every runnable slot");
     }
   }
 
@@ -4515,6 +4550,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   float* d_draft_conf_ = nullptr;        // device [slots][conf_rows_]: the gathered logits
   std::vector<bool> live_;
   std::vector<bool> reserved_;
+  std::vector<bool> paused_;
   PrefixArena<Model> arena_;  // the prefix cache's snapshot slots (M7)
   std::unique_ptr<NvmeTier<Model>> tier_;  // the NVMe cold tier (issue #26); after the arena
 };

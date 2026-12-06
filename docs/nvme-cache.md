@@ -131,6 +131,25 @@ request wanting the same entry waits on it. If every arena slot is busy with
 a spill, the request waits for a commit to free one rather than prefilling
 cold.
 
+## Park decoding requests under KV pressure
+
+With the NVMe tier enabled, `engine.admission: "park"` lets the Qwen4
+fabric graph engine reserve output space in growing windows. Batches with
+multiple requests require compact graph decoding. When the next decode
+step cannot fit after reclaiming idle prefixes, the scheduler can move
+the request's committed KV blocks to private slab pages. The active slot
+retains its sampling, grammar, and draft state. Every rank confirms the
+write before its KV blocks are released. When space becomes available,
+the oldest parked request restores its blocks and continues decoding.
+
+Parked requests retain their client connection and require the same
+serving processes. The persistent prefix cache keeps completed snapshots
+for later requests and compatible restarts. Prefills that are cancelled
+before their snapshots are published are recomputed on retry. The scheduler
+metrics report `parked`, `parks_completed`, and `resumes_completed`.
+A failed write leaves the request's KV resident. If the request cannot
+continue after a storage failure, the response reports `kv_storage_error`.
+
 ## One decision on every rank
 
 Each rank holds its own shard of the state, but the index of what is on disk

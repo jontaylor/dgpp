@@ -48,6 +48,8 @@ bool DiskCache::consistent(std::string* why) const {
     ++used;
     return true;
   };
+  for (int64_t p = 0; p < cfg_.pages; ++p)
+    if (used_[static_cast<size_t>(p)] == 2 && !take(p, "private live KV")) return false;
   for (size_t i = 0; i < entries_.size(); ++i) {
     const Entry& e = entries_[i];
     if (!e.live) continue;
@@ -187,6 +189,27 @@ void DiskCache::give_page(int64_t page) {
     throw std::logic_error("DiskCache: freeing a page that is not in use");
   used_[static_cast<size_t>(page)] = 0;
   --used_pages_;
+}
+
+std::vector<int64_t> DiskCache::take_private_pages(int64_t count) {
+  std::vector<int64_t> pages;
+  if (count <= 0 || count > free_pages()) return pages;
+  pages.reserve(static_cast<size_t>(count));
+  for (int64_t i = 0; i < count; ++i) {
+    const int64_t page = take_page();
+    used_.at(static_cast<size_t>(page)) = 2;
+    pages.push_back(page);
+  }
+  return pages;
+}
+
+void DiskCache::free_private_pages(std::vector<int64_t>& pages) {
+  for (const int64_t page : pages) {
+    if (used_.at(static_cast<size_t>(page)) != 2)
+      throw std::logic_error("DiskCache: releasing a non-private page");
+    give_page(page);
+  }
+  pages.clear();
 }
 
 int64_t DiskCache::take_run(int64_t n) {

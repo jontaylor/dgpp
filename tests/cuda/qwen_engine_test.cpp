@@ -2235,6 +2235,114 @@ DGPP_TEST(qwen_engines_argmax_head_never_changes_a_transcript) {
   }
 }
 
+DGPP_TEST(qwen_engines_park_resume_compact_mtp2) {
+  char directory[] = "/tmp/dgpp-qwen-park-XXXXXX";
+  require(::mkdtemp(directory) != nullptr, "parking: create scratch directory");
+  const fs::path root(directory);
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code error;
+      fs::remove_all(path, error);
+    }
+  } cleanup{root};
+  const auto cfg = qwenfx::tiny_config();
+  const auto fixture = (root / "fixture").string();
+  qwenfx::write_fixture_for(cfg, fixture);
+  auto buses = start_world(2, 29529);
+  require(buses.size() == 2, "parking: open the TP2 test fabric");
+  ConstructBarrier barrier(2);
+  using Transcript = std::array<std::vector<int32_t>, 3>;
+  std::array<Transcript, 2> outputs;
+  std::array<std::string, 2> errors;
+  const auto run_rank = [&](int rank) {
+    uint16_t* scratch = nullptr;
+    bool arrived = false;
+    try {
+      auto* bus = buses[static_cast<size_t>(rank)].get();
+      BusBoundaryReducer reducer(*bus, wait_timeout_ms());
+      QwenModel model(cfg, fixture, 256, 1024, QwenResidency::Resident, &reducer, rank, 2,
+                      3, /*mtp=*/true);
+      DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
+                                 sizeof(uint16_t) * dgpp::kPickScratchElems(2), cudaHostAllocDefault));
+      arrived = true;
+      barrier.arrive_and_wait();
+      GraphEngineAdapter<QwenModel> graph(&model, bus, rank, 2, scratch, cfg.vocab_size,
+                                          wait_timeout_ms(), 2, nullptr, nullptr, 0, nullptr,
+                                          /*prefix_slots=*/2, /*mtp_depth=*/2, /*compact_batches=*/true);
+      dgpp::sched::SchedulerEngine::DiskEnable disk;
+      disk.slab_path = (root / ("rank" + std::to_string(rank) + ".slab")).string();
+      disk.capacity_bytes = size_t{32} << 20;
+      disk.chunk_bytes = size_t{1} << 20;
+      disk.rank = rank;
+      disk.allow_buffered = true;
+      graph.disk_enable(disk);
+      require(graph.supports_parking(), "parking: compact Qwen graph supports parking");
+      const auto finish = [&](uint64_t op) {
+        for (int i = 0; i < 2000; ++i) {
+          graph.disk_pump();
+          for (const auto& status : graph.disk_poll())
+            if (status.op == op) {
+              require(status.ok, "parking: NVMe transfer failed");
+              return;
+            }
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        throw std::runtime_error("parking: NVMe transfer did not finish");
+      };
+      const auto run = [&](bool offload) {
+        Transcript result;
+        for (int slot = 0; slot < 3; ++slot) {
+          const auto prompt = smoke_tokens(cfg, 73 + slot, 92 + slot);
+          result[slot].push_back(graph.prefill(slot, prompt));
+          graph.reserve(slot, static_cast<int64_t>(prompt.size()) + 48);
+        }
+        const auto step = [&](const std::vector<int>& slots) {
+          const auto batches = graph.step_batch(slots);
+          for (size_t i = 0; i < slots.size(); ++i)
+            result[slots[i]].insert(result[slots[i]].end(), batches[i].begin(), batches[i].end());
+        };
+        step({0, 1, 2});
+        step({0, 1, 2});
+        graph.pause_decode(1, true);
+        const int64_t position = model.session_position(1);
+        std::vector<int64_t> pages(static_cast<size_t>(model.kv_blocks_for_tokens(position)));
+        for (size_t i = 0; i < pages.size(); ++i) pages[i] = static_cast<int64_t>(i);
+        if (offload) {
+          graph.transfer_live_blocks(1, 1, pages, false);
+          finish(1);
+          graph.release_live_blocks(1);
+          require(model.pool().request_blocks(1) == 0, "parking: release the live table");
+        }
+        for (int pass = 0; pass < 4; ++pass) step({0, 2});
+        require(model.session_position(1) == position, "parking: skipped slot did not advance");
+        if (offload) {
+          graph.reserve(1, position + 40);
+          graph.transfer_live_blocks(2, 1, pages, true);
+          finish(2);
+        }
+        graph.pause_decode(1, false);
+        for (int pass = 0; pass < 6; ++pass) step({0, 1, 2});
+        for (int slot = 0; slot < 3; ++slot) graph.close(slot);
+        require(graph.pool_blocks_in_use() == 0, "parking: all blocks returned");
+        return result;
+      };
+      const auto expected = run(false);
+      outputs[rank] = run(true);
+      require(outputs[rank] == expected, "parking: MTP transcript changed after restoring the parked slot");
+    } catch (const std::exception& e) {
+      errors[rank] = e.what();
+      if (!arrived) barrier.arrive_and_wait();
+    }
+    if (scratch) cudaFreeHost(scratch);
+  };
+  std::thread rank0(run_rank, 0);
+  run_rank(1);
+  rank0.join();
+  for (const auto& error : errors) require(error.empty(), error);
+  require(outputs[0] == outputs[1], "parking: TP2 ranks diverged");
+}
+
 int main() {
   if (const char* tile = std::getenv("DGPP_TEST_QWEN_PREFILL_TILE"); tile && tile[0] == '1')
     dgpp::QwenModel::set_default_prefill_dense_tile(true);

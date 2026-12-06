@@ -126,6 +126,10 @@ class DiskCache {
   const Config& config() const { return cfg_; }
   const Stats& stats() const { return stats_; }
   Stats& stats() { return stats_; }
+  // Private live-request pages have no reusable prefix identity. They stay
+  // outside the persistent index and cannot be evicted until released.
+  std::vector<int64_t> take_private_pages(int64_t count);
+  void free_private_pages(std::vector<int64_t>& pages);
   int live_entries() const;
   int pinned_entries() const;  // live entries with a key
   int64_t pages_used() const { return used_pages_; }

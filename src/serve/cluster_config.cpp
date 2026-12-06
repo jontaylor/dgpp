@@ -522,8 +522,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "prefix_partial_hits") e.prefix_partial_hits = boolean(x, ek, what);
         else if (p.key == "admission") {
           e.admission = text(x, ek, what);
-          if (e.admission != "full" && e.admission != "grow")
-            fail(what, "'" + ek + "' must be \"full\" or \"grow\"");
+          if (e.admission != "full" && e.admission != "grow" && e.admission != "park")
+            fail(what, "'" + ek + "' must be \"full\", \"grow\" or \"park\"");
         } else if (p.key == "admission_window") e.admission_window = static_cast<int>(integer(x, ek, what, 1, 1 << 30));
         else if (p.key == "prefill_budget_tokens") e.prefill_budget_tokens = static_cast<int>(integer(x, ek, what, -1, 1 << 30));
         else if (p.key == "model_alias") e.model_alias = text(p.value, ek, what);
