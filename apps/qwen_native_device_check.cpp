@@ -195,8 +195,8 @@ void check_batched(bool packed) {
   qwen_native_grouped(planes, hidden.data(), width, rows.data(), segments.data(),
                        tiles.data(), tile_count.data(), capacity, routed,
                        gate.data(), up.data(), active.data(), down.data(), nullptr);
-  launch_moe_accum_ordered_f32(reduced.data(), down.data(), width, slot_rows.data(), device_ids.data(),
-                              device_weights.data(), -1, tokens, top_k, width, nullptr);
+  qwen_native_fold(reduced.data(), down.data(), slot_rows.data(), device_weights.data(),
+                    tokens, width, top_k, nullptr);
   const auto grouped = reduced.download();
 
   qwen_native_slots(planes, hidden.data(), width, width, device_ids.data(), device_positions.data(),

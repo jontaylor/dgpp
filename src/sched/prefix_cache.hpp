@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -39,6 +40,7 @@ class PrefixCache {
     // hold at most this share of the slots; past it a pin protects nothing
     // (one tenant cannot pin the whole arena). 100: pins always protect.
     int pin_max_pct = 50;
+    bool isolate_key = false;  // Private in-memory serving may require identical keys for reuse.
   };
   struct Entry {
     std::vector<int64_t> ids;   // the first `position` ids of the sequence
@@ -116,12 +118,13 @@ class PrefixCache {
   // `cut_hashes[i]` is hash_prefix(prompt, cuts[i]). -1: none.
   int lookup(const std::vector<int64_t>& prompt,
              const std::vector<int64_t>& cuts,
-             const std::vector<uint64_t>& cut_hashes, const Images& images = {}) const;
+             const std::vector<uint64_t>& cut_hashes, const Images& images = {},
+             std::string_view key = {}) const;
   // Whether compatible state exists for these ids (the dedupe check).
   // next_token == -1 asks for an unconstrained entry; constrained prefill
   // state must not replace a rolling snapshot that can resume with any token.
   int find_exact(const int64_t* ids, int64_t n, uint64_t hash, const Images& images = {},
-                 int64_t next_token = -1) const;
+                 int64_t next_token = -1, std::string_view key = {}) const;
   // The miss diagnostic: the live entry sharing the longest
   // prefix with the prompt, and that length — where a prompt that should
   // have attached first differs from what the cache holds (an agent
@@ -143,7 +146,8 @@ class PrefixCache {
     int entry = -1;
     int64_t position = 0;
   };
-  Shared shared(const std::vector<int64_t>& prompt, const Images& images = {}) const;
+  Shared shared(const std::vector<int64_t>& prompt, const Images& images = {},
+                std::string_view key = {}) const;
   // Counts the entries inserted. With stats().evictions it dates an answer
   // of shared(): evictions alone leave it standing while its entry lives
   // (the deepest of a set is the deepest of what remains of it), an insert

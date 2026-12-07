@@ -323,4 +323,31 @@ void qwen_native_slots(const QwenNativeDeviceExpert& planes, const uint16_t* hid
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+namespace {
+__global__ void native_fold(float* output, const float* down, const int32_t* slot_rows,
+                            const float* weights, int64_t elements, int hidden, int top_k) {
+  dgpp_pdl_wait();
+  const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= elements) return;
+  const int64_t first = (index / hidden) * top_k;
+  const int column = index % hidden;
+  float accumulator = 0.0f;
+  for (int slot = 0; slot < top_k; ++slot) {
+    const int64_t route = first + slot;
+    const int64_t row = slot_rows[route];
+    accumulator = __fmaf_rn(weights[route], down[row * hidden + column], accumulator);
+  }
+  output[index] = accumulator;
+}
+}  // namespace
+
+void qwen_native_fold(float* output, const float* down, const int32_t* slot_rows,
+                      const float* weights, int tokens, int hidden, int top_k, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int64_t elements = static_cast<int64_t>(tokens) * hidden;
+  native_fold<<<(elements + threads - 1) / threads, threads, 0, stream>>>(
+      output, down, slot_rows, weights, elements, hidden, top_k);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 }  // namespace dgpp

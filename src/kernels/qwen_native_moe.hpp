@@ -50,6 +50,10 @@ void qwen_native_slots(const QwenNativeDeviceExpert& planes, const uint16_t* hid
                        int tokens, int top_k, uint16_t* activated, float* down,
                        cudaStream_t stream);
 
+// The Qwen softmax router already emits ascending expert IDs.
+void qwen_native_fold(float* output, const float* down, const int32_t* slot_rows,
+                      const float* weights, int tokens, int hidden, int top_k, cudaStream_t stream);
+
 inline constexpr int kQwenNativePrefillTileRows = 64;
 
 }  // namespace dgpp

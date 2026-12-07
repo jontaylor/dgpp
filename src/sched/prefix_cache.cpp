@@ -141,12 +141,12 @@ uint64_t PrefixCache::hash_prefix(const int64_t* ids, int64_t n, uint64_t seed) 
 }
 
 int PrefixCache::find_exact(const int64_t* ids, int64_t n, uint64_t hash, const Images& images,
-                            int64_t next_token) const {
+                            int64_t next_token, std::string_view key) const {
   const auto range = by_hash_.equal_range(hash);
   int best = -1;
   for (auto it = range.first; it != range.second; ++it) {
     const Entry& e = entries_[static_cast<size_t>(it->second)];
-    if (!e.live || e.position != n) continue;
+    if (!e.live || e.position != n || (cfg_.isolate_key && e.key != key)) continue;
     if (e.next_token >= 0 && e.next_token != next_token) continue;
     if (!std::equal(e.ids.begin(), e.ids.end(), ids)) continue;
     const size_t count = image_count(images, n);
@@ -168,12 +168,13 @@ PrefixCache::Ghost PrefixCache::ghost_at(const std::vector<int64_t>& cuts,
   return none;
 }
 
-PrefixCache::Shared PrefixCache::shared(const std::vector<int64_t>& prompt, const Images& images) const {
+PrefixCache::Shared PrefixCache::shared(const std::vector<int64_t>& prompt, const Images& images,
+                                        std::string_view key) const {
   Shared best;
   for (size_t i = 0; i < entries_.size(); ++i) {
     const Entry& e = entries_[i];
     // An entry no deeper than the position in hand can neither pass nor tie it.
-    if (!e.live || e.position <= best.position) continue;
+    if (!e.live || e.position <= best.position || (cfg_.isolate_key && e.key != key)) continue;
     const int64_t common = static_cast<int64_t>(common_prefix(e, prompt, images));
     const int64_t position = (std::min(common, e.position) - 1) / cfg_.align * cfg_.align;
     if (position <= 0) continue;
@@ -206,14 +207,15 @@ PrefixCache::Nearest PrefixCache::nearest(const std::vector<int64_t>& prompt, co
 
 int PrefixCache::lookup(const std::vector<int64_t>& prompt,
                         const std::vector<int64_t>& cuts,
-                        const std::vector<uint64_t>& cut_hashes, const Images& images) const {
+                        const std::vector<uint64_t>& cut_hashes, const Images& images,
+                        std::string_view key) const {
   if (cuts.size() != cut_hashes.size())
     throw std::invalid_argument("PrefixCache::lookup: cuts and hashes differ");
   for (size_t i = cuts.size(); i-- > 0;) {
     const int64_t c = cuts[i];
     if (c <= 0 || c >= static_cast<int64_t>(prompt.size())) continue;
     const int e =
-        find_exact(prompt.data(), c, cut_hashes[i], images, prompt[static_cast<size_t>(c)]);
+        find_exact(prompt.data(), c, cut_hashes[i], images, prompt[static_cast<size_t>(c)], key);
     if (e >= 0) return e;
   }
   return -1;
@@ -296,7 +298,7 @@ int PrefixCache::insert(const int64_t* ids, int64_t position, int slot, uint64_t
   if (slot < 0 || slot >= cfg_.slots)
     throw std::out_of_range("PrefixCache: slot out of range");
   const uint64_t h = with_images(hash_prefix(ids, position), position, images);
-  if (find_exact(ids, position, h, images, next_token) >= 0) {
+  if (find_exact(ids, position, h, images, next_token, key) >= 0) {
     ++stats_.duplicates;
     return -1;
   }

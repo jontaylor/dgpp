@@ -49,8 +49,7 @@ class QwenNativeRouted {
     const int capacity = tile_capacity(experts, routed_rows);
     qwen_native_grouped(w.native_experts.front(), hidden, cfg_.inter, rows_, segments_,
                          tiles_, tile_count_, capacity, routed_rows, gate_, up_, active_, down_, stream);
-    launch_moe_accum_ordered_f32(out, down_, cfg_.hidden, slot_row_, ids_, weights_,
-                                -1, tokens, cfg_.top_k, cfg_.hidden, stream);
+    qwen_native_fold(out, down_, slot_row_, weights_, tokens, cfg_.hidden, cfg_.top_k, stream);
   }
 
   void decode(const QwenMoeWeights& w, const uint16_t* hidden, float* out, int tokens,

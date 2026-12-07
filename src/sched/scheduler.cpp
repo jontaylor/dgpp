@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -105,6 +107,8 @@ Scheduler::Scheduler(SchedulerEngine* engine,
   pc.align = std::max<int64_t>(1, prefix_info_.align);
   pc.pin_max_pct = policy_.prefix_pin_max_pct;
   pc.chunk_tokens = std::max<int64_t>(1, prefix_info_.chunk_tokens);
+  if (const char* mode = std::getenv("DGPP_PRIVATE_PREFIX_KEYS"))
+    pc.isolate_key = std::string_view(mode) == "1";
   cache_ = PrefixCache(pc);
   if (policy_.window_tokens < 1)
     throw std::invalid_argument(
@@ -149,6 +153,8 @@ Scheduler::Scheduler(SchedulerEngine* engine,
   // The NVMe cold tier (issue #26): the engine's slab geometry becomes the
   // disk index's; without the memory cache there is nothing to spill.
   disk_info_ = engine_->disk_info();
+  if (pc.isolate_key && disk_info_.enabled)
+    throw std::invalid_argument("Private prefix keys require the in-memory cache alone");
   if (disk_info_.enabled && !cache_.enabled()) {
     DGPP_LOG_WARN("sched: the NVMe cache is configured but the prefix cache is off — the cold tier stays off");
     disk_info_ = SchedulerEngine::DiskInfo{};
@@ -391,7 +397,7 @@ int Scheduler::free_slot() const {
 Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
   PrefixPlan plan;
   if (!cache_on(r)) return plan;
-  const int e = cache_.lookup(r.spec.prompt, r.cuts, r.cut_hashes, r.cache_images);
+  const int e = cache_.lookup(r.spec.prompt, r.cuts, r.cut_hashes, r.cache_images, r.spec.cache_key);
   if (e >= 0) {
     plan.attach_entry = e;
     plan.attach_position = cache_.entry(e).position;
@@ -407,7 +413,7 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
     const int64_t evictions = cache_.stats().evictions;
     if (r.shared_inserts != inserts ||
         (r.shared_evictions != evictions && r.shared.entry >= 0 && !cache_.entry(r.shared.entry).live))
-      r.shared = cache_.shared(r.spec.prompt, r.cache_images);
+      r.shared = cache_.shared(r.spec.prompt, r.cache_images, r.spec.cache_key);
     r.shared_inserts = inserts;
     r.shared_evictions = evictions;
     if (r.shared.entry >= 0 && r.shared.position > plan.attach_position &&

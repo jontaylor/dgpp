@@ -1018,6 +1018,7 @@ class Scheduler {
   };
   bool cache_on(const Request& r) const {
     return cache_.enabled() && !r.spec.no_cache && !r.cache_off &&
+           (!cache_.config().isolate_key || !r.spec.cache_key.empty()) &&
            (r.spec.images.empty() || engine_->supports_image_prefix_cache());
   }
   PrefixPlan plan_prefix(const Request& r) const;
