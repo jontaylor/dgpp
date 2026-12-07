@@ -62,9 +62,14 @@ void d2d(void* dst, const void* src, size_t bytes, cudaStream_t stream) {
 void QwenModel::set_default_prefill_dense_tile(bool enabled) { default_prefill_dense_tile = enabled; }
 
 namespace {
-const QwenTextConfig& supported_qwen_serving_config(const QwenTextConfig& cfg) {
-  if (cfg.qwen4_native_experts)
-    throw std::invalid_argument("QwenModel: native resident experts are not wired into batched routing");
+const QwenTextConfig& checked_qwen_serving_config(const QwenTextConfig& cfg, int world,
+                                                  QwenResidency residency) {
+  if (cfg.qwen4_native_experts) {
+    if (world != 2 || residency != QwenResidency::Resident)
+      throw std::invalid_argument("Qwen4 native serving requires resident TP2");
+    if (const char* v = std::getenv("DGPP_QWEN_MOE_PREFILL"); v && std::string(v) == "host")
+      throw std::invalid_argument("Qwen4 native serving requires device prefill");
+  }
   return cfg;
 }
 }  // namespace
@@ -81,7 +86,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
                      const std::string& dflash2_dir)
     : fp8_head_mma_(fp8_head_mma),
       kv_format_(kv_format),
-      cfg_(supported_qwen_serving_config(cfg)),
+      cfg_(checked_qwen_serving_config(cfg, tp_world, residency)),
       loader_(cfg_, checkpoint_dir, tp_rank, tp_world, residency,
               tp_world > 1 ? QwenHeadSharding::VocabSharded : QwenHeadSharding::Full,
               mtp && residency == QwenResidency::Resident) {
@@ -544,7 +549,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   size_t moe_pinned = 0;
   const int table_slots = residency == QwenResidency::Resident ? cfg.num_hidden_layers + (mtp ? 1 : 0) : 0;
   const size_t moe_dev = QwenMoeLayer::scratch_bytes(moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned,
-                                                     static_cast<int>(rows), table_slots);
+                                                     static_cast<int>(rows), table_slots, cfg.qwen4_native_experts.has_value());
   plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
   if (cfg.experts_nvfp4)
     plan.add("moe W4A4 activation workspace",
@@ -636,6 +641,7 @@ QwenMoeWeights QwenModel::moe_view(const QwenMoeResident& m) {
   w.shared_down_proj = m.shared[2];
   w.shared_fp8 = m.shared_fp8[0].payload ? m.shared_fp8 : nullptr;
   w.shared_inter = m.local_shared_inter;
+  w.native_experts = m.native_experts;
   w.experts = m.experts.empty() ? nullptr : m.experts.data();
   w.experts_fp4 = m.experts_fp4.empty() ? nullptr : m.experts_fp4.data();
   w.experts_packed = m.experts_packed.empty() ? nullptr : m.experts_packed.data();
@@ -1431,7 +1437,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
     pend = {};
     uint16_t* ffn_out = stage(y_, H);
     if (run.decode) {
-      moe_->enqueue_decode(x_, ffn_out, T, stream_, run.capture ? layer : -1);
+      moe_->enqueue_decode(x_, ffn_out, T, stream_, run.capture ? layer : -1, nullptr, d_pos);
     } else if (moe_prefill_host_path_) {
       moe_->enqueue(x_, ffn_out, T, stream_);  // the host-orchestrated reference chain
       if (traces) {
@@ -1456,7 +1462,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
         if (decode)
           moe_->enqueue_decode(x_ + static_cast<size_t>(row0) * H,
                                 ffn_out + static_cast<size_t>(row0) * H, count, stream_, -1,
-                                traces ? &group_trace : nullptr);
+                                traces ? &group_trace : nullptr, d_pos + row0);
         else
           moe_->enqueue_prefill(x_ + static_cast<size_t>(row0) * H,
                                  ffn_out + static_cast<size_t>(row0) * H, count, stream_,
@@ -1988,7 +1994,7 @@ void QwenModel::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, 
   mlp_gr_->mix(mtp_r_, x_, T, stream_);
   uint16_t* ffn_out = stage(y_, H);
   if (decode_row)
-    moe_->enqueue_decode(x_, ffn_out, T, stream_, capture ? n_moe_layers_ : -1);
+    moe_->enqueue_decode(x_, ffn_out, T, stream_, capture ? n_moe_layers_ : -1, nullptr, d_pos);
   else if (moe_prefill_host_path_)
     moe_->enqueue(x_, ffn_out, T, stream_);
   else

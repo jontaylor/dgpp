@@ -1,6 +1,7 @@
 // Bounded rank-local operand diagnostic, independent of service scheduling.
 // Run only on reviewed, allocated GB10 hardware against the pinned sources.
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -10,6 +11,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
+#include "kernels/glm_moe_launch.hpp"
 #include "kernels/qwen_native_moe.hpp"
 #include "kernels/qwen_ple.hpp"
 #include "models/qwen/loader.hpp"
@@ -129,6 +131,96 @@ void check_expert(const QwenNativeDeviceExpert& actual,
   check(run(actual) == direct, "device selected-expert outputs differ from BF16 operand replay");
 }
 
+void check_batched(bool packed) {
+  constexpr int width = 32, tokens = 19, experts = 2, top_k = 2;
+  constexpr int routed = tokens * top_k;
+  constexpr int elements = experts * width * width;
+  Device<uint16_t> dense[3]{Device<uint16_t>(elements), Device<uint16_t>(elements), Device<uint16_t>(elements)};
+  Device<uint8_t> codes[3]{Device<uint8_t>(elements / 2), Device<uint8_t>(elements / 2), Device<uint8_t>(elements / 2)};
+  Device<uint8_t> scales(elements / 16);
+  Device<float> global[3]{Device<float>(experts), Device<float>(experts), Device<float>(experts)};
+  if (packed) scales.upload(std::vector<uint8_t>(elements / 16, 0x38));  // E4M3 1
+
+  // Different per-projection, per-expert multipliers exercise the resident
+  // plane strides. Diagonal operands have one nonzero term per dot.
+  const std::array<std::array<float, experts>, 3> factors{{{1, -1}, {0.5f, 2}, {2, 0.5f}}};
+  QwenNativeDeviceExpert planes;
+  for (int p = 0; p < 3; ++p) {
+    std::vector<uint16_t> bf16(elements, 0);
+    std::vector<uint8_t> bits(elements / 2, 0);
+    for (int e = 0; e < experts; ++e)
+      for (int i = 0; i < width; ++i) {
+        const int offset = (e * width + i) * width + i;
+        bf16[offset] = float_to_bf16_bits(factors[p][e]);
+        bits[offset / 2] |= 2u << (4 * (offset % 2));  // E2M1 1
+      }
+    if (packed) {
+      codes[p].upload(bits);
+      global[p].upload(std::vector<float>(factors[p].begin(), factors[p].end()));
+      planes[p] = {codes[p].data(), scales.data(), global[p].data(), width, width};
+    } else {
+      dense[p].upload(bf16);
+      planes[p] = {reinterpret_cast<uint8_t*>(dense[p].data()), nullptr, nullptr, width, width};
+    }
+  }
+
+  std::vector<uint16_t> input(tokens * width);
+  std::vector<int32_t> ids(routed);
+  std::vector<int64_t> positions(tokens);
+  std::vector<float> weights(routed);
+  for (int t = 0; t < tokens; ++t) {
+    positions[t] = t;
+    ids[t * top_k] = 0;
+    ids[t * top_k + 1] = 1;
+    weights[t * top_k] = 0.25f;
+    weights[t * top_k + 1] = 0.75f;
+    for (int h = 0; h < width; ++h)
+      input[t * width + h] = float_to_bf16_bits(static_cast<float>((t + h) % 5 - 2));
+  }
+  positions[2] = -1;
+  Device<uint16_t> hidden(input.size()), gate(routed * width), up(routed * width), active(routed * width);
+  Device<int32_t> device_ids(routed), rows(routed + tokens), slot_rows(routed), tile_count(1);
+  Device<int64_t> device_positions(tokens);
+  Device<float> reduced(tokens * width), device_weights(routed), down(tokens * (top_k + 1) * width);
+  Device<MoeSegment> segments(experts + 1);
+  const int capacity = moe_tile_list_capacity(experts, routed, kQwenNativePrefillTileRows);
+  Device<MoeTile> tiles(capacity);
+  hidden.upload(input);
+  device_ids.upload(ids);
+  device_positions.upload(positions);
+  device_weights.upload(weights);
+
+  launch_moe_segment(device_ids.data(), tokens, top_k, experts, rows.data(), slot_rows.data(), segments.data(), nullptr);
+  launch_moe_tile_list(segments.data(), experts, kQwenNativePrefillTileRows, tiles.data(), tile_count.data(), nullptr);
+  qwen_native_grouped(planes, hidden.data(), width, rows.data(), segments.data(),
+                       tiles.data(), tile_count.data(), capacity, routed,
+                       gate.data(), up.data(), active.data(), down.data(), nullptr);
+  launch_moe_accum_ordered_f32(reduced.data(), down.data(), width, slot_rows.data(), device_ids.data(),
+                              device_weights.data(), -1, tokens, top_k, width, nullptr);
+  const auto grouped = reduced.download();
+
+  qwen_native_slots(planes, hidden.data(), width, width, device_ids.data(), device_positions.data(),
+                     tokens, top_k, active.data(), down.data(), nullptr);
+  launch_moe_slot_accum_routed_f32(reduced.data(), down.data(), device_weights.data(), tokens, width, top_k, nullptr);
+  const auto decode = reduced.download();
+
+  const auto bf16 = [](float x) { return bf16_bits_to_float(float_to_bf16_bits(x)); };
+  for (int t = 0; t < tokens; ++t)
+    for (int h = 0; h < width; ++h) {
+      const int at = t * width + h;
+      const float x = bf16_bits_to_float(input[at]);
+      float expected = 0;
+      for (int e = 0; e < experts; ++e) {
+        const float g = x * factors[0][e], u = x * factors[1][e];
+        const float activation = bf16(bf16(g * (1.0f / (1.0f + std::exp(-g)))) * u);
+        expected = std::fma(weights[t * top_k + e], activation * factors[2][e], expected);
+      }
+      check(grouped[at] == expected, "grouped native projection or expert reduction differs");
+      check(decode[at] == (positions[t] >= 0 ? expected : 0.0f),
+            "native decode projection, reduction or padding differs");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -150,7 +242,8 @@ int main(int argc, char** argv) {
     const auto& resident = stream.load_layer(layer).moe.native_experts.at(expert);
     check_expert(resident, source);
     check_ple(cfg, lookup, rank);
-    std::cout << argv[1] << " rank " << rank << " layer 0 expert 127 and raw PLE device parity passed\n";
+    check_batched(packed);
+    std::cout << argv[1] << " rank " << rank << " layer 0 expert 127, raw PLE and batched fixture parity passed\n";
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

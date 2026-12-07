@@ -10,6 +10,9 @@
 
 namespace dgpp {
 
+struct MoeSegment;
+struct MoeTile;
+
 // Compact, row-major resident matrices. ScaleSweep stores one device float
 // multiplier per expert and projection. It is not a ModelOpt divisor.
 struct QwenNativeDeviceMatrix {
@@ -33,5 +36,20 @@ void qwen_native_expert_enqueue(const QwenNativeDeviceExpert& expert, IGemm& gem
                                 uint16_t* unpacked, size_t unpacked_elements,
                                 void* gemm_workspace, size_t gemm_workspace_bytes,
                                 cudaStream_t stream);
+
+// The loader lays out each projection as one contiguous plane over experts.
+// A first matrix plus its geometry addresses every expert on this rank.
+void qwen_native_grouped(const QwenNativeDeviceExpert& planes, const uint16_t* hidden,
+                         int inter, const int32_t* rows,
+                         const MoeSegment* segments, const MoeTile* tiles, const int32_t* tile_count,
+                         int tile_capacity, int routed_rows, uint16_t* gate, uint16_t* up,
+                         uint16_t* activated, float* down, cudaStream_t stream);
+
+void qwen_native_slots(const QwenNativeDeviceExpert& planes, const uint16_t* hidden,
+                       int hidden_width, int inter, const int32_t* ids, const int64_t* positions,
+                       int tokens, int top_k, uint16_t* activated, float* down,
+                       cudaStream_t stream);
+
+inline constexpr int kQwenNativePrefillTileRows = 64;
 
 }  // namespace dgpp

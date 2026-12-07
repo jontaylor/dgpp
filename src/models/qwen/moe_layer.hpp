@@ -15,15 +15,21 @@
 // The result is a partial hidden vector for the FFN all-reduce.
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
 
 #include <cuda_runtime.h>
 
 #include "kernels/gemm.hpp"
+#include "kernels/qwen_native_moe.hpp"
 #include "models/glm/moe.hpp"
 #include "models/glm/moe_layer.hpp"
 #include "models/quant_matrix.hpp"
 
 namespace dgpp {
+
+class QwenNativeRouted;
 
 // Device-visible views (the loader's QwenMoeResident wires them).
 struct QwenMoeWeights {
@@ -36,7 +42,8 @@ struct QwenMoeWeights {
   int64_t shared_inter = 0;                    // S: this rank's shared slice
   const GlmQuantMatrix* experts = nullptr;     // [n_experts * 3] gate, up, down (FP8 block form)
   const GlmFp4Matrix* experts_fp4 = nullptr;   // the NVFP4 form instead
-  const GlmPackedMatrix* experts_packed = nullptr;  // the packed-int form (the AutoRound hybrid); exactly one of the three is set
+  std::span<const QwenNativeDeviceExpert> native_experts;
+  const GlmPackedMatrix* experts_packed = nullptr;  // packed-int AutoRound
   // The per-projection routed form (2026-10-22, Flint): `experts` and
   // `experts_fp4` both bound, the mask naming the NVFP4 projections
   // (models/glm/moe.hpp). The sigmoid router's bias (SigmoidBias mode,
@@ -85,7 +92,8 @@ class QwenMoeLayer {
   // then the BF16 shared expert and the single rounding — bitwise
   // enqueue() at the same routing. tokens <= decode_slots.
   void enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
-                      cudaStream_t stream, int table_slot = -1, MoeTraceStaging* trace = nullptr);
+                      cudaStream_t stream, int table_slot = -1, MoeTraceStaging* trace = nullptr,
+                      const int64_t* positions = nullptr);
   // The prefill path (Q7): the routed chain device-segmented on the
   // tensor-core kernel (the slice's 32/64 scale grid included, no host
   // round-trip), then the BF16 shared expert and the one rounding.
@@ -95,10 +103,10 @@ class QwenMoeLayer {
   void enqueue_prefill(const uint16_t* hidden, uint16_t* out, int tokens,
                        cudaStream_t stream, MoeTraceStaging* trace = nullptr);
   void prepare_graph_table(int table_slot, cudaStream_t stream) {
-    routed_.prepare_graph_table(table_slot, stream);
+    if (routed_) routed_->prepare_graph_table(table_slot, stream);
   }
-  const GlmMoeLayer& routed() const { return routed_; }
-  GlmMoeLayer& routed() { return routed_; }
+  const GlmMoeLayer& routed() const { return routed_.value(); }
+  GlmMoeLayer& routed() { return routed_.value(); }
   const GlmMoeConfig& config() const { return cfg_; }
 
   // Streaming-weight interface: swap the views (shapes unchanged).
@@ -108,7 +116,7 @@ class QwenMoeLayer {
   // the routed layer's included — the memory plan's line.
   static size_t scratch_bytes(const GlmMoeConfig& cfg, int64_t shared_inter, int max_tokens,
                               size_t* pinned_bytes = nullptr, int decode_slots = 0,
-                              int graph_table_slots = 0);
+                              int graph_table_slots = 0, bool native = false);
 
  private:
   static GlmMoeWeights routed_view(const QwenMoeWeights& w);
@@ -134,7 +142,8 @@ class QwenMoeLayer {
   cudaEvent_t shared_fork_ = nullptr, shared_join_ = nullptr;
   int mma_from_rows_ = 0;
   int max_tokens_;
-  GlmMoeLayer routed_;
+  std::optional<GlmMoeLayer> routed_;
+  std::unique_ptr<QwenNativeRouted> native_;
 
   float* d_acc_ = nullptr;      // [M, H] the fp32 chain
   uint16_t* d_sgate_ = nullptr; // [M, S]

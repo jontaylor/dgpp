@@ -54,6 +54,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -507,6 +508,20 @@ struct GlmFamily final : ServeFamily {
 // Qwen3.8-Flash-Next: the paged K/V + compressed-key pool (64-token
 // blocks, pool ids in 21 bits), bf16 caches, the resident fabric model /
 // the streaming world-1 one (172 GiB does not fit one rank resident).
+static dgpp::QwenTextConfig qwen_serving_config(const std::string& checkpoint) {
+  const std::string config = (fs::path(checkpoint) / "config.json").string();
+  // Experiment-private opt-in. Run the format-specific inventory binder
+  // against the checkpoint instead of inferring an operand's semantics.
+  const char* format = std::getenv("DGPP_QWEN4_NATIVE_EXPERTS");
+  if (!format) return dgpp::QwenTextConfig::from_json_file(config);
+  const std::string_view choice(format);
+  if (choice == "bf16")
+    return dgpp::QwenTextConfig::for_native_binding(config, dgpp::Qwen4NativeExperts::FusedBf16);
+  if (choice == "scalesweep-v1")
+    return dgpp::QwenTextConfig::for_native_binding(config, dgpp::Qwen4NativeExperts::ScaleSweepV1);
+  throw std::invalid_argument("DGPP_QWEN4_NATIVE_EXPERTS must be bf16 or scalesweep-v1");
+}
+
 struct QwenFamily final : ServeFamily {
   dgpp::QwenTextConfig cfg;
   std::string ckpt;
@@ -516,7 +531,7 @@ struct QwenFamily final : ServeFamily {
   dgpp::LatentFormat kv_format;
   QwenFamily(const std::string& checkpoint, const std::optional<dgpp::RopeScaling>& rope_scaling,
              bool head_mma, dgpp::LatentFormat kv_fmt)
-      : cfg(dgpp::QwenTextConfig::from_json_file((fs::path(checkpoint) / "config.json").string())),
+      : cfg(qwen_serving_config(checkpoint)),
         ckpt(checkpoint),
         fp8_head_mma(head_mma),
         kv_format(kv_fmt) {
