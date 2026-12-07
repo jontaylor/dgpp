@@ -211,6 +211,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/qwen_norm.cu
   src/kernels/qwen_gr.cu
   src/kernels/qwen_moe.cu
+  src/kernels/qwen_native_moe.cu
   src/kernels/qwen_ple.cu
   src/kernels/dsv41_engram.cu
   src/kernels/dsv41_dspark.cu
@@ -2770,6 +2771,10 @@ dgpp_set_common(minimax_forward_check)
 
 add_executable(qwen_load_check apps/qwen_load_check.cpp)
 target_link_libraries(qwen_load_check PRIVATE dgpp_models_qwen_loader dgpp_loaders CUDA::cudart Threads::Threads)
+
+add_executable(qwen_native_device_check apps/qwen_native_device_check.cpp)
+target_link_libraries(qwen_native_device_check PRIVATE dgpp_models_qwen_loader dgpp_kernels CUDA::cudart Threads::Threads)
+dgpp_set_common(qwen_native_device_check)
 dgpp_set_common(qwen_load_check)
 
 add_executable(qwen_tp_test tests/cuda/qwen_tp_test.cpp)

@@ -61,6 +61,14 @@ void d2d(void* dst, const void* src, size_t bytes, cudaStream_t stream) {
 
 void QwenModel::set_default_prefill_dense_tile(bool enabled) { default_prefill_dense_tile = enabled; }
 
+namespace {
+const QwenTextConfig& supported_qwen_serving_config(const QwenTextConfig& cfg) {
+  if (cfg.qwen4_native_experts)
+    throw std::invalid_argument("QwenModel: native resident experts are not wired into batched routing");
+  return cfg;
+}
+}  // namespace
+
 void QwenModel::configure_gemm_rows(int tokens, bool decode) {
   prefill_dense_tile_ = prefill_dense_tile_enabled_ && !decode;
   qwen_configure_gemm_rows(gemm_, tokens, decode);
@@ -73,8 +81,8 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
                      const std::string& dflash2_dir)
     : fp8_head_mma_(fp8_head_mma),
       kv_format_(kv_format),
-      cfg_(cfg),
-      loader_(cfg, checkpoint_dir, tp_rank, tp_world, residency,
+      cfg_(supported_qwen_serving_config(cfg)),
+      loader_(cfg_, checkpoint_dir, tp_rank, tp_world, residency,
               tp_world > 1 ? QwenHeadSharding::VocabSharded : QwenHeadSharding::Full,
               mtp && residency == QwenResidency::Resident) {
   if (max_tokens <= 0) throw std::invalid_argument("QwenModel: max_tokens must be positive");

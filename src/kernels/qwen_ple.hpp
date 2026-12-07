@@ -106,6 +106,13 @@ void qwen_ple_gather_staged_fp4_bf16(const uint8_t* staged_codes, const uint8_t*
 void qwen_ple_publish_stage(uint64_t* device_seq, uint64_t* pinned_seq, int32_t* pinned_rows, int rows,
                             cudaStream_t stream);
 
+// Native BF16 table. Both routes copy raw BF16 bits without applying a scale.
+void qwen_ple_gather_raw_bf16(const uint16_t* table, int64_t row_begin, int64_t rows,
+                             const int32_t* ids, int n, int heads, int head_begin,
+                             int heads_local, int head_dim, uint16_t* out, cudaStream_t stream);
+void qwen_ple_gather_staged_raw_bf16(const uint8_t* staged, int n, int heads_local, int head_dim,
+                                    uint16_t* out, cudaStream_t stream);
+
 void qwen_ple_gate_bf16(const uint16_t* key_n, const uint16_t* query_n,
                         const uint16_t* value, uint16_t* gated, int n, int hc,
                         int hidden, cudaStream_t stream);

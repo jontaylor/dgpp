@@ -145,6 +145,7 @@ __global__ void context_rows_kernel(const int64_t* __restrict__ tokens,
 
 // One warp per (token, local head): the row's head_dim / 8 chunks of
 // eight e4m3 codes, each lane one chunk -> eight bf16.
+template<bool RawBf16>
 __global__ void gather_kernel(const uint8_t* __restrict__ table, int64_t row_begin,
                               int64_t rows, float scale, const int32_t* __restrict__ ids,
                               int n, int heads, int head_begin, int heads_local,
@@ -158,10 +159,14 @@ __global__ void gather_kernel(const uint8_t* __restrict__ table, int64_t row_beg
   const int64_t id = ids[static_cast<int64_t>(t) * heads + head_begin + hl];
   const int64_t row = id - row_begin;
   if (row < 0 || row >= rows) __trap();  // the hash never leaves the head's range
-  const uint8_t* src = table + row * head_dim;
+  const uint8_t* src = table + row * head_dim * (RawBf16 ? 2 : 1);
   uint16_t* dst = out + (static_cast<int64_t>(t) * heads_local + hl) * head_dim;
   const int chunks = head_dim / 8;
   for (int c = lane; c < chunks; c += 32) {
+    if constexpr (RawBf16) {
+      reinterpret_cast<uint4*>(dst)[c] = reinterpret_cast<const uint4*>(src)[c];
+      continue;
+    }
     const uint2 codes = reinterpret_cast<const uint2*>(src)[c];
     const uint32_t cw[2] = {codes.x, codes.y};
     uint32_t packed[4];
@@ -400,23 +405,28 @@ void qwen_ple_gather_bf16(const uint8_t* table, int64_t row_begin, int64_t rows,
   const int64_t pairs = static_cast<int64_t>(n) * heads_local;
   constexpr int kWarps = 8;
   const int blocks = static_cast<int>((pairs + kWarps - 1) / kWarps);
-  gather_kernel<<<blocks, kWarps * 32, 0, stream>>>(table, row_begin, rows, scale, ids, n, heads,
+  gather_kernel<false><<<blocks, kWarps * 32, 0, stream>>>(table, row_begin, rows, scale, ids, n, heads,
                                                     head_begin, heads_local, head_dim, out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 // The staged rows' conversion: one warp per (token, local head) row of the
 // staged buffer, the chunk arithmetic gather_kernel's.
+template<bool RawBf16>
 __global__ void gather_staged_kernel(const uint8_t* __restrict__ staged, float scale, int n,
                                      int heads_local, int head_dim, uint16_t* __restrict__ out) {
   dgpp_pdl_wait();
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int64_t pair = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + warp;
   if (pair >= static_cast<int64_t>(n) * heads_local) return;
-  const uint8_t* src = staged + pair * head_dim;
+  const uint8_t* src = staged + pair * head_dim * (RawBf16 ? 2 : 1);
   uint16_t* dst = out + pair * head_dim;
   const int chunks = head_dim / 8;
   for (int c = lane; c < chunks; c += 32) {
+    if constexpr (RawBf16) {
+      reinterpret_cast<uint4*>(dst)[c] = reinterpret_cast<const uint4*>(src)[c];
+      continue;
+    }
     const uint2 codes = reinterpret_cast<const uint2*>(src)[c];
     const uint32_t cw[2] = {codes.x, codes.y};
     uint32_t packed[4];
@@ -544,7 +554,34 @@ void qwen_ple_gather_staged_bf16(const uint8_t* staged, float scale, int n, int 
   const int64_t pairs = static_cast<int64_t>(n) * heads_local;
   constexpr int kWarps = 8;
   const int blocks = static_cast<int>((pairs + kWarps - 1) / kWarps);
-  gather_staged_kernel<<<blocks, kWarps * 32, 0, stream>>>(staged, scale, n, heads_local, head_dim, out);
+  gather_staged_kernel<false><<<blocks, kWarps * 32, 0, stream>>>(staged, scale, n, heads_local, head_dim, out);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void qwen_ple_gather_raw_bf16(const uint16_t* table, int64_t row_begin, int64_t rows,
+                             const int32_t* ids, int n, int heads, int head_begin,
+                             int heads_local, int head_dim, uint16_t* out, cudaStream_t stream) {
+  if (n <= 0) return;
+  if (!table || !ids || !out || row_begin < 0 || rows <= 0 || head_dim <= 0 || head_dim % 8
+      || heads_local <= 0 || head_begin < 0 || head_begin + heads_local > heads
+      || (reinterpret_cast<uintptr_t>(table) & 15u) || (reinterpret_cast<uintptr_t>(out) & 15u))
+    throw std::invalid_argument("Qwen native BF16 PLE gather has invalid geometry or alignment");
+  constexpr int warps = 8;
+  const int blocks = static_cast<int>((static_cast<int64_t>(n) * heads_local + warps - 1) / warps);
+  gather_kernel<true><<<blocks, warps * 32, 0, stream>>>(reinterpret_cast<const uint8_t*>(table),
+      row_begin, rows, 1.0f, ids, n, heads, head_begin, heads_local, head_dim, out);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void qwen_ple_gather_staged_raw_bf16(const uint8_t* staged, int n, int heads_local, int head_dim,
+                                    uint16_t* out, cudaStream_t stream) {
+  if (n <= 0) return;
+  if (!staged || !out || head_dim <= 0 || head_dim % 8 || heads_local <= 0
+      || (reinterpret_cast<uintptr_t>(staged) & 15u) || (reinterpret_cast<uintptr_t>(out) & 15u))
+    throw std::invalid_argument("Qwen native staged BF16 PLE gather has invalid geometry or alignment");
+  constexpr int warps = 8;
+  const int blocks = static_cast<int>((static_cast<int64_t>(n) * heads_local + warps - 1) / warps);
+  gather_staged_kernel<true><<<blocks, warps * 32, 0, stream>>>(staged, 1.0f, n, heads_local, head_dim, out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

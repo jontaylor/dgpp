@@ -37,6 +37,7 @@
 #include <cuda_runtime.h>
 
 #include "common/dtypes.hpp"
+#include "kernels/qwen_native_moe.hpp"
 #include "loaders/resident_stream.hpp"
 #include "loaders/safetensors.hpp"
 #include "loaders/weight_build.hpp"
@@ -122,6 +123,7 @@ struct QwenMoeResident {
   const uint16_t* shared[3] = {};         // BF16 gate/up [S/W, hidden], down [hidden, S/W]
   GlmQuantMatrix shared_fp8[3];           // dense_weights fp8: the same three
   std::vector<GlmQuantMatrix> experts;    // gate, up, down per expert (inter-sliced), the FP8 form
+  std::vector<QwenNativeDeviceExpert> native_experts;  // explicitly selected device parity path
   std::vector<GlmFp4Matrix> experts_fp4;  // the same, the NVFP4 release's backbone experts
   // The AutoRound hybrid's int4 g128 experts (backbone and draft) in the
   // packed core's row layout, f16 scales (docs/qwen38_autoround_int4_plan.md).
@@ -271,6 +273,8 @@ struct QwenNgramTableResident {
   const uint8_t* rows_fp4 = nullptr;
   const uint8_t* rows_fp4_scales = nullptr;
   bool fp4 = false;
+  const uint16_t* rows_bf16 = nullptr;   // raw BF16 [rows, head_dim]
+  bool raw_bf16 = false;                // also set for the staged, host-mapped form
   const QwenNgramTableMmap* mmap = nullptr;  // the mmap'ed table, else null
   int64_t row_begin = 0;
   int64_t rows = 0;

@@ -1471,6 +1471,9 @@ QwenPleLayer::~QwenPleLayer() {
 
 void QwenPleLayer::rebind(const QwenPleResident& w, const QwenNgramTableResident& table) {
   if (w.hash_heads != w_.hash_heads) throw std::invalid_argument("QwenPleLayer: rebind changes the head slice");
+  if (table.raw_bf16 != table_.raw_bf16 || table.fp4 != table_.fp4 ||
+      (table.mmap == nullptr) != (table_.mmap == nullptr))
+    throw std::invalid_argument("QwenPleLayer: rebind changes the table storage format");
   w_ = w;
   table_ = table;
 }
@@ -1607,13 +1610,15 @@ size_t QwenPleLayer::staging_bytes(const QwenTextConfig& cfg, int hash_heads, in
   const size_t M = static_cast<size_t>(std::max(max_tokens, 0));
   const size_t heads = static_cast<size_t>((cfg.ngram_size - 1) * cfg.heads_per_ngram);
   const size_t hd = static_cast<size_t>(cfg.ple_embed_dim) / std::max<size_t>(heads, 1);
-  const size_t row = cfg.ngram_table_nvfp4 ? hd / 2 + hd / kQwenNvfp4Group : hd;
+  const size_t row = cfg.qwen4_native_experts ? hd * sizeof(uint16_t)
+      : cfg.ngram_table_nvfp4 ? hd / 2 + hd / kQwenNvfp4Group : hd;
   return M * heads * 4 + M * static_cast<size_t>(hash_heads) * row;
 }
 
 // The staged row's stored bytes (see the constructor): the codes, the NVFP4
 // scales, and where a staging buffer's scale region starts.
 size_t QwenPleLayer::stage_code_bytes() const {
+  if (table_.raw_bf16) return static_cast<size_t>(head_dim_) * sizeof(uint16_t);
   return table_.fp4 ? static_cast<size_t>(head_dim_ / 2) : static_cast<size_t>(head_dim_);
 }
 size_t QwenPleLayer::stage_scale_bytes() const {
@@ -1775,11 +1780,14 @@ void QwenPleLayer::embed(const int64_t* tokens, int rows, const int32_t* req_ids
     staged_rows_ = 0;
     return;
   }
-  if (!(table_.rows_e4m3 || (table_.fp4 && table_.rows_fp4 && table_.rows_fp4_scales)))
+  if (!(table_.rows_e4m3 || table_.rows_bf16 || (table_.fp4 && table_.rows_fp4 && table_.rows_fp4_scales)))
     throw std::invalid_argument("QwenPleLayer: null table");
   qwen_ple_hash_ids_rows(tokens, rows, req_ids, pos, req_spans, num_requests, ctx, eos_, d_mult_,
                          d_vocab_, d_offset_, heads_, heads_per_ngram_, ids_, stream);
-  if (table_.fp4)
+  if (table_.raw_bf16)
+    qwen_ple_gather_raw_bf16(table_.rows_bf16, table_.row_begin, table_.rows, ids_, rows, heads_,
+                            w_.hash_head_begin, w_.hash_heads, head_dim_, e_, stream);
+  else if (table_.fp4)
     qwen_ple_gather_fp4_bf16(table_.rows_fp4, table_.rows_fp4_scales, table_.row_begin, table_.rows, table_.scale,
                              ids_, rows, heads_, w_.hash_head_begin, w_.hash_heads, head_dim_, e_, stream);
   else
@@ -1790,7 +1798,9 @@ void QwenPleLayer::embed(const int64_t* tokens, int rows, const int32_t* req_ids
 // The staged rows' conversion in the table's form (the device gather's
 // arithmetic either way).
 void QwenPleLayer::gather_staged(uint8_t* staging, int rows, cudaStream_t stream) {
-  if (table_.fp4)
+  if (table_.raw_bf16)
+    qwen_ple_gather_staged_raw_bf16(staging, rows, w_.hash_heads, head_dim_, e_, stream);
+  else if (table_.fp4)
     qwen_ple_gather_staged_fp4_bf16(staging, stage_scales(staging), table_.scale, rows, w_.hash_heads, head_dim_, e_,
                                     stream);
   else

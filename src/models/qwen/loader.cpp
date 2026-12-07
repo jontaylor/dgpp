@@ -1,4 +1,5 @@
 #include "models/qwen/loader.hpp"
+#include "models/qwen/native_binding.hpp"
 #include "kernels/packq_head.hpp"
 
 #include "loaders/fp8_quant.hpp"
@@ -104,6 +105,7 @@ float qwen_ngram_table_scale(const QwenTextConfig& cfg, const TensorInfo& t) {
 // table's codes (head_dim / 2) and scales (head_dim / 16) — summed.
 size_t qwen_ngram_row_bytes(const QwenTextConfig& cfg) {
   const int hd = cfg.ngram_geometry().head_dim;
+  if (cfg.qwen4_native_experts) return static_cast<size_t>(hd) * sizeof(uint16_t);
   return cfg.ngram_table_nvfp4 ? static_cast<size_t>(hd / 2 + hd / kQwenNvfp4Group) : static_cast<size_t>(hd);
 }
 
@@ -749,6 +751,88 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     a.index_k_norm = load_bf16(p + "indexer.k_layernorm.weight");
   }
 
+  void build_native_experts(const std::string& prefix) {
+    auto& resident = out.moe.native_experts;
+    const int E = cfg.num_experts, H = cfg.hidden_size, I = static_cast<int>(geo.local_inter);
+    const bool packed = *cfg.qwen4_native_experts == Qwen4NativeExperts::ScaleSweepV1
+                        && out.layer != cfg.mtp_layer();
+    struct Plane {
+      uint8_t* values = nullptr;
+      uint8_t* scales = nullptr;
+      float* multiplier = nullptr;
+      size_t value_bytes = 0;
+      size_t scale_bytes = 0;
+      int rows = 0;
+      int columns = 0;
+    };
+    std::array<Plane, 3> planes;
+    const std::array<std::string, 3> names = packed
+        ? std::array<std::string, 3>{prefix + "gate_up_proj.gate", prefix + "gate_up_proj.up",
+                                    prefix + "down_proj.down"}
+        : std::array<std::string, 3>{prefix + "gate_up_proj", prefix + "gate_up_proj",
+                                    prefix + "down_proj"};
+    // Count and copy share the same plane layout. Each device region is
+    // contiguous over all experts of one projection, with one slice per expert.
+    for (size_t part = 0; part < planes.size(); ++part) {
+      auto& plane = planes[part];
+      plane.rows = part < 2 ? I : H;
+      plane.columns = part < 2 ? H : I;
+      const size_t elements = static_cast<size_t>(plane.rows) * plane.columns;
+      plane.value_bytes = packed ? elements / 2 : elements * sizeof(uint16_t);
+      plane.values = static_cast<uint8_t*>(bump.alloc(E * plane.value_bytes));
+      note_read(expected(names[part] + (packed ? ".packed" : "")), E * plane.value_bytes);
+      if (packed) {
+        plane.scale_bytes = elements / 16;
+        plane.scales = static_cast<uint8_t*>(bump.alloc(E * plane.scale_bytes));
+        plane.multiplier = static_cast<float*>(bump.alloc(E * sizeof(float)));
+        note_read(expected(names[part] + ".scale"), E * plane.scale_bytes);
+        note_read(expected(names[part] + ".global"), E * sizeof(float));
+      }
+    }
+
+    if (bump.counting) return;
+    resident.resize(E);
+    std::unordered_map<std::string, const TensorInfo*> fields;
+    for (int e = 0; e < E; ++e) {
+      std::array<QwenNativeProjection, 3> host;
+      if (copy) {
+        host = qwen_bind_native_expert(cfg, out.layer, e, geo.rank, geo.world,
+          [&](std::string_view name) -> const TensorInfo& {
+            auto [it, inserted] = fields.try_emplace(std::string(name), nullptr);
+            if (inserted) it->second = &source(it->first);
+            return *it->second;
+          });
+      }
+      for (size_t part = 0; part < planes.size(); ++part) {
+        const auto& plane = planes[part];
+        auto* values = plane.values + e * plane.value_bytes;
+        auto* scales = packed ? plane.scales + e * plane.scale_bytes : nullptr;
+        auto* global = packed ? plane.multiplier + e : nullptr;
+        resident[e][part] = {values, scales, global, plane.rows, plane.columns};
+        if (!copy) continue;
+        auto transfer = [&](uint8_t* device, const QwenNativeRows& from, size_t bytes) {
+          if (static_cast<size_t>(from.rows) * from.row_bytes != bytes)
+            fail("native expert source/target sizes differ");
+          uint8_t* target = bump.host(device);
+          if (from.row_bytes == from.stride_bytes) {
+            std::memcpy(target, from.row(0).data(), bytes);
+          } else {
+            for (int64_t row = 0; row < from.rows; ++row)
+              std::memcpy(target + row * from.row_bytes, from.row(row).data(), from.row_bytes);
+          }
+        };
+        const auto& view = host[part];
+        transfer(values, view.values, plane.value_bytes);
+        if (packed) {
+          transfer(scales, view.scales, plane.scale_bytes);
+          const float multiplier = view.global_scale();
+          std::memcpy(bump.host(global), &multiplier, sizeof(multiplier));
+        }
+      }
+    }
+    for (const auto& [name, tensor] : fields) consumed(*tensor);
+  }
+
   void build_moe(const std::string& p) {
     QwenMoeResident& m = out.moe;
     m.router = load_bf16(p + "gate.weight");
@@ -779,6 +863,10 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
       m.shared[0] = load_bf16_rows(sp + "gate_proj.weight", r * S, S);
       m.shared[1] = load_bf16_rows(sp + "up_proj.weight", r * S, S);
       m.shared[2] = load_bf16_cols(sp + "down_proj.weight", r * S, S);
+    }
+    if (cfg.qwen4_native_experts) {
+      build_native_experts(p + "experts.");
+      return;
     }
     const int E = cfg.num_experts;
     // The AutoRound hybrid: every layer's experts (the draft layer's too) as
@@ -1086,9 +1174,11 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     (void)load_raw(ep + "layer_multipliers");
     (void)load_raw(ep + "ngram_heads_offsets");
     (void)load_raw(ep + "ngram_heads_vocab_sizes");
-    const std::string scale_name = qwen_ngram_table_scale_name(cfg, ep);
-    (void)load_raw(scale_name);
-    if (copy) l.table_scale = qwen_ngram_table_scale(cfg, *tensors.at(scale_name));
+    if (!cfg.qwen4_native_experts) {
+      const std::string scale_name = qwen_ngram_table_scale_name(cfg, ep);
+      (void)load_raw(scale_name);
+      if (copy) l.table_scale = qwen_ngram_table_scale(cfg, *tensors.at(scale_name));
+    }
   }
 
   void build_layer(int layer) {
@@ -1163,8 +1253,8 @@ QwenLocalGeometry QwenLocalGeometry::from_config(const QwenTextConfig& cfg, int 
 // ---- the family hooks (loaders/resident_stream.hpp) -------------------------
 
 void QwenLoaderFamily::validate_binding(const QwenTextConfig& cfg, const PresentMap& present) {
-  if (cfg.qwen4_native_experts)
-    throw std::runtime_error("qwen loader: native Qwen4 views are host-only; resident PLE and routed dispatch are not connected");
+  if (cfg.qwen4_native_experts && g_dense_weights_fp8)
+    throw std::invalid_argument("qwen loader: native parity requires the checkpoint's BF16 dense stack");
   const QwenBindReport rep = qwen_validate_text_binding(cfg, present);
   if (rep.ok()) return;
   std::string msg = "qwen loader: checkpoint binding failed: ";
@@ -1252,7 +1342,7 @@ size_t QwenLoaderFamily::extra_resident_bytes(const QwenTextConfig& cfg, int ran
 // The restored PLE layer's host-side scale: from the source when mapped.
 void QwenLoaderFamily::after_restore(const QwenTextConfig& cfg, int layer,
                                      const LoaderTensorMap& tensors, QwenLayerResident& out) {
-  if (!out.has_ple || tensors.empty()) return;
+  if (!out.has_ple || tensors.empty() || cfg.qwen4_native_experts) return;
   const std::string name = qwen_ngram_table_scale_name(cfg, qwen_layer_prefix(cfg, layer) + "ple.ple_embedding.");
   out.ple.table_scale = qwen_ngram_table_scale(cfg, *tensors.at(name));
 }
@@ -1689,16 +1779,18 @@ void QwenNgramTableMmap::gather(const int32_t* ids, int n, int heads, int head_b
 }
 
 const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
-  if (table_.rows_e4m3 || table_.rows_fp4 || mmap_table_ || cfg_.ple_layer_ids.empty()) return table_;
+  if (table_.rows_e4m3 || table_.rows_bf16 || table_.rows_fp4 || mmap_table_ || cfg_.ple_layer_ids.empty()) return table_;
   if (sources_released_)
     throw std::runtime_error("qwen loader: load_ngram_table after the checkpoint sources were released");
   const QwenNgramGeometry g = cfg_.ngram_geometry();
   const int64_t hd = g.head_dim;
   const int64_t row_begin = geo_.table_row_begin, rows = geo_.table_rows;
   const bool fp4 = cfg_.ngram_table_nvfp4;
-  // The stored row: head_dim e4m3 codes, or the NVFP4 table's head_dim / 2
-  // code bytes with a separate head_dim / 16 scale tensor per shard.
-  const size_t code_bytes = fp4 ? static_cast<size_t>(hd / 2) : static_cast<size_t>(hd);
+  const bool raw = cfg_.qwen4_native_experts.has_value();
+  // Native PLE is raw BF16. The other formats store E4M3 bytes or
+  // E2M1 codes beside a separate scale plane.
+  const size_t code_bytes = fp4 ? static_cast<size_t>(hd / 2)
+                                : static_cast<size_t>(hd) * (raw ? sizeof(uint16_t) : 1);
   const size_t scale_bytes = fp4 ? static_cast<size_t>(hd / kQwenNvfp4Group) : 0;
   const std::string p = qwen_layer_prefix(cfg_, cfg_.ple_layer()) + "ple.ple_embedding.";
   auto tensor = [&](const std::string& name) -> const TensorInfo& {
@@ -1707,7 +1799,8 @@ const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
     return *it->second;
   };
   table_.fp4 = fp4;
-  table_.scale = qwen_ngram_table_scale(cfg_, tensor(qwen_ngram_table_scale_name(cfg_, p)));
+  table_.raw_bf16 = raw;
+  table_.scale = raw ? 1.0f : qwen_ngram_table_scale(cfg_, tensor(qwen_ngram_table_scale_name(cfg_, p)));
   table_.row_begin = row_begin;
   table_.rows = rows;
   table_.head_dim = static_cast<int>(hd);
@@ -1738,7 +1831,7 @@ const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
     DGPP_LOG_INFO("qwen loader: rank {} n-gram table rows [{}, {}) mmap'ed from the checkpoint ({:.2f} GiB mapped, "
                   "{}, scale {})",
                   rank_, row_begin, row_begin + rows, mmap_table_->mapped_bytes() / (1024.0 * 1024.0 * 1024.0),
-                  fp4 ? "NVFP4 codes + scales" : "e4m3", table_.scale);
+                  fp4 ? "NVFP4 codes + scales" : raw ? "raw BF16" : "e4m3", table_.scale);
     return table_;
   }
   const size_t bytes = static_cast<size_t>(rows) * (code_bytes + scale_bytes);
@@ -1767,14 +1860,22 @@ const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
     }
     if (residency_ == QwenResidency::Resident && t.owner) t.owner->discard(t);
   };
-  for (int s = 0; s < cfg_.split_ngram_parts; ++s) {
-    const int64_t s_begin = static_cast<int64_t>(s) * cap;
-    const int64_t s_end = s_begin + qwen_ngram_shard_rows(cfg_, s);
-    const int64_t lo = std::max(row_begin, s_begin), hi = std::min(row_end, s_end);
-    if (lo >= hi) continue;
-    const std::string sp = p + "ngram_embedding.shard_" + std::to_string(s);
-    copy_rows(tensor(sp + ".weight"), s_begin, lo, hi, code_bytes, dst_codes);
-    if (fp4) copy_rows(tensor(sp + ".weight_scale"), s_begin, lo, hi, scale_bytes, dst_scales);
+  if (raw) {
+    const auto parts = qwen_bind_native_ple(cfg_, rank_, world_,
+        [&](std::string_view name) -> const TensorInfo& { return tensor(std::string(name)); });
+    for (const auto& part : parts)
+      copy_rows(*part.weights.tensor, static_cast<int64_t>(part.shard) * cap, part.table_row,
+                part.table_row + part.weights.rows, part.weights.row_bytes, dst_codes);
+  } else {
+    for (int s = 0; s < cfg_.split_ngram_parts; ++s) {
+      const int64_t s_begin = static_cast<int64_t>(s) * cap;
+      const int64_t s_end = s_begin + qwen_ngram_shard_rows(cfg_, s);
+      const int64_t lo = std::max(row_begin, s_begin), hi = std::min(row_end, s_end);
+      if (lo >= hi) continue;
+      const std::string sp = p + "ngram_embedding.shard_" + std::to_string(s);
+      copy_rows(tensor(sp + ".weight"), s_begin, lo, hi, code_bytes, dst_codes);
+      if (fp4) copy_rows(tensor(sp + ".weight_scale"), s_begin, lo, hi, scale_bytes, dst_scales);
+    }
   }
   if (done != bytes)
     throw std::runtime_error("qwen loader: the n-gram shards did not cover this rank's rows");
@@ -1782,6 +1883,8 @@ const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
   if (fp4) {
     table_.rows_fp4 = dst_codes;
     table_.rows_fp4_scales = dst_scales;
+  } else if (raw) {
+    table_.rows_bf16 = reinterpret_cast<const uint16_t*>(dst_codes);
   } else {
     table_.rows_e4m3 = dst_codes;
   }
