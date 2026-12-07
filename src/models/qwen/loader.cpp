@@ -1145,10 +1145,9 @@ QwenLocalGeometry QwenLocalGeometry::from_config(const QwenTextConfig& cfg, int 
     const QwenNgramGeometry ng = cfg.ngram_geometry();
     g.hash_heads = ng.heads / world;
     g.hash_head_begin = g.hash_heads * rank;
-    g.table_row_begin = ng.head_offset[static_cast<size_t>(g.hash_head_begin)];
-    const int last = g.hash_head_begin + g.hash_heads;  // one past
-    const int64_t end = last < ng.heads ? ng.head_offset[static_cast<size_t>(last)] : ng.total_rows;
-    g.table_rows = end - g.table_row_begin;
+    const auto [begin, end] = qwen_tp_ple_rows(cfg, rank, world);
+    g.table_row_begin = begin;
+    g.table_rows = end - begin;
   }
   if (head == QwenHeadSharding::VocabSharded) {
     const auto [b, n] = lm_head_slice(cfg, rank, world);
@@ -1164,6 +1163,8 @@ QwenLocalGeometry QwenLocalGeometry::from_config(const QwenTextConfig& cfg, int 
 // ---- the family hooks (loaders/resident_stream.hpp) -------------------------
 
 void QwenLoaderFamily::validate_binding(const QwenTextConfig& cfg, const PresentMap& present) {
+  if (cfg.qwen4_native_experts)
+    throw std::runtime_error("qwen loader: native Qwen4 views are host-only; resident PLE and routed dispatch are not connected");
   const QwenBindReport rep = qwen_validate_text_binding(cfg, present);
   if (rep.ok()) return;
   std::string msg = "qwen loader: checkpoint binding failed: ";

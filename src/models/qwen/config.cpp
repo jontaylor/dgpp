@@ -112,7 +112,8 @@ uint64_t splitmix64(uint64_t x) {
 }  // namespace
 
 QwenTextConfig QwenTextConfig::parse(const minijson::Value& tc,
-                                     const minijson::Value* quantization_config) {
+                                     const minijson::Value* quantization_config,
+                                     std::optional<Qwen4NativeExperts> native) {
   if (!tc.is_object()) reject("text_config", "not an object");
   QwenTextConfig c;
   const std::string model_type = optional_string(tc, "model_type", "qwen4_exp_text");
@@ -334,6 +335,15 @@ QwenTextConfig QwenTextConfig::parse(const minijson::Value& tc,
     reject("mtp_use_dedicated_embeddings", "the draft shares the embeddings");
 
   // --- quantization -----------------------------------------------------------
+  if (native) {
+    if (!qwen4_moe || (quantization_config && !quantization_config->is_null()))
+      throw std::runtime_error("native Qwen4 binding requires unquantized Qwen4MoE config metadata");
+    c.qwen4_native_experts = native;
+    c.experts_fp8 = false;
+    c.ngram_table_fp8 = false;
+    (void)c.ngram_geometry();
+    return c;
+  }
   if (quantization_config == nullptr || quantization_config->is_null())
     throw std::runtime_error(
         "Qwen quantization_config: missing — the engine implements the FP8 "
@@ -576,18 +586,28 @@ QwenTextConfig QwenTextConfig::parse(const minijson::Value& tc,
   return c;
 }
 
-QwenTextConfig QwenTextConfig::from_json_file(const std::string& path) {
+namespace {
+QwenTextConfig from_qwen_json(const std::string& path, std::optional<Qwen4NativeExperts> native) {
   // The parsed values view the text: it must outlive the parse.
   const std::string json = read_file(path);
   const auto parsed = minijson::parse(json);
   const minijson::Value* tc = parsed.root.find("text_config");
   if (!tc) throw std::runtime_error("config " + path + ": missing text_config object");
-  QwenTextConfig c = parse(*tc, parsed.root.find("quantization_config"));
+  QwenTextConfig c = QwenTextConfig::parse(*tc, parsed.root.find("quantization_config"), native);
   // A checkpoint that ships a vision tower serves images with it; the root
   // object holds both the tower's config and the image token ids.
   if (const auto* vision = parsed.root.find("vision_config"); vision && !vision->is_null())
     c.vision = QwenVisionConfig::parse(parsed.root, c.hidden_size);
   return c;
+}
+}  // namespace
+
+QwenTextConfig QwenTextConfig::from_json_file(const std::string& path) {
+  return from_qwen_json(path, std::nullopt);
+}
+
+QwenTextConfig QwenTextConfig::for_native_binding(const std::string& path, Qwen4NativeExperts format) {
+  return from_qwen_json(path, format);
 }
 
 int QwenTextConfig::num_gdn_layers() const {

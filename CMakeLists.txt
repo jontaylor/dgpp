@@ -633,6 +633,7 @@ dgpp_set_common(dgpp_models_dflash2)
 add_library(dgpp_models_qwen STATIC
   src/models/qwen/config.cpp
   src/models/qwen/binding.cpp
+  src/models/qwen/native_binding.cpp
   src/models/qwen/config35.cpp
   src/models/qwen/binding35.cpp
   src/models/qwen/gdn_reference.cpp

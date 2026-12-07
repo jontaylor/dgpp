@@ -17,6 +17,7 @@
 namespace dgpp {
 
 enum class QwenLayerKind : int { Gdn, Qsa };
+enum class Qwen4NativeExperts { FusedBf16, ScaleSweepV1 };
 
 // The hashed n-gram table's geometry, derived from config alone the way
 // the reference derives it (§1.7): head h's vocabulary is the (h+1)-th
@@ -109,6 +110,9 @@ struct QwenTextConfig {
   // the n-gram table e4m3 with one BF16 per-tensor scale; everything else
   // BF16. The engine has no other format for this family yet.
   bool experts_fp8 = true;
+  // Only set by the explicit host binding path. Ordinary serving still
+  // requires the existing FP8 format until native dispatch is wired.
+  std::optional<Qwen4NativeExperts> qwen4_native_experts;
   bool experts_fp8_scales_f32 = false;
   // The NVIDIA NVFP4 release: the backbone's routed experts as
   // e2m1 codes x e4m3 scales per 16 x an F32 per-tensor scale; the MTP
@@ -191,9 +195,11 @@ struct QwenTextConfig {
   ImageTokens image_tokens() const { return vision ? vision->tokens : ImageTokens{}; }
 
   static QwenTextConfig parse(const minijson::Value& text_config,
-                              const minijson::Value* quantization_config);
+                              const minijson::Value* quantization_config,
+                              std::optional<Qwen4NativeExperts> native = std::nullopt);
   // Reads config.json from disk (the root object) and dispatches to parse().
   static QwenTextConfig from_json_file(const std::string& path);
+  static QwenTextConfig for_native_binding(const std::string& path, Qwen4NativeExperts format);
 
   int num_gdn_layers() const;
   int num_qsa_layers() const;

@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/dtypes.hpp"
@@ -156,6 +157,8 @@ QwenBindReport qwen_validate_text_binding(
 // dense stack (dense_mxfp8_shipped) adds: every K-sliced projection's
 // local K (the GDN out_proj's value columns, the QSA o_proj's head
 // columns, the shared down's S/W) a multiple of its 32-wide scale group.
+std::pair<int64_t, int64_t> qwen_tp_ple_rows(const QwenTextConfig& cfg, int rank, int world);
+
 void qwen_tp_validate_geometry(const QwenTextConfig& cfg, int rank, int world);
 // The MXFP8 scale group (columns per e8m0 byte) and the NVFP4 table's
 // code group (elements per e4m3 scale).

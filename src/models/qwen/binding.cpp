@@ -165,6 +165,26 @@ void expect_moe(TensorList& out, const std::string& p, const QwenTextConfig& cfg
   add_dense(out, p + "shared_expert.down_proj.weight", H, S, QwenWeightClass::SharedExpert, layer, cfg);
   const int64_t I = cfg.moe_intermediate_size;
   const int64_t E = cfg.num_experts;
+  if (cfg.qwen4_native_experts) {
+    const std::string ep = p + "experts.";
+    // ScaleSweep only replaces backbone routed experts. Its stored draft
+    // tensors remain the original fused BF16 pair.
+    if (*cfg.qwen4_native_experts == Qwen4NativeExperts::FusedBf16 || layer == cfg.mtp_layer()) {
+      add_bf16(out, ep + "gate_up_proj", {E, 2 * I, H}, QwenWeightClass::RoutedExpert, layer);
+      add_bf16(out, ep + "down_proj", {E, H, I}, QwenWeightClass::RoutedExpert, layer);
+      return;
+    }
+    auto add_packed = [&](const std::string& base, int64_t rows, int64_t cols) {
+      const auto cls = QwenWeightClass::RoutedExpert;
+      add(out, base + ".packed", DType::U8, {E, rows, cols / 2}, cls, layer, -1, QwenTensorRole::Fp4Payload);
+      add(out, base + ".scale", DType::F8_E4M3, {E, rows, cols / 16}, cls, layer, -1, QwenTensorRole::Fp4Scale);
+      add(out, base + ".global", DType::F32, {E}, cls, layer, -1, QwenTensorRole::Fp4Global);
+    };
+    add_packed(ep + "gate_up_proj.gate", I, H);
+    add_packed(ep + "gate_up_proj.up", I, H);
+    add_packed(ep + "down_proj.down", H, I);
+    return;
+  }
   // The AutoRound hybrid: every layer's experts (the draft layer's too) as
   // int4 GPTQ triples.
   if (cfg.experts_gptq_int4) {
@@ -232,6 +252,14 @@ void expect_ple(TensorList& out, const std::string& p, const QwenTextConfig& cfg
   add(out, ep + "layer_multipliers", DType::I64, {cfg.ngram_size}, c, layer);
   add(out, ep + "ngram_heads_offsets", DType::I64, {g.heads}, c, layer);
   add(out, ep + "ngram_heads_vocab_sizes", DType::I64, {g.heads}, c, layer);
+  if (cfg.qwen4_native_experts) {
+    for (int shard = 0; shard < cfg.split_ngram_parts; ++shard) {
+      const std::string name = ep + "ngram_embedding.shard_" + std::to_string(shard) + ".weight";
+      add(out, name, DType::BF16, {qwen_ngram_shard_rows(cfg, shard), g.head_dim},
+          QwenWeightClass::PleTable, layer, shard, QwenTensorRole::NgramShard);
+    }
+    return;
+  }
   if (cfg.ngram_table_nvfp4) {
     // The QAD export's table: e2m1 codes with e4m3 scales per 16 and one
     // F32 global (modelopt's layout, the experts' triple at table scale).
@@ -432,6 +460,17 @@ QwenBindReport qwen_validate_text_binding(
     push_error(std::format("unexpected tensor '{}'", name));
   }
   return rep;
+}
+
+std::pair<int64_t, int64_t> qwen_tp_ple_rows(const QwenTextConfig& cfg, int rank, int world) {
+  qwen_tp_validate_geometry(cfg, rank, world);
+  if (cfg.ple_layer_ids.empty()) return {0, 0};
+  const QwenNgramGeometry g = cfg.ngram_geometry();
+  const int heads_per_rank = g.heads / world;
+  const int first = rank * heads_per_rank;
+  const int next = first + heads_per_rank;
+  return {g.head_offset.at(static_cast<size_t>(first)),
+          next < g.heads ? g.head_offset.at(static_cast<size_t>(next)) : g.total_rows};
 }
 
 void qwen_tp_validate_geometry(const QwenTextConfig& cfg, int rank, int world) {
