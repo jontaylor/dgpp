@@ -3747,6 +3747,8 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string effective_config = canonical();
+  if (const char* keys = std::getenv("DGPP_PRIVATE_PREFIX_KEYS"); keys && std::string_view(keys) == "1")
+    effective_config += " private_prefix_keys=1";
   if (!ngram_table_model.empty()) {
     // A repository can advance refs/main. Bind reusable KV and the rank
     // agreement check to the table snapshot that this rank actually opened.

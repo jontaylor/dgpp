@@ -153,8 +153,6 @@ Scheduler::Scheduler(SchedulerEngine* engine,
   // The NVMe cold tier (issue #26): the engine's slab geometry becomes the
   // disk index's; without the memory cache there is nothing to spill.
   disk_info_ = engine_->disk_info();
-  if (pc.isolate_key && disk_info_.enabled)
-    throw std::invalid_argument("Private prefix keys require the in-memory cache alone");
   if (disk_info_.enabled && !cache_.enabled()) {
     DGPP_LOG_WARN("sched: the NVMe cache is configured but the prefix cache is off — the cold tier stays off");
     disk_info_ = SchedulerEngine::DiskInfo{};
@@ -173,6 +171,7 @@ Scheduler::Scheduler(SchedulerEngine* engine,
     dc.block_tokens = std::max<int64_t>(0, prefix_info_.block_tokens);
     dc.min_tokens = std::max<int64_t>(0, disk_info_.min_tokens);
     dc.pin_max_pct = policy_.prefix_pin_max_pct;
+    dc.isolate_key = pc.isolate_key;
     disk_ = DiskCache(dc);
     // A previous run's index the world adopted: its entries, with their
     // ids read back from the slab, become resident before the first tick
@@ -463,7 +462,7 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
   // is worth a restore first; one at the same cut is the memory entry's
   // own copy (or a duplicate the memory index would refuse).
   if (disk_.enabled()) {
-    const int d = disk_.lookup(r.spec.prompt, r.cuts, r.cut_hashes, r.cache_images);
+    const int d = disk_.lookup(r.spec.prompt, r.cuts, r.cut_hashes, r.cache_images, r.spec.cache_key);
     if (d >= 0 && disk_.entry(d).position > plan.attach_position) plan.disk_entry = d;
   }
   return plan;

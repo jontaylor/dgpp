@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -48,6 +49,7 @@ class DiskCache {
     // pinned entry is as evictable as any other (one tenant cannot pin
     // the whole tier against everyone else). 100: pins always protect.
     int pin_max_pct = 50;
+    bool isolate_key = false;
   };
   enum class State : int { kSpilling = 0, kResident = 1, kRestoring = 2 };
   struct Entry {
@@ -199,9 +201,10 @@ class DiskCache {
   // the prompt's first `position` ids and a matching lookahead token; -1
   // when none. Entries still spilling are the memory index's to find.
   int lookup(const std::vector<int64_t>& prompt, const std::vector<int64_t>& cuts,
-             const std::vector<uint64_t>& cut_hashes, const PrefixCache::Images& images = {}) const;
+             const std::vector<uint64_t>& cut_hashes, const PrefixCache::Images& images = {},
+             std::string_view key = {}) const;
   int find_exact(const int64_t* ids, int64_t n, uint64_t hash, const PrefixCache::Images& images,
-                 int64_t next_token) const;
+                 int64_t next_token, std::string_view key = {}) const;
 
   // ---- spills ----------------------------------------------------------
   // Plans an entry over ids[0..position) whose full blocks have the given

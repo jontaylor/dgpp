@@ -106,6 +106,30 @@ DGPP_TEST(disk_cache_spill_restore_state_machine_and_lookup) {
   require(d.lookup(prompt, cuts, hashes) == plan2.entry, "the deeper entry is offered now");
 }
 
+DGPP_TEST(disk_cache_private_key_isolates_matches_and_duplicates) {
+  auto cfg = config(32);
+  cfg.isolate_key = true;
+  DiskCache disk(cfg);
+  const auto prompt = counted(12);
+  std::vector<int64_t> cuts;
+  std::vector<uint64_t> hashes;
+  cuts_for(prompt, {8}, &cuts, &hashes);
+  const auto spill = [&](const std::string& key, uint64_t id) {
+    return disk.begin_spill(prompt.data(), 8, -1, {}, 0, identities(2, id * 2), 0, id, id, -1, key);
+  };
+  const auto a = spill("a", 1);
+  require(a.ok, "first spill");
+  disk.commit_spill(a.entry);
+  require(disk.lookup(prompt, cuts, hashes, {}, "b") < 0 && disk.lookup(prompt, cuts, hashes) < 0,
+          "another key and an empty key both miss");
+  const auto b = spill("b", 2);
+  require(b.ok && b.entry != a.entry, "identical tokens under a different key get their own entry");
+  disk.commit_spill(b.entry);
+  require(spill("a", 3).duplicate, "identical tokens and key deduplicate");
+  require(disk.lookup(prompt, cuts, hashes, {}, "a") == a.entry &&
+          disk.lookup(prompt, cuts, hashes, {}, "b") == b.entry, "each key restores its own entry");
+}
+
 DGPP_TEST(disk_cache_aborts_release_records_and_dedupes_identical_entries) {
   DiskCache d(config(/*pages=*/12));
   const auto prompt = counted(20);

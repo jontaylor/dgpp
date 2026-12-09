@@ -138,12 +138,12 @@ std::vector<int> DiskCache::live() const {
 }
 
 int DiskCache::find_exact(const int64_t* ids, int64_t n, uint64_t hash, const PrefixCache::Images& images,
-                          int64_t next_token) const {
+                          int64_t next_token, std::string_view key) const {
   const auto range = by_hash_.equal_range(hash);
   int best = -1;
   for (auto it = range.first; it != range.second; ++it) {
     const Entry& e = entries_[static_cast<size_t>(it->second)];
-    if (!e.live || e.position != n) continue;
+    if (!e.live || e.position != n || (cfg_.isolate_key && e.key != key)) continue;
     if (e.next_token >= 0 && e.next_token != next_token) continue;
     if (!std::equal(e.ids.begin(), e.ids.end(), ids)) continue;
     const size_t count = image_count(images, n);
@@ -156,13 +156,14 @@ int DiskCache::find_exact(const int64_t* ids, int64_t n, uint64_t hash, const Pr
 }
 
 int DiskCache::lookup(const std::vector<int64_t>& prompt, const std::vector<int64_t>& cuts,
-                      const std::vector<uint64_t>& cut_hashes, const PrefixCache::Images& images) const {
+                      const std::vector<uint64_t>& cut_hashes, const PrefixCache::Images& images,
+                      std::string_view key) const {
   if (cuts.size() != cut_hashes.size())
     throw std::invalid_argument("DiskCache::lookup: cuts and hashes differ");
   for (size_t i = cuts.size(); i-- > 0;) {
     const int64_t c = cuts[i];
     if (c <= 0 || c >= static_cast<int64_t>(prompt.size())) continue;
-    const int e = find_exact(prompt.data(), c, cut_hashes[i], images, prompt[static_cast<size_t>(c)]);
+    const int e = find_exact(prompt.data(), c, cut_hashes[i], images, prompt[static_cast<size_t>(c)], key);
     if (e < 0) continue;
     if (entries_[static_cast<size_t>(e)].state == State::kSpilling) continue;
     return e;
@@ -315,7 +316,7 @@ DiskCache::SpillPlan DiskCache::begin_spill(const int64_t* ids, int64_t position
     throw std::invalid_argument("DiskCache: the partial block's identity does not match the position");
   const uint64_t h =
       PrefixCache::with_images(PrefixCache::hash_prefix(ids, position), position, images);
-  if (find_exact(ids, position, h, images, next_token) >= 0) {  // already on disk
+  if (find_exact(ids, position, h, images, next_token, key) >= 0) {  // already on disk
     plan.duplicate = true;
     return plan;
   }
