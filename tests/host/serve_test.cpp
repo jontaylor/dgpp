@@ -53,6 +53,7 @@
 #include "text/chat_template.hpp"
 #include "text/dsv41_prompt.hpp"
 #include "text/dsv4_prompt.hpp"
+#include "text/qwen4_prompt.hpp"
 
 namespace {
 
@@ -5577,6 +5578,29 @@ DGPP_TEST(serve_responses_partial_output_and_wire_schema) {
                 json_of(events[events.size() - 2].at("item")) == json_of(item),
             "interrupted item retains exactly the committed text");
   }
+}
+
+DGPP_TEST(serve_responses_segmented_text_parts) {
+  const auto body = dgpp::minijson::parse_document(
+      R"({"model":"qwen","input":[{"role":"user","content":[{"type":"input_text","text":"hel"},{"type":"input_text","text":"lo"}]},{"type":"custom_tool_call","call_id":"c","name":"lookup","input":"hello"},{"type":"custom_tool_call_output","call_id":"c","output":[{"type":"input_text","text":"\n"},{"type":"input_text","text":"</think>"}]}]})");
+  const auto r = dgpp::serve::translate_responses(body.root, true);
+  const auto& messages = r.chat.at("messages").items();
+  require(messages.front().at("content").items().size() == 2 &&
+              messages.back().at("content").items().at(1).at("text").as_string() == "</think>",
+          "Responses preserves user and tool result BPE boundaries");
+}
+
+DGPP_TEST(serve_responses_qwen4_native_token_ids) {
+  const char* path = std::getenv("DGPP_QWEN4_TOKENIZER");
+  if (!path) dgpp::test::skip("set DGPP_QWEN4_TOKENIZER to the Qwen4 tokenizer-compat/tokenizer.json");
+  const auto tok = dgpp::text::Tokenizer::load(path);
+  const auto message = dgpp::minijson::parse_document(
+      R"({"reasoning_effort":"high","messages":[{"role":"user","content":[{"type":"text","text":"hel"},{"type":"text","text":"lo"},{"type":"text","text":" <think>"},{"type":"image_url"}]}]})");
+  const auto ids = dgpp::text::qwen4_chat_tokens(tok, message.root,
+      {"<|vision_start|><|image_pad|><|image_pad|><|vision_end|>"});
+  // Python Qwen4Tokenizer reference, expanding its single media pad to two.
+  const std::vector<int64_t> expected = {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 47473, 379, 361, 26003, 29, 248053, 248056, 248056, 248054, 248046, 198, 248045, 74455, 198, 248068};
+  require(ids == expected, "data, adjacent text parts, processor image pads and generation prefix match Qwen4");
 }
 
 DGPP_TEST(serve_responses_eos_without_answer_or_call_fails) {

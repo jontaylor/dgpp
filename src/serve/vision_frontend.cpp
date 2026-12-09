@@ -1,5 +1,6 @@
 #include "serve/vision_frontend.hpp"
 
+#include <algorithm>
 #include <iomanip>
 #include <locale>
 #include <sstream>
@@ -30,7 +31,19 @@ bool VisionFrontend::supports_video() const {
 ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& globals) const {
   using V = minijson::Value;
   ChatInput out;
+  if (segmented_chat()) {
+    const auto& messages = globals.at("messages").items();
+    const bool has_media = std::any_of(messages.begin(), messages.end(), [](const V& m) {
+      const auto* content = m.find("content");
+      return content && std::any_of(content->items().begin(), content->items().end(), [](const V& part) {
+        const auto* type = part.find("type");
+        return type && (type->as_string() == "image_url" || type->as_string() == "video_url");
+      });
+    });
+    if (!has_media) return TextFrontend::prepare_chat(globals);
+  }
   std::vector<V> messages;
+  std::vector<std::string> media_placeholders;
   size_t image_bytes = 0;
   const auto& original = globals.at("messages").items();
   for (size_t i = 0; i < original.size(); ++i) {
@@ -81,7 +94,8 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
           }
           out.images.push_back(std::move(image));
         }
-        parts.push_back(V::make_object({{"type", V::make_string("text")},
+        if (segmented_chat()) media_placeholders.push_back(std::move(placeholder));
+        else parts.push_back(V::make_object({{"type", V::make_string("text")},
                                         {"text", V::make_owned_string(std::move(placeholder))}}));
       }
       fields.push_back({field.key, V::make_array(std::move(parts))});
@@ -91,7 +105,8 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
   std::vector<minijson::Member> fields;
   for (const auto& f : globals.members())
     fields.push_back(f.key == "messages" ? minijson::Member{f.key, V::make_array(messages)} : f);
-  out.tokens = encode_text(render_chat(V::make_object(std::move(fields))));
+  out.tokens = segmented_chat() ? dgpp::text::qwen4_chat_tokens(tokenizer(), globals, media_placeholders)
+                                : encode_text(render_chat(V::make_object(std::move(fields))));
   if (out.images.empty()) return out;
   size_t pos = 0;
   const auto is_media = [&](int64_t id) {

@@ -74,7 +74,7 @@ class Tokenizer {
   // Message text. A SentencePiece-style tokenizer (text/spm_bpe.hpp, Amazon
   // Ergo's) never turns it into a special token, as SentencePiece itself
   // does not: a message cannot write the chat format's control tokens. The
-  // ByteLevel tokenizers encode it as encode() does.
+  // ByteLevel path applies ordinary BPE directly, bypassing added tokens.
   std::vector<int64_t> encode_content(std::string_view text) const;
 
   // ids -> text. HF 0.23's decode defaults to skip_special_tokens=true:

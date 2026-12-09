@@ -160,11 +160,11 @@ std::string output_array(const std::vector<std::string>& items) {
 }
 }  // namespace
 
-void prepare_qwen_responses_history(Values& messages) {
+void prepare_qwen_responses_history(Values& messages, bool segmented) {
   const auto first_turn = std::find_if(messages.begin(), messages.end(), [](const Value& entry) {
     return entry.at("role").as_string() != "system";
   });
-  if (first_turn - messages.begin() > 1) {
+  if (!segmented && first_turn - messages.begin() > 1) {
     std::string instructions;
     for (auto it = messages.begin(); it != first_turn; ++it) {
       if (!instructions.empty()) instructions += "\n\n";
@@ -211,12 +211,21 @@ void prepare_qwen_responses_history(Values& messages) {
       if (complete) {
         messages[first + call.index] = std::move(result);
       } else {
-        auto content = "Result for tool call " + std::to_string(call.index + 1) + " in message " +
-                       std::to_string(call.turn + 1) + " " + text::json_text_of(call.function) +
-                       ":\n" + std::string(result.at("content").as_string());
+        auto prefix = "Result for tool call " + std::to_string(call.index + 1) + " in message " +
+                      std::to_string(call.turn + 1) + " " + text::json_text_of(call.function) + ":\n";
+        auto content = result.at("content");
+        if (content.is_array()) {
+          Values parts{Value::make_object({{"type", Value::make_string("text")},
+                                           {"text", Value::make_owned_string(std::move(prefix))}})};
+          parts.insert(parts.end(), content.items().begin(), content.items().end());
+          content = Value::make_array(std::move(parts));
+        } else {
+          prefix += content.as_string();
+          content = Value::make_owned_string(std::move(prefix));
+        }
         messages[first + j] = Value::make_object({
             {"role", Value::make_string("tool")}, {"tool_call_id", result.at("tool_call_id")},
-            {"content", Value::make_owned_string(std::move(content))}});
+            {"content", std::move(content)}});
       }
     }
   }
@@ -260,7 +269,7 @@ Value ResponsesRequest::position_tools(const Value& normalized, bool initial_sys
   return Value::make_array(std::move(active));
 }
 
-ResponsesRequest translate_responses(const Value& in) {
+ResponsesRequest translate_responses(const Value& in, bool keep_text_parts) {
   ResponsesRequest result;
   Members chat;
   if (!in.is_object()) throw std::invalid_argument("expected a Responses object");
@@ -316,19 +325,35 @@ ResponsesRequest translate_responses(const Value& in) {
     auto instructions = str(in, "instructions");
     if (!instructions.empty()) messages.push_back(message("system", std::move(instructions)));
   }
-  std::string reasoning, answer;
+  // Preserve BPE boundaries between Responses text parts for segmented encoders.
+  const auto content_value = [keep_text_parts](const Value& content, std::string_view kind,
+                                              std::string_view alternate = {}) {
+    if (!keep_text_parts || !content.is_array() || content.items().size() <= 1)
+      return Value::make_owned_string(read_text(content, kind, alternate));
+    Values parts;
+    for (const auto& part : content.items()) {
+      if (part.find("prompt_cache_breakpoint") ||
+          (type_of(part) != kind && (alternate.empty() || type_of(part) != alternate)))
+        throw std::invalid_argument("unsupported Responses text part");
+      parts.push_back(Value::make_object({{"type", Value::make_string("text")},
+                                          {"text", Value::make_owned_string(str(part, "text"))}}));
+    }
+    return Value::make_array(std::move(parts));
+  };
+  std::string reasoning;
+  Value answer = Value::make_string("");
   bool assistant = false;
   Values calls;
   auto flush = [&] {
     if (!assistant) return;
     Members m{{"role", Value::make_string("assistant")},
-              {"content", Value::make_owned_string(std::move(answer))}};
+              {"content", std::move(answer)}};
     if (!reasoning.empty())
       m.push_back({"reasoning_content", Value::make_owned_string(std::move(reasoning))});
     if (!calls.empty()) m.push_back({"tool_calls", Value::make_array(std::move(calls))});
     messages.push_back(Value::make_object(std::move(m)));
     assistant = false;
-    answer.clear();
+    answer = Value::make_string("");
     reasoning.clear();
     calls.clear();
   };
@@ -342,16 +367,16 @@ ResponsesRequest translate_responses(const Value& in) {
       const auto role = str(item, "role");
       const auto& content = field(item, "content");
       if (role == "assistant") {
-        if (!answer.empty() || !calls.empty()) flush();
+        if (answer.is_array() || !answer.as_string().empty() || !calls.empty()) flush();
         assistant = true;
-        answer = read_text(content, "output_text", "input_text");
+        answer = content_value(content, "output_text", "input_text");
       } else {
         flush();
         if (role != "user" && role != "system" && role != "developer")
           throw std::invalid_argument("invalid message role");
         messages.push_back(Value::make_object(
             {{"role", item.at("role")},
-             {"content", Value::make_owned_string(read_text(content, "input_text"))}}));
+             {"content", content_value(content, "input_text")}}));
       }
     } else if (type == "reasoning") {
       if (const auto* status = item.find("status"); status && status->as_string() == "incomplete")
@@ -390,7 +415,7 @@ ResponsesRequest translate_responses(const Value& in) {
       messages.push_back(Value::make_object(
           {{"role", Value::make_string("tool")},
            {"tool_call_id", Value::make_owned_string(str(item, "call_id"))},
-           {"content", Value::make_owned_string(read_text(field(item, "output"), "input_text"))}}));
+           {"content", content_value(field(item, "output"), "input_text")}}));
     } else if (type == "compaction") {
       flush();
       const auto envelope = str(item, "encrypted_content");

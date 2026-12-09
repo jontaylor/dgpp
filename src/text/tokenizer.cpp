@@ -978,8 +978,11 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
 // Encode.
 // ---------------------------------------------------------------------------
 std::vector<int64_t> Tokenizer::encode_content(std::string_view text) const {
-  if (!spm_) return encode(text);
   std::vector<int64_t> ids;
+  if (!spm_) {
+    encode_segment(text, &ids);
+    return ids;
+  }
   spm_->encode(text, /*match_special=*/false, &ids);
   return ids;
 }

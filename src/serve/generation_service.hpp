@@ -137,6 +137,7 @@ class ModelFrontend {
     std::vector<int64_t> tokens;
     std::vector<ImageInput> images;
   };
+  virtual bool segmented_chat() const { return false; }
   virtual bool supports_images() const { return false; }
   virtual bool supports_video() const { return false; }
   virtual ChatInput prepare_chat(const minijson::Value& globals) const {

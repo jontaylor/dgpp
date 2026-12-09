@@ -24,6 +24,7 @@
 #include "text/ergo_prompt.hpp"
 #include "text/tokenizer.hpp"
 #include "text/tool_parser.hpp"
+#include "text/qwen4_prompt.hpp"
 #include "serve/generation_service.hpp"
 
 namespace dgpp::serve {
@@ -96,6 +97,16 @@ class TextFrontend : public ModelFrontend {
     return tpl_->render(dgpp::text::Value::map_value(std::move(members)));
   }
 
+  bool segmented_chat() const override { return qwen4_reasoning_; }
+  ChatInput prepare_chat(const minijson::Value& globals) const override {
+    if (segmented_chat()) return {dgpp::text::qwen4_chat_tokens(*tok_, globals), {}};
+    return ModelFrontend::prepare_chat(globals);
+  }
+
+ protected:
+  const dgpp::text::Tokenizer& tokenizer() const { return *tok_; }
+
+ public:
   dgpp::text::ChatMarkers markers() const override { return markers_; }
   std::vector<int64_t> boundary_token_ids() const override {
     std::vector<int64_t> ids;

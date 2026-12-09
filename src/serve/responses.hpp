@@ -31,9 +31,9 @@ struct ResponsesRequest {
                                  minijson::Value& prefix, minijson::Value& messages,
                                  std::vector<std::string>& custom) const;
 };
-ResponsesRequest translate_responses(const minijson::Value& input);
+ResponsesRequest translate_responses(const minijson::Value& input, bool keep_text_parts = false);
 // Qwen XML renders one initial system message and positional, unlabelled tool results.
-void prepare_qwen_responses_history(std::vector<minijson::Value>& messages);
+void prepare_qwen_responses_history(std::vector<minijson::Value>& messages, bool segmented = false);
 
 class ResponsesOutput {
  public:

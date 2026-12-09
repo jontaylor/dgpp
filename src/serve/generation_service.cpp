@@ -1220,7 +1220,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
   Value prefix_tools, positioned_messages, active_tools;
   const bool positioned = responses && !responses->updates.empty();
   if (positioned) {
-    const bool initial_system_only = markers_.tool_format() == dgpp::text::ToolFormat::kQwenXml;
+    const bool initial_system_only = markers_.tool_format() == dgpp::text::ToolFormat::kQwenXml && !frontend_->segmented_chat();
     active_tools = responses->position_tools(normalized_tools, initial_system_only, prefix_tools,
                                              positioned_messages, plan->custom_tools);
     tools = &active_tools;
@@ -1898,15 +1898,17 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
             if (!value || !value->is_string()) return refuse("text must be a string", where + ".content");
             if (part.find("prompt_cache_breakpoint"))
               return refuse("explicit cache breakpoints are not supported", where + ".content", "unsupported_parameter");
-            text += value->as_string();
+            if (!frontend_->segmented_chat()) text += value->as_string();
           } else {
             // Preserve the existing template-specific output/reference list.
             all_text = false;
           }
         }
         if (all_text) {
-          normalized_content = Value::make_owned_string(std::move(text));
-          content = &normalized_content;
+          if (!frontend_->segmented_chat()) {
+            normalized_content = Value::make_owned_string(std::move(text));
+            content = &normalized_content;
+          }
           standard_content = true;
         }
       }
@@ -1938,7 +1940,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
   // ---- the template globals ----------------------------------------------
   if (responses && markers_.tool_format() == dgpp::text::ToolFormat::kQwenXml) {
     try {
-      prepare_qwen_responses_history(msgs);
+      prepare_qwen_responses_history(msgs, frontend_->segmented_chat());
     } catch (const std::invalid_argument& e) {
       return refuse(e.what(), "input");
     }
@@ -2267,7 +2269,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
   std::optional<ResponsesRequest> responses;
   if (req.path == "/v1/responses") {
     try {
-      responses = translate_responses(parsed.root);
+      responses = translate_responses(parsed.root, frontend_->segmented_chat());
     } catch (const std::invalid_argument& e) {
       respond_error(w, 400, e.what(), "invalid_request_error", "input");
       return;

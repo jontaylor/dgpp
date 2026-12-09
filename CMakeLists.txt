@@ -287,6 +287,7 @@ add_library(dgpp_text STATIC
   src/text/chat_template.cpp
   src/text/dsv41_prompt.cpp
   src/text/ergo_prompt.cpp
+  src/text/qwen4_prompt.cpp
   src/text/dsv4_prompt.cpp
   src/text/tool_parser.cpp
   src/text/tool_grammar.cpp
