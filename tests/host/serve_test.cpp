@@ -5582,7 +5582,7 @@ DGPP_TEST(serve_responses_partial_output_and_wire_schema) {
 
 DGPP_TEST(serve_responses_segmented_text_parts) {
   const auto body = dgpp::minijson::parse_document(
-      R"({"model":"qwen","input":[{"role":"user","content":[{"type":"input_text","text":"hel"},{"type":"input_text","text":"lo"}]},{"type":"custom_tool_call","call_id":"c","name":"lookup","input":"hello"},{"type":"custom_tool_call_output","call_id":"c","output":[{"type":"input_text","text":"\n"},{"type":"input_text","text":"</think>"}]}]})");
+      R"({"model":"qwen","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hel"},{"type":"input_text","text":"lo"}]},{"type":"custom_tool_call","call_id":"c","name":"lookup","input":"hello"},{"type":"custom_tool_call_output","call_id":"c","output":[{"type":"input_text","text":"\n"},{"type":"input_text","text":"</think>"}]}]})");
   const auto r = dgpp::serve::translate_responses(body.root, true);
   const auto& messages = r.chat.at("messages").items();
   require(messages.front().at("content").items().size() == 2 &&
