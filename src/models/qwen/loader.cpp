@@ -1,6 +1,7 @@
 #include "models/qwen/loader.hpp"
 #include "models/qwen/native_binding.hpp"
 #include "kernels/packq_head.hpp"
+#include "kernels/qwen_ple.hpp"
 
 #include "loaders/fp8_quant.hpp"
 #include "kernels/latent_format.hpp"
@@ -90,7 +91,7 @@ std::string qwen_ngram_table_scale_name(const QwenTextConfig& cfg, const std::st
   return ple_embedding_prefix + (cfg.ngram_table_nvfp4 ? "ngram_embedding.weight_scale_2" : "ngram_embedding.weight_scale");
 }
 float qwen_ngram_table_scale(const QwenTextConfig& cfg, const TensorInfo& t) {
-  if (cfg.ngram_table_nvfp4) {
+  if (cfg.ngram_table_nvfp4 || cfg.native_fp8_ple()) {
     float v;
     std::memcpy(&v, t.data, 4);
     if (!(v > 0.0f) || !std::isfinite(v))
@@ -105,7 +106,7 @@ float qwen_ngram_table_scale(const QwenTextConfig& cfg, const TensorInfo& t) {
 // table's codes (head_dim / 2) and scales (head_dim / 16) — summed.
 size_t qwen_ngram_row_bytes(const QwenTextConfig& cfg) {
   const int hd = cfg.ngram_geometry().head_dim;
-  if (cfg.qwen4_native_experts) return static_cast<size_t>(hd) * sizeof(uint16_t);
+  if (cfg.native_bf16_ple()) return static_cast<size_t>(hd) * sizeof(uint16_t);
   return cfg.ngram_table_nvfp4 ? static_cast<size_t>(hd / 2 + hd / kQwenNvfp4Group) : static_cast<size_t>(hd);
 }
 
@@ -1174,7 +1175,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     (void)load_raw(ep + "layer_multipliers");
     (void)load_raw(ep + "ngram_heads_offsets");
     (void)load_raw(ep + "ngram_heads_vocab_sizes");
-    if (!cfg.qwen4_native_experts) {
+    if (!cfg.native_bf16_ple()) {
       const std::string scale_name = qwen_ngram_table_scale_name(cfg, ep);
       (void)load_raw(scale_name);
       if (copy) l.table_scale = qwen_ngram_table_scale(cfg, *tensors.at(scale_name));
@@ -1342,7 +1343,7 @@ size_t QwenLoaderFamily::extra_resident_bytes(const QwenTextConfig& cfg, int ran
 // The restored PLE layer's host-side scale: from the source when mapped.
 void QwenLoaderFamily::after_restore(const QwenTextConfig& cfg, int layer,
                                      const LoaderTensorMap& tensors, QwenLayerResident& out) {
-  if (!out.has_ple || tensors.empty() || cfg.qwen4_native_experts) return;
+  if (!out.has_ple || tensors.empty() || cfg.native_bf16_ple()) return;
   const std::string name = qwen_ngram_table_scale_name(cfg, qwen_layer_prefix(cfg, layer) + "ple.ple_embedding.");
   out.ple.table_scale = qwen_ngram_table_scale(cfg, *tensors.at(name));
 }
@@ -1786,8 +1787,8 @@ const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
   const int64_t hd = g.head_dim;
   const int64_t row_begin = geo_.table_row_begin, rows = geo_.table_rows;
   const bool fp4 = cfg_.ngram_table_nvfp4;
-  const bool raw = cfg_.qwen4_native_experts.has_value();
-  // Native PLE is raw BF16. The other formats store E4M3 bytes or
+  const bool raw = cfg_.native_bf16_ple();
+  // PLE in the native main checkpoint is raw BF16. Donor formats store E4M3 bytes or
   // E2M1 codes beside a separate scale plane.
   const size_t code_bytes = fp4 ? static_cast<size_t>(hd / 2)
                                 : static_cast<size_t>(hd) * (raw ? sizeof(uint16_t) : 1);
@@ -1888,9 +1889,32 @@ const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
   } else {
     table_.rows_e4m3 = dst_codes;
   }
+  if (cfg_.native_fp8_ple() && rows > 0) {
+    const int32_t ids[] = {static_cast<int32_t>(row_begin), static_cast<int32_t>(row_begin + rows / 2),
+                           static_cast<int32_t>(row_end - 1)};
+    LayerBump device_ids, device_rows;
+    device_ids.init(sizeof(ids));
+    std::vector<uint16_t> gathered(3 * hd);
+    device_rows.init(gathered.size() * sizeof(uint16_t));
+    DGPP_CUDA_OK(cudaMemcpyAsync(device_ids.base, ids, sizeof(ids), cudaMemcpyHostToDevice, stream_));
+    qwen_ple_gather_bf16(dst_codes, row_begin, rows, table_.scale, static_cast<int32_t*>(device_ids.base),
+                         3, 1, 0, 1, hd, static_cast<uint16_t*>(device_rows.base), stream_);
+    DGPP_CUDA_OK(cudaMemcpyAsync(gathered.data(), device_rows.base, gathered.size() * sizeof(uint16_t),
+                                 cudaMemcpyDeviceToHost, stream_));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+    for (int i = 0; i < 3; ++i) {
+      const auto& shard = tensor(p + "ngram_embedding.shard_" + std::to_string(ids[i] / cap) + ".weight");
+      const auto* codes = static_cast<const uint8_t*>(shard.data) + (ids[i] % cap) * hd;
+      for (int c = 0; c < hd; ++c)
+        if (gathered[i * hd + c] != float_to_bf16_bits(fp8_e4m3_bits_to_float(codes[c]) * table_.scale))
+          throw std::runtime_error("qwen loader: donor FP8 PLE device gather disagrees at row " + std::to_string(ids[i]));
+    }
+    DGPP_LOG_INFO("qwen loader: rank {} verified FP8 PLE device gathers at rows {}, {}, {} (scale {})",
+                  rank_, ids[0], ids[1], ids[2], table_.scale);
+  }
   table_.bytes = bytes;
   DGPP_LOG_INFO("qwen loader: rank {} n-gram table rows [{}, {}) resident ({:.2f} GiB, {}, scale {})",
-                rank_, row_begin, row_end, bytes / (1024.0 * 1024.0 * 1024.0), fp4 ? "NVFP4 codes + scales" : "e4m3",
+                rank_, row_begin, row_end, bytes / (1024.0 * 1024.0 * 1024.0), fp4 ? "NVFP4 codes + scales" : raw ? "raw BF16" : "e4m3",
                 table_.scale);
   return table_;
 }

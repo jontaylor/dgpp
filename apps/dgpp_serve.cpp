@@ -517,8 +517,11 @@ static dgpp::QwenTextConfig qwen_serving_config(const std::string& checkpoint) {
   const std::string_view choice(format);
   if (choice == "bf16")
     return dgpp::QwenTextConfig::for_native_binding(config, dgpp::Qwen4NativeExperts::FusedBf16);
-  if (choice == "scalesweep-v1")
-    return dgpp::QwenTextConfig::for_native_binding(config, dgpp::Qwen4NativeExperts::ScaleSweepV1);
+  if (choice == "scalesweep-v1") {
+    auto cfg = dgpp::QwenTextConfig::for_native_binding(config, dgpp::Qwen4NativeExperts::ScaleSweepV1);
+    cfg.ngram_table_fp8 = !dgpp::QwenLayerStream::ngram_table_dir().empty();
+    return cfg;
+  }
   throw std::invalid_argument("DGPP_QWEN4_NATIVE_EXPERTS must be bf16 or scalesweep-v1");
 }
 
@@ -2991,6 +2994,7 @@ int main(int argc, char** argv) {
            (nvme_cache_reuse_binding.empty() ? std::string()
                                              : " nvme_reuse=" + nvme_cache_reuse_binding) +
            (runtime_adapter_id.empty() ? "" : " runtime_adapter=" + runtime_adapter_id) +
+           (ngram_table_model.empty() ? std::string() : " ngram_donor=" + ngram_table_model) +
            // Prefill rows computed under the checkpoint's activation recipe
            // are not the BF16 chain's rows: the recipe is part of the
            // world's identity (and of what a cache binding names).
@@ -3742,7 +3746,12 @@ int main(int argc, char** argv) {
         "expert/prefill/transport recipe");
     return 2;
   }
-  const std::string effective_config = canonical();
+  std::string effective_config = canonical();
+  if (!ngram_table_model.empty()) {
+    // A repository can advance refs/main. Bind reusable KV and the rank
+    // agreement check to the table snapshot that this rank actually opened.
+    effective_config += " ngram_revision=" + fs::path(dgpp::QwenLayerStream::ngram_table_dir()).filename().string();
+  }
   const std::string config_digest = dgpp::serve::config_digest(effective_config);
   DGPP_LOG_INFO("config: {} (digest {})", effective_config, config_digest);
 

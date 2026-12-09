@@ -52,6 +52,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -300,24 +301,49 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
     shards_.push_back(std::move(f));
   }
   // A family's extra shard directory (the Qwen n-gram table from another
-  // snapshot): only the tensors its filter admits, and only when the
-  // checkpoint's own shards did not carry them. Everything else in those
-  // shards is ignored — never a duplicate, never unexpected.
+  // snapshot). Normally the donor supplies missing tensors. An indexed
+  // override selects the donor's copies even when the checkpoint has its own.
   if constexpr (detail::has_extra_shard_dir<F>::value) {
     const std::string extra = F::extra_shard_dir();
     if (!extra.empty()) {
       if (!fs::is_directory(extra))
         throw std::runtime_error(std::string(F::who()) + ": the extra shard directory is not a directory: " + extra);
-      std::vector<fs::path> extra_paths;
-      for (const auto& entry : fs::directory_iterator(extra))
-        if (entry.path().extension() == ".safetensors") extra_paths.push_back(entry.path());
-      std::sort(extra_paths.begin(), extra_paths.end());
+      std::set<fs::path> extra_paths;
+      std::map<std::string, fs::path> indexed_tensors;
+      bool use_index = false;
+      if constexpr (requires { F::use_indexed_extra_tensors(cfg_); })
+        use_index = F::use_indexed_extra_tensors(cfg_);
+      if (use_index) {
+        // The donor owns these tensors even when the primary carries a table of its own.
+        std::erase_if(tensors_, [](const auto& item) { return F::admit_extra_tensor(item.first); });
+        std::erase_if(present, [](const auto& item) { return F::admit_extra_tensor(item.first); });
+        const fs::path index = fs::path(extra) / "model.safetensors.index.json";
+        std::ifstream f(index, std::ios::binary);
+        if (!f) throw std::runtime_error("cannot open donor index " + index.string());
+        const std::string json((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const auto parsed = minijson::parse(json);
+        for (const auto& member : parsed.root.at("weight_map").members()) {
+          std::string name(member.key);
+          if (!F::admit_extra_tensor(name)) continue;
+          const auto path = fs::path(extra) / member.value.as_string();
+          if (!indexed_tensors.emplace(name, path).second)
+            throw std::runtime_error("duplicate tensor in donor index: " + name);
+          extra_paths.insert(path);
+        }
+      } else {
+        for (const auto& entry : fs::directory_iterator(extra))
+          if (entry.path().extension() == ".safetensors") extra_paths.insert(entry.path());
+      }
       size_t admitted = 0;
       for (const auto& path : extra_paths) {
         auto f = SafetensorsFile::open(path.string());
         bool used = false;
         f->for_each([&](const TensorInfo& t) {
           if (!F::admit_extra_tensor(t.name) || tensors_.count(t.name)) return;
+          if (use_index) {
+            const auto it = indexed_tensors.find(t.name);
+            if (it == indexed_tensors.end() || it->second != path) return;
+          }
           tensors_.emplace(t.name, &t);
           present.emplace(t.name, typename F::PresentMap::mapped_type{t.dtype, t.shape});
           used = true;

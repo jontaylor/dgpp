@@ -333,6 +333,7 @@ struct QwenLoaderFamily {
                             LayerResident& out);
   // The extra shard directory and its admission filter (loaders/resident_stream.hpp).
   static std::string extra_shard_dir();
+  static bool use_indexed_extra_tensors(const QwenTextConfig& cfg) { return cfg.native_fp8_ple(); }
   static bool admit_extra_tensor(const std::string& name);
 };
 

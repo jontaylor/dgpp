@@ -252,7 +252,7 @@ void expect_ple(TensorList& out, const std::string& p, const QwenTextConfig& cfg
   add(out, ep + "layer_multipliers", DType::I64, {cfg.ngram_size}, c, layer);
   add(out, ep + "ngram_heads_offsets", DType::I64, {g.heads}, c, layer);
   add(out, ep + "ngram_heads_vocab_sizes", DType::I64, {g.heads}, c, layer);
-  if (cfg.qwen4_native_experts) {
+  if (cfg.native_bf16_ple()) {
     for (int shard = 0; shard < cfg.split_ngram_parts; ++shard) {
       const std::string name = ep + "ngram_embedding.shard_" + std::to_string(shard) + ".weight";
       add(out, name, DType::BF16, {qwen_ngram_shard_rows(cfg, shard), g.head_dim},
@@ -275,8 +275,8 @@ void expect_ple(TensorList& out, const std::string& p, const QwenTextConfig& cfg
     }
     return;
   }
-  add(out, ep + "ngram_embedding.weight_scale", DType::BF16, {1}, QwenWeightClass::PleTable, layer,
-      -1, QwenTensorRole::NgramScale);
+  add(out, ep + "ngram_embedding.weight_scale", cfg.native_fp8_ple() ? DType::F32 : DType::BF16, {1},
+      QwenWeightClass::PleTable, layer, -1, QwenTensorRole::NgramScale);
   for (int s = 0; s < cfg.split_ngram_parts; ++s)
     add(out, ep + "ngram_embedding.shard_" + std::to_string(s) + ".weight", DType::F8_E4M3,
         {qwen_ngram_shard_rows(cfg, s), g.head_dim}, QwenWeightClass::PleTable, layer, s,

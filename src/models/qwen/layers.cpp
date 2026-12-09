@@ -1610,7 +1610,7 @@ size_t QwenPleLayer::staging_bytes(const QwenTextConfig& cfg, int hash_heads, in
   const size_t M = static_cast<size_t>(std::max(max_tokens, 0));
   const size_t heads = static_cast<size_t>((cfg.ngram_size - 1) * cfg.heads_per_ngram);
   const size_t hd = static_cast<size_t>(cfg.ple_embed_dim) / std::max<size_t>(heads, 1);
-  const size_t row = cfg.qwen4_native_experts ? hd * sizeof(uint16_t)
+  const size_t row = cfg.native_bf16_ple() ? hd * sizeof(uint16_t)
       : cfg.ngram_table_nvfp4 ? hd / 2 + hd / kQwenNvfp4Group : hd;
   return M * heads * 4 + M * static_cast<size_t>(hash_heads) * row;
 }

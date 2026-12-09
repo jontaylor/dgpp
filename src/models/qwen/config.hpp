@@ -119,6 +119,8 @@ struct QwenTextConfig {
   // layer's experts stay FP8 block-128, the n-gram table FP8 as before.
   bool experts_nvfp4 = false;
   bool ngram_table_fp8 = true;
+  bool native_bf16_ple() const { return qwen4_native_experts.has_value() && !ngram_table_fp8; }
+  bool native_fp8_ple() const { return qwen4_native_experts.has_value() && ngram_table_fp8; }
   // The RadixArk release stores the MTP draft layer's 512 experts as a
   // single fused BF16 tensor pair (gate_up_proj [E, 2*I, H] and
   // down_proj [E, H, I]) instead of per-expert FP8 matrices. When true,
