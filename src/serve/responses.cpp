@@ -615,9 +615,13 @@ void ResponsesOutput::fail(HttpResponseWriter& w, std::string_view code, std::st
 }
 void ResponsesOutput::finish(HttpResponseWriter& w, bool incomplete, int input_tokens, int cached,
                              int written, int output_tokens, int reasoning_tokens,
-                             const std::string& summary, bool called_tool) {
+                             const std::string& summary, bool called_tool, bool eos) {
   if (require_call_ && !incomplete && !called_tool) {
     fail(w, "invalid_tool_output", "The model finished without a required tool call");
+    return;
+  }
+  if (eos && !compact && !called_tool && summary.find_first_not_of(" \t\n\r") == std::string::npos) {
+    fail(w, "empty_model_output", "The model ended without producing an answer or a tool call");
     return;
   }
   close_text(w, incomplete);

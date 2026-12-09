@@ -4325,9 +4325,18 @@ void GenerationService::pump_records() {
           const bool incomplete = r->reason != Scheduler::Result::Reason::kEos &&
                                   r->reason != Scheduler::Result::Reason::kStop;
           const int written = std::max(0, r->cache_write_end - g.cached_tokens);
+          const bool eos = r->reason == Scheduler::Result::Reason::kEos;
+          if (eos && !r->responses->compact && r->calls.empty() &&
+              r->content.find_first_not_of(" \t\n\r") == std::string::npos && !r->ids.empty()) {
+            const auto close = std::find(r->ids.rbegin(), r->ids.rend(), markers_.think_close.id);
+            DGPP_LOG_WARN("responses: {} empty EOS id={} reasoning_open={} think_close_id={} "
+                          "last_close_steps_before_eos={} generated={}", r->sched_id, r->ids.back(),
+                          r->reasoning_open, markers_.think_close.id,
+                          close == r->ids.rend() ? -1 : close - r->ids.rbegin(), r->ids.size());
+          }
           r->responses->finish(*r->writer, incomplete, r->prompt_tokens, g.cached_tokens, written,
                                g.completion_tokens, g.reasoning_tokens, r->content,
-                               !r->calls.empty());
+                               !r->calls.empty(), eos);
         }
         g.ended = true;
       } else if (r->stream) {

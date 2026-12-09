@@ -44,7 +44,7 @@ class ResponsesOutput {
   void consume(HttpResponseWriter& writer, const text::ToolCallParser::Event& event);
   void finish(HttpResponseWriter& writer, bool incomplete, int input_tokens, int cached,
               int written, int output_tokens, int reasoning_tokens, const std::string& summary,
-              bool called_tool);
+              bool called_tool, bool eos);
   void fail(HttpResponseWriter& writer, std::string_view code, std::string_view message);
   const bool compact;
 

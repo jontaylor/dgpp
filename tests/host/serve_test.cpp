@@ -5579,6 +5579,19 @@ DGPP_TEST(serve_responses_partial_output_and_wire_schema) {
   }
 }
 
+DGPP_TEST(serve_responses_eos_without_answer_or_call_fails) {
+  for (const char* output : {"thinking", "thinking</think>", "thinking</think>  ", ""}) {
+    ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+    rig.engine.script(6, script_of(rig, output));
+    const auto events = response_events(post_responses(
+        rig, R"({"stream":true,"model":"glm-5.3-flash-fp8","input":"Hello","max_output_tokens":64})"));
+    const auto& terminal = events.back();
+    require(terminal.at("type").as_string() == "response.failed" &&
+                terminal.at("response").at("error").at("type").as_string() == "empty_model_output",
+            "EOS without usable output is a terminal failure");
+  }
+}
+
 DGPP_TEST(serve_responses_incomplete_reasoning_is_not_replayed) {
   ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
   rig.engine.script(6, script_of(rig, "unfinished reasoning"));
